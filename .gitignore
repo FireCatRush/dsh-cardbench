@@ -1,0 +1,35 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Local development workspace: docs, research, verification scripts, isolated DSH_HOME.
+# Not committed while the project is still validating its MVP.
+.dev_content/
+
+# Logs and temporary files
+*.log
+logs/
+*.tmp
+
+# Research snapshots: large or third-party, regenerate locally (see .dev_content/research/README.md)
+.dev_content/research/dsh-src/
+.dev_content/research/data/market-catalog.json
+
+# Build / test artifacts
+coverage/
+dist/
+build/
+*.tsbuildinfo
+
+# Editor / OS
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/*
+!.vscode/extensions.json
+*.swp
+
+# Local secrets
+.env
+.env.*
+*.credentials.yaml

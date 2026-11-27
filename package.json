@@ -1,0 +1,37 @@
+{
+  "name": "dsh-cardbench",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Cardbench - a whiteboard of sticky notes for DeepSeek Harness.",
+  "license": "UNLICENSED",
+  "exports": {
+    ".": "./src/host/index.js",
+    "./client": "./src/client/client.js",
+    "./locale/*.json": "./src/locale/*.json",
+    "./icon": "./src/icon.svg"
+  },
+  "files": [
+    "src",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=22",
+    "dsh": ">=0.2.2-rc.5 <0.3.0-0"
+  },
+  "scripts": {
+    "check": "node scripts/check.mjs"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./src/cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-sidebar"
+      ]
+    }
+  }
+}

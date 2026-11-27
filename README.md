@@ -1,0 +1,85 @@
+# Cardbench · DSH 便签白板
+
+> 一块挂在 DeepSeek Harness 里的便签白板：想到什么随手贴一张，扫一眼知道板上有什么，没用了撕掉。
+
+Cardbench 是一个 DSH 插件（Host + Client 两半，不另起服务）。当前版本只做一件事：**把「贴一张便签」做到顺手、可靠**。
+
+## 功能
+
+- **贴**：板顶常驻输入框，`Enter` 贴上，`Shift+Enter` 换行；首行是标题，余下是正文
+- **看**：等宽网格，便签显示标题、正文、类型色条、相对时间；最近动过的在前
+- **改**：点便签原地展开编辑，`Ctrl/Cmd+Enter` 保存，`Esc` 取消
+- **撕**：撕掉后 5 秒内可撤销；数据以「已归档」保留，不做硬删除
+- **找**：`/` 聚焦搜索，按标题/正文/类型过滤；`N` 直接开始贴
+- **类型**：想法 / 提醒 / 参考，三档语义色
+- **双语 + 明暗**：中文、English；跟随宿主明暗主题；窄屏自动单列
+
+## 安装
+
+要求 **DSH ≥ 0.2.2-rc.5 且 < 0.3.0**（见 `package.json` 的 `engines.dsh`）。
+
+**方式 A：插件管理页**
+DSH → Plugins → Add plugin → 选择本仓库根目录（清单在根，源码在 `src/`）。
+
+**方式 B：CLI**
+
+```powershell
+dsh plugin --profile <profile-name> add "<path-to-this-repo>"
+```
+
+安装后重启 DSH（或新开会话），左栏出现「白板」图标。本地目录是 `link:` 安装，**改源码后重启实例即生效**，不用重装；只有改 `package.json` 的 manifest 字段才需要重新 `add`。
+
+## 使用
+
+| 操作 | 快捷方式 |
+|---|---|
+| 贴一张 | `N` 或点输入框，`Enter` 贴上 |
+| 换行 | `Shift+Enter` |
+| 编辑 | 点便签；保存 `Ctrl/Cmd+Enter`，取消 `Esc` |
+| 撕掉 / 撤销 | hover 便签 → 撕掉；5 秒内点「撤销」 |
+| 搜索 | `/` |
+
+## 数据存在哪
+
+- 目录：`$DSH_HOME/storages/cardbench/cards/<id>.json`（每条便签一个文件，带 `rev`）
+- 跨重启、跨浏览器保留；卸载插件后数据仍在
+- **损坏时 fail-closed**：插件停止读写并在面板上显示原因，绝不静默清空。备份就是拷贝上面这个目录
+
+## 限制（v0 故意不做）
+
+- 无任务/定时/执行、无状态列与拖拽排布、无右栏伴生视图、无追问树、无多板
+- 正文是纯文本（不渲染 Markdown）、无图片/附件、无多人协作
+- 无多窗口实时同步（第二个窗口需刷新）、无系统级桌面通知
+- 无 Agent 工具（`dispatch` 写入口已就位，工具是后续一层皮）
+
+## 兼容性
+
+- 宿主：DSH `0.2.2-rc.5`（Windows Desktop 实测）
+- 客户端：单文件可读 bundle，只 `require('react')`；无构建链、无第三方 UI 库
+- 只能使用宿主主题 token（`--dsw-alias-*`），不写死颜色
+
+## 开发
+
+产品源码在 `src/`：
+
+| 路径 | 内容 |
+|---|---|
+| `src/host/index.js` | Host 半：domain、校验、`dispatch`、两条 `/api` 路由 |
+| `src/client/client.js` | Client 半：整页白板 + 左栏图标（单文件，只 `require('react')`） |
+| `src/shared/protocol.js` | 类型 / 动作 / 错误码 / 路径常量 |
+| `src/locale/{zh,en}.json` | 插件页标题与描述 |
+| `src/cordis.patch.yml` · `src/icon.svg` | 插件行与图标 |
+
+仓库根的 `package.json` 是插件清单（`exports` 指到 `src/`），`scripts/check.mjs` 是仓库自检。
+
+研究、需求、ADR、开发日志、踩坑、验证脚本和隔离实例都在本地 `.dev_content/`，**当前不入库**（还在 MVP 验证阶段，等有正式测试再决定怎么纳入）。
+
+```powershell
+npm run check                                             # UTF-8/BOM + 语法 + JSON + 文档链接
+node .dev_content/scripts/client-smoke.mjs                # 客户端契约 smoke
+node .dev_content/scripts/verify-v0.mjs <baseUrl> <token>  # 端到端探针
+```
+
+## 许可
+
+尚未选择许可证（`package.json` 标记 `UNLICENSED`）。在确定之前请勿再分发。

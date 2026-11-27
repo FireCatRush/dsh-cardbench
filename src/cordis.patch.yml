@@ -1,0 +1,7 @@
+# Cardbench bundle patch.
+# A bundle patch that adds its own row MUST use `insert:` — a top-level
+# `- id:` entry is read as an override of an existing row (see docs/05 P05).
+- insert:
+    - id: cardbench
+      name: dsh-cardbench
+      config: {}

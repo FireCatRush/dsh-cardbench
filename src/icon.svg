@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" role="img" aria-label="Cardbench">
+  <rect width="64" height="64" rx="14" fill="#7C5C3E"/>
+  <rect x="10" y="14" width="20" height="18" rx="2" fill="#FFE08A"/>
+  <rect x="34" y="12" width="20" height="18" rx="2" fill="#F6B9A8"/>
+  <rect x="18" y="36" width="20" height="18" rx="2" fill="#A8D5F2"/>
+  <path d="M13 18h12M13 22h10M13 26h7" stroke="#B08A2E" stroke-width="1.6" stroke-linecap="round" opacity="0.75"/>
+  <path d="M37 16h12M37 20h10M37 24h7" stroke="#B4695A" stroke-width="1.6" stroke-linecap="round" opacity="0.75"/>
+  <path d="M21 40h12M21 44h10M21 48h7" stroke="#4F87A8" stroke-width="1.6" stroke-linecap="round" opacity="0.75"/>
+  <circle cx="30" cy="20" r="2.4" fill="#E4572E"/>
+</svg>
