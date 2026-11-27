@@ -1,11 +1,19 @@
 /**
- * Cardbench · Host half (v0 whiteboard).
+ * Cardbench · Host half (0.0.2 whiteboard + lazy project upgrade).
  *
- * Scope (docs/02 §0, docs/03 ADR-11):
- *   - one durable domain `cardbench` (per-record `cards` table),
- *   - two admitted Fetch routes: read the board, and one write entry point
- *     (`dispatch(verb, payload, ifRev)`),
+ * Scope (docs/03 ADR-11/ADR-13):
+ *   - one durable domain `cardbench` (per-record `cards` + `threads`),
+ *   - admitted Fetch routes: read the board, one write entry point
+ *     (`dispatch(verb, payload, ifRev)`), and `discuss` (lazy project upgrade),
  *   - no tools, no schedule, no SSE — those are later adapter slices.
+ *
+ * Resources (ADR-13):
+ *   - sessions / workspaces belong to the harness; this plugin only creates them
+ *     through public services and never deletes either,
+ *   - our archive fields are local: we never call the native session archive by
+ *     default, so the host sidebar is untouched,
+ *   - the only filesystem writes are under `$DSH_HOME/cardbench/projects/<cardId>`,
+ *     and nothing non-empty is ever removed.
  *
  * Deliberately dependency-free: a linked bundle directory has no
  * `node_modules`, so `import '@deepseek-ai/...'` / `import 'zod'` resolution is
@@ -14,14 +22,21 @@
  * (storage-domain/src/index.ts:126), so a duck-typed validator is sufficient.
  */
 
+import fs from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+import { randomUUID } from 'node:crypto'
+
 import {
   DOMAIN,
   ERRORS,
   KINDS,
   MAX_BODY,
+  MAX_MESSAGE,
   MAX_TITLE,
   ROUTES,
   STATUSES,
+  THREAD_KINDS,
 } from '../shared/protocol.js'
 
 export const name = 'cardbench'
@@ -29,15 +44,19 @@ export const inject = ['storageDomain', 'connection']
 
 const KIND_SET = new Set(KINDS)
 const STATUS_SET = new Set(STATUSES)
+const THREAD_KIND_SET = new Set(THREAD_KINDS)
 const KEY_RE = /^[a-zA-Z0-9_-]+$/
+const CONTEXT_BODY_LIMIT = 1500
 
 class InvalidPayload extends Error {}
 class StaleRevision extends Error {
-  constructor(card) {
+  constructor(record, field) {
     super(ERRORS.stale)
-    this.card = card
+    this.record = record
+    this.field = field
   }
 }
+class DiscussUnavailable extends Error {}
 
 function invalid(message) {
   throw new InvalidPayload(message)
@@ -59,6 +78,12 @@ function normalizeBody(value) {
   return asString(value, 'body', MAX_BODY)
 }
 
+function normalizeMessage(value) {
+  const message = asString(value, 'message', MAX_MESSAGE).trim()
+  if (message.length === 0) invalid('message must not be empty')
+  return message
+}
+
 function normalizeKind(value) {
   if (typeof value !== 'string' || !KIND_SET.has(value)) {
     invalid(`kind must be one of ${KINDS.join(', ')}`)
@@ -77,7 +102,11 @@ function requireIfRev(value) {
   return value
 }
 
-/** Validate one stored record; throws on anything a later read must not trust. */
+function isTimestamp(value) {
+  return typeof value === 'string' && !Number.isNaN(Date.parse(value))
+}
+
+/** Validate one stored card; throws on anything a later read must not trust. */
 function validateCard(value) {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) {
     throw new TypeError('card must be an object')
@@ -94,12 +123,8 @@ function validateCard(value) {
     throw new TypeError('card.tags must be a string array')
   }
   if (!Number.isFinite(card.order)) throw new TypeError('card.order is not a number')
-  if (typeof card.createdAt !== 'string' || Number.isNaN(Date.parse(card.createdAt))) {
-    throw new TypeError('card.createdAt is not a timestamp')
-  }
-  if (typeof card.updatedAt !== 'string' || Number.isNaN(Date.parse(card.updatedAt))) {
-    throw new TypeError('card.updatedAt is not a timestamp')
-  }
+  if (!isTimestamp(card.createdAt)) throw new TypeError('card.createdAt is not a timestamp')
+  if (!isTimestamp(card.updatedAt)) throw new TypeError('card.updatedAt is not a timestamp')
   if (!Number.isInteger(card.rev) || card.rev < 1) throw new TypeError('card.rev is not a positive integer')
   if (card.source === null || typeof card.source !== 'object' || Array.isArray(card.source)) {
     throw new TypeError('card.source must be an object')
@@ -107,7 +132,40 @@ function validateCard(value) {
   if (card.source.actor !== 'human' && card.source.actor !== 'agent') {
     throw new TypeError('card.source.actor must be human or agent')
   }
+  if (card.projectPath !== undefined) {
+    if (typeof card.projectPath !== 'string' || card.projectPath.trim().length === 0) {
+      throw new TypeError('card.projectPath is invalid')
+    }
+  }
   return card
+}
+
+/** Validate one stored discussion record. */
+function validateThread(value) {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    throw new TypeError('thread must be an object')
+  }
+  const thread = value
+  if (typeof thread.id !== 'string' || !KEY_RE.test(thread.id)) throw new TypeError('thread.id is invalid')
+  if (typeof thread.cardId !== 'string' || !KEY_RE.test(thread.cardId)) throw new TypeError('thread.cardId is invalid')
+  if (typeof thread.sessionId !== 'string' || thread.sessionId.length === 0) {
+    throw new TypeError('thread.sessionId is invalid')
+  }
+  if (typeof thread.kind !== 'string' || !THREAD_KIND_SET.has(thread.kind)) {
+    throw new TypeError('thread.kind is invalid')
+  }
+  if (typeof thread.title !== 'string' || thread.title.trim().length === 0) {
+    throw new TypeError('thread.title is invalid')
+  }
+  if (!isTimestamp(thread.createdAt)) throw new TypeError('thread.createdAt is not a timestamp')
+  if (thread.archivedAt !== undefined && thread.archivedAt !== null && !isTimestamp(thread.archivedAt)) {
+    throw new TypeError('thread.archivedAt is invalid')
+  }
+  if (thread.nativeArchivedAt !== undefined && thread.nativeArchivedAt !== null && !isTimestamp(thread.nativeArchivedAt)) {
+    throw new TypeError('thread.nativeArchivedAt is invalid')
+  }
+  if (!Number.isInteger(thread.rev) || thread.rev < 1) throw new TypeError('thread.rev is not a positive integer')
+  return thread
 }
 
 /**
@@ -115,22 +173,27 @@ function validateCard(value) {
  * and `defineDomain`'s only extra check (`safeParse(null)`) does not apply
  * because this domain declares no global slot.
  */
-const cardSchema = {
-  parse: (value) => validateCard(value),
-  safeParse(value) {
-    try {
-      return { success: true, data: validateCard(value) }
-    } catch (error) {
-      return { success: false, error }
-    }
-  },
+function duckSchema(validate) {
+  return {
+    parse: (value) => validate(value),
+    safeParse(value) {
+      try {
+        return { success: true, data: validate(value) }
+      } catch (error) {
+        return { success: false, error }
+      }
+    },
+  }
 }
 
 const spec = {
   name: DOMAIN.name,
   version: DOMAIN.version,
   layout: 'per-record',
-  tables: { [DOMAIN.table]: { valueSchema: cardSchema } },
+  tables: {
+    [DOMAIN.table]: { valueSchema: duckSchema(validateCard) },
+    [DOMAIN.threads]: { valueSchema: duckSchema(validateThread) },
+  },
 }
 
 function json(status, body) {
@@ -149,10 +212,13 @@ function failure(error) {
     return json(400, { ok: false, error: ERRORS.invalid, message: error.message })
   }
   if (error instanceof StaleRevision) {
-    return json(409, { ok: false, error: ERRORS.stale, card: error.card })
+    return json(409, { ok: false, error: ERRORS.stale, [error.field]: error.record })
+  }
+  if (error instanceof DiscussUnavailable) {
+    return json(503, { ok: false, error: ERRORS.discuss, message: error.message })
   }
   if (error && typeof error.code === 'string' && error.code === 'missing-key') {
-    return json(404, { ok: false, error: ERRORS.notFound, message: 'note no longer exists' })
+    return json(404, { ok: false, error: ERRORS.notFound, message: 'record no longer exists' })
   }
   return json(500, { ok: false, error: ERRORS.internal, message: String(error?.message ?? error) })
 }
@@ -162,8 +228,17 @@ function byUpdatedAtDesc(a, b) {
   return a.updatedAt < b.updatedAt ? 1 : -1
 }
 
+function byCreatedAtDesc(a, b) {
+  if (a.createdAt === b.createdAt) return a.id < b.id ? 1 : -1
+  return a.createdAt < b.createdAt ? 1 : -1
+}
+
 function newId() {
   return globalThis.crypto.randomUUID()
+}
+
+function truncate(value, limit) {
+  return value.length <= limit ? value : `${value.slice(0, limit - 1)}…`
 }
 
 /** Build one note record; `source` is the audit seam for later agent writes. */
@@ -182,6 +257,75 @@ function buildCard({ title, body, kind, source }) {
     rev: 1,
     source: source ?? { actor: 'human' },
   }
+}
+
+/** $DSH_HOME, with the desktop default as a fallback. */
+function dshHome() {
+  const fromEnv = process.env.DSH_HOME
+  return fromEnv && fromEnv.length > 0 ? fromEnv : path.join(os.homedir(), '.dsh')
+}
+
+function projectPathFor(cardId) {
+  return path.join(dshHome(), 'cardbench', 'projects', cardId)
+}
+
+/**
+ * Ensure the project directory and its ownership manifest. Only ever writes
+ * inside our own project root; an unknown or foreign manifest aborts instead
+ * of being overwritten.
+ */
+async function ensureProjectDir(card) {
+  const dir = typeof card.projectPath === 'string' && card.projectPath.length > 0
+    ? card.projectPath
+    : projectPathFor(card.id)
+  await fs.mkdir(dir, { recursive: true })
+
+  const manifestPath = path.join(dir, '.cardbench.json')
+  let raw = null
+  try {
+    raw = await fs.readFile(manifestPath, 'utf8')
+  } catch (error) {
+    if (error?.code !== 'ENOENT') throw error
+  }
+
+  if (raw !== null) {
+    let manifest = null
+    try {
+      manifest = JSON.parse(raw)
+    } catch {
+      throw new Error(`project manifest is unreadable: ${manifestPath}`)
+    }
+    if (manifest?.cardId !== card.id) {
+      throw new Error(`project directory belongs to another card: ${dir}`)
+    }
+    return dir
+  }
+
+  await fs.writeFile(manifestPath, `${JSON.stringify({
+    schemaVersion: 1,
+    cardId: card.id,
+    title: card.title,
+    createdAt: new Date().toISOString(),
+  }, null, 2)}\n`, 'utf8')
+  return dir
+}
+
+/** Compose the first-message context block for a discussion. */
+function buildDiscussionPrompt(card, message) {
+  const body = card.body.length > CONTEXT_BODY_LIMIT
+    ? `${card.body.slice(0, CONTEXT_BODY_LIMIT)}…`
+    : card.body
+  return [
+    '【白板卡片】',
+    `标题：${card.title}`,
+    `类型：${card.kind}`,
+    body.length > 0 ? '正文：' : '正文：（空）',
+    body,
+    '',
+    '【说明】以上是白板卡片的内容，本次讨论围绕它展开。',
+    '',
+    `（用户）${message}`,
+  ].join('\n')
 }
 
 /**
@@ -232,7 +376,9 @@ export function apply(ctx) {
     if (opened === null) return unavailable()
     const cards = [...opened.table(DOMAIN.table).entries()].map(([, card]) => card)
     cards.sort(byUpdatedAtDesc)
-    return json(200, { ok: true, cards, kinds: [...KINDS] })
+    const threads = [...opened.table(DOMAIN.threads).entries()].map(([, thread]) => thread)
+    threads.sort(byCreatedAtDesc)
+    return json(200, { ok: true, cards, kinds: [...KINDS], threads })
   }
 
   /**
@@ -245,7 +391,7 @@ export function apply(ctx) {
     const table = opened.table(DOMAIN.table)
     if (table.get(id) === undefined) return json(404, { ok: false, error: ERRORS.notFound })
     const card = await table.update(id, (current) => {
-      if (current.rev !== ifRev) throw new StaleRevision(current)
+      if (current.rev !== ifRev) throw new StaleRevision(current, 'card')
       return transform(current)
     })
     return json(200, { ok: true, card })
@@ -302,7 +448,146 @@ export function apply(ctx) {
           : { ...current, status, updatedAt: new Date().toISOString(), rev: current.rev + 1 }))
       }
 
+      if (verb === 'archiveThread' || verb === 'restoreThread') {
+        const id = requireId(payload)
+        const ifRev = requireIfRev(body.ifRev)
+        const table = opened.table(DOMAIN.threads)
+        if (table.get(id) === undefined) return json(404, { ok: false, error: ERRORS.notFound })
+        const archivedAt = verb === 'archiveThread' ? new Date().toISOString() : null
+        const thread = await table.update(id, (current) => {
+          if (current.rev !== ifRev) throw new StaleRevision(current, 'thread')
+          return { ...current, archivedAt, rev: current.rev + 1 }
+        })
+        return json(200, { ok: true, thread })
+      }
+
       return json(400, { ok: false, error: ERRORS.invalid, message: `unknown verb: ${String(verb)}` })
+    } catch (error) {
+      return failure(error)
+    }
+  }
+
+  /**
+   * Lazy project upgrade + first discussion.
+   * Creates resources only for a user-initiated action, and only inside our own
+   * project root; sessions and workspaces stay owned by the harness.
+   */
+  async function handleDiscuss(request) {
+    const opened = await ensureDomain()
+    if (opened === null) return unavailable()
+
+    let body
+    try {
+      body = await request.json()
+    } catch {
+      return json(400, { ok: false, error: ERRORS.invalid, message: 'body must be valid JSON' })
+    }
+    const cardId = body?.cardId
+    if (typeof cardId !== 'string' || !KEY_RE.test(cardId)) {
+      return json(400, { ok: false, error: ERRORS.invalid, message: 'cardId is missing or malformed' })
+    }
+
+    try {
+      const message = normalizeMessage(body?.message)
+      const cards = opened.table(DOMAIN.table)
+      const threadsTable = opened.table(DOMAIN.threads)
+      const card = cards.get(cardId)
+      if (card === undefined) return json(404, { ok: false, error: ERRORS.notFound })
+      if (card.status !== 'active') {
+        return json(400, { ok: false, error: ERRORS.invalid, message: 'archived cards cannot start a discussion' })
+      }
+
+      const workspaceController = ctx.get('workspaceController')
+      const sessionController = ctx.get('sessionController')
+      if (!workspaceController || !sessionController) {
+        throw new DiscussUnavailable('the harness workspace/session services are not available')
+      }
+
+      const dir = await ensureProjectDir(card)
+      const created = await workspaceController.create({ path: dir })
+      let workspace = created.workspace
+      if (created.created) {
+        const baseTitle = `${truncate(card.title, 40)} · ${card.id.slice(0, 4)}`
+        try {
+          workspace = (await workspaceController.rename({
+            workspaceId: workspace.workspaceId,
+            title: baseTitle,
+          })).workspace
+        } catch (error) {
+          if (error?.code !== 'workspace/name-conflict') throw error
+          workspace = (await workspaceController.rename({
+            workspaceId: workspace.workspaceId,
+            title: `${truncate(card.title, 36)} · ${card.id.slice(0, 8)}`,
+          })).workspace
+        }
+      }
+
+      const sessionCreated = await sessionController.create({ workspaceId: workspace.workspaceId })
+      const sessionId = sessionCreated?.sessionId
+      if (typeof sessionId !== 'string' || sessionId.length === 0) {
+        throw new Error('session creation returned no session id')
+      }
+
+      let promptError = null
+      try {
+        await sessionController.prompt({
+          requestId: `cardbench-${randomUUID()}`,
+          sessionId,
+          mode: 'queue',
+          content: [{ type: 'text', text: buildDiscussionPrompt(card, message) }],
+        }, AbortSignal.timeout(30000))
+      } catch (error) {
+        promptError = error
+      }
+
+      const existing = [...threadsTable.entries()].filter(([, thread]) => thread.cardId === card.id)
+      const title = `${truncate(card.title, 36)} · 讨论 ${existing.length + 1}`
+      try {
+        await sessionController.rename({ sessionId, title })
+      } catch (error) {
+        try {
+          ctx.logger.warn(`cardbench: session rename failed: ${String(error?.message ?? error)}`)
+        } catch {
+          /* logging only */
+        }
+      }
+
+      const now = new Date().toISOString()
+      const thread = {
+        id: randomUUID(),
+        cardId: card.id,
+        sessionId,
+        kind: 'discussion',
+        title,
+        createdAt: now,
+        archivedAt: null,
+        nativeArchivedAt: null,
+        rev: 1,
+      }
+      await threadsTable.put(thread.id, thread)
+
+      let updatedCard = card
+      if (card.projectPath !== dir) {
+        updatedCard = await cards.update(card.id, (current) => ({
+          ...current,
+          projectPath: dir,
+          updatedAt: now,
+          rev: current.rev + 1,
+        }))
+      }
+
+      if (promptError !== null) {
+        return json(502, {
+          ok: false,
+          error: ERRORS.prompt,
+          message: String(promptError?.message ?? promptError),
+          sessionId,
+          thread,
+          card: updatedCard,
+        })
+      }
+
+      return json(200, { ok: true, sessionId, thread, card: updatedCard })
     } catch (error) {
       return failure(error)
     }
@@ -311,6 +596,7 @@ export function apply(ctx) {
   const routes = [
     { path: ROUTES.cards, methods: ['GET'], handler: handleList },
     { path: ROUTES.dispatch, methods: ['POST'], handler: handleDispatch },
+    { path: ROUTES.discuss, methods: ['POST'], handler: handleDiscuss },
   ]
 
   for (const route of routes) {

@@ -15,11 +15,12 @@ export const KINDS = ['idea', 'reminder', 'reference']
 export const STATUSES = ['active', 'archived']
 
 /** Write verbs accepted by `dispatch`. */
-export const VERBS = ['create', 'update', 'archive', 'restore']
+export const VERBS = ['create', 'update', 'archive', 'restore', 'archiveThread', 'restoreThread']
 
 /** Record limits (code points, enforced on both ends). */
 export const MAX_TITLE = 200
 export const MAX_BODY = 4000
+export const MAX_MESSAGE = 4000
 
 /** Stable error codes surfaced to the client. */
 export const ERRORS = {
@@ -27,6 +28,8 @@ export const ERRORS = {
   notFound: 'not_found',
   stale: 'stale_revision',
   storage: 'storage_unavailable',
+  discuss: 'discuss_unavailable',
+  prompt: 'prompt_failed',
   internal: 'internal',
 }
 
@@ -35,10 +38,15 @@ export const DOMAIN = {
   name: 'cardbench',
   version: 1,
   table: 'cards',
+  threads: 'threads',
 }
+
+/** Thread (discussion) kinds; `discussion` is the only one in v0.0.2. */
+export const THREAD_KINDS = ['discussion']
 
 /** HTTP paths; `connection.fetch.register` requires the full `/api/` prefix (P04). */
 export const ROUTES = {
   cards: '/api/cardbench/cards',
   dispatch: '/api/cardbench/dispatch',
+  discuss: '/api/cardbench/discuss',
 }

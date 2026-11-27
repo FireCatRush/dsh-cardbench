@@ -21,7 +21,11 @@ window.__ModuleLoader__.load({
 
     const NS = 'cardbench'
     const PANEL_ID = 'cardbench'
-    const API = { cards: '/api/cardbench/cards', dispatch: '/api/cardbench/dispatch' }
+    const API = {
+      cards: '/api/cardbench/cards',
+      dispatch: '/api/cardbench/dispatch',
+      discuss: '/api/cardbench/discuss',
+    }
     const KIND_ORDER = ['idea', 'reminder', 'reference']
 
     /** Set by `apply`; falls back to the key so a missing dictionary never throws. */
@@ -40,13 +44,19 @@ window.__ModuleLoader__.load({
     let state = {
       phase: 'idle',
       cards: [],
+      threads: [],
       kinds: KIND_ORDER.slice(),
       query: '',
       composer: '',
       composerKind: 'idea',
-      editingId: null,
-      editText: '',
-      editKind: 'idea',
+      openCardId: null,
+      drawerEditing: false,
+      drawerDraft: '',
+      drawerKind: 'idea',
+      discussDraft: '',
+      discussBusy: false,
+      drawerError: null,
+      showArchivedThreads: false,
       error: null,
       toast: null,
       busy: false,
@@ -133,6 +143,7 @@ window.__ModuleLoader__.load({
         set({
           phase: 'ready',
           cards: sortCards(Array.isArray(data?.cards) ? data.cards : []),
+          threads: Array.isArray(data?.threads) ? data.threads : [],
           kinds: Array.isArray(data?.kinds) && data.kinds.length > 0 ? data.kinds : KIND_ORDER.slice(),
           error: null,
         })
@@ -155,6 +166,9 @@ window.__ModuleLoader__.load({
         set({ busy: false })
       }
     }
+
+    /** Client-side services captured lazily; absent in a bare profile. */
+    const clientServices = { uiWorkspace: null, workspaces: null }
 
     // ---------------------------------------------------------------- actions
     /** First line is the title; the rest is the body — one box, one gesture. */
@@ -193,28 +207,134 @@ window.__ModuleLoader__.load({
       }
     }
 
-    function beginEdit(card) {
+    function findCard(cardId) {
+      return state.cards.find((card) => card.id === cardId) ?? null
+    }
+
+    function openCard(cardId) {
       set({
-        editingId: card.id,
-        editText: card.body ? `${card.title}\n${card.body}` : card.title,
-        editKind: card.kind,
+        openCardId: cardId,
+        drawerEditing: false,
+        drawerDraft: '',
+        drawerError: null,
+        discussDraft: '',
+        showArchivedThreads: false,
       })
     }
 
-    function cancelEdit() {
-      set({ editingId: null, editText: '', editKind: 'idea' })
+    function closeDrawer() {
+      set({ openCardId: null, drawerEditing: false, drawerDraft: '', drawerError: null })
     }
 
-    async function saveEdit(card) {
-      const { title, body } = splitNote(state.editText)
+    function beginDrawerEdit(card) {
+      set({
+        drawerEditing: true,
+        drawerDraft: card.body ? `${card.title}\n${card.body}` : card.title,
+        drawerKind: card.kind,
+        drawerError: null,
+      })
+    }
+
+    function cancelDrawerEdit() {
+      set({ drawerEditing: false, drawerDraft: '', drawerError: null })
+    }
+
+    async function saveDrawerEdit(card) {
+      const { title, body } = splitNote(state.drawerDraft)
       if (title.length === 0) return
       try {
-        const data = await send('update', { id: card.id, title, body, kind: state.editKind }, card.rev)
+        const data = await send('update', { id: card.id, title, body, kind: state.drawerKind }, card.rev)
         upsert(data.card)
-        set({ editingId: null, editText: '', error: null })
+        set({ drawerEditing: false, drawerDraft: '', drawerError: null })
       } catch (error) {
         if (error?.code === 'stale_revision' && error.data?.card) upsert(error.data.card)
-        set({ editingId: null, editText: '', error: messageOf(error) })
+        set({ drawerError: messageOf(error) })
+      }
+    }
+
+    function setThread(thread) {
+      set({ threads: [thread, ...state.threads.filter((item) => item.id !== thread.id)] })
+    }
+
+    async function archiveThread(thread) {
+      try {
+        const data = await send('archiveThread', { id: thread.id }, thread.rev)
+        setThread(data.thread)
+        showToast(tr('toastThreadArchived'), tr('undo'), () => restoreThread(data.thread))
+      } catch (error) {
+        if (error?.code === 'stale_revision' && error.data?.thread) setThread(error.data.thread)
+        set({ drawerError: messageOf(error) })
+      }
+    }
+
+    async function restoreThread(thread) {
+      try {
+        const data = await send('restoreThread', { id: thread.id }, thread.rev)
+        setThread(data.thread)
+      } catch (error) {
+        if (error?.code === 'stale_revision' && error.data?.thread) setThread(error.data.thread)
+        set({ drawerError: messageOf(error) })
+      }
+    }
+
+    function openSession(sessionId) {
+      const ui = clientServices.uiWorkspace
+      if (!ui) {
+        set({ drawerError: tr('errNoSessionService') })
+        return false
+      }
+      try {
+        ui.openSession(sessionId)
+        return true
+      } catch (error) {
+        set({ drawerError: String(error?.message ?? error) })
+        return false
+      }
+    }
+
+    async function openProject(card) {
+      const workspaces = clientServices.workspaces
+      const ui = clientServices.uiWorkspace
+      if (!workspaces || !ui) {
+        set({ drawerError: tr('errNoSessionService') })
+        return
+      }
+      if (!card.projectPath) return
+      try {
+        const view = await workspaces.create({ path: card.projectPath })
+        ui.openWorkspace(view.workspaceId)
+      } catch (error) {
+        set({ drawerError: String(error?.message ?? error) })
+      }
+    }
+
+    async function submitDiscussion() {
+      const card = findCard(state.openCardId)
+      const message = state.discussDraft.trim()
+      if (!card || message.length === 0 || state.discussBusy) return
+      set({ discussBusy: true, drawerError: null })
+      try {
+        const data = await api(API.discuss, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ cardId: card.id, message }),
+        })
+        if (data?.card) upsert(data.card)
+        if (data?.thread) setThread(data.thread)
+        set({ discussDraft: '' })
+        openSession(data.sessionId)
+      } catch (error) {
+        if (error?.data?.thread) setThread(error.data.thread)
+        if (error?.data?.card) upsert(error.data.card)
+        set({ drawerError: messageOf(error) })
+        if (error?.data?.sessionId) {
+          const sessionId = error.data.sessionId
+          showToast(tr('discussionStarted'), tr('openDiscussion'), () => {
+            openSession(sessionId)
+          })
+        }
+      } finally {
+        set({ discussBusy: false })
       }
     }
 
@@ -222,6 +342,7 @@ window.__ModuleLoader__.load({
       try {
         const data = await send('archive', { id: card.id }, card.rev)
         upsert(data.card)
+        if (state.openCardId === card.id) closeDrawer()
         showToast(tr('toastArchived'), tr('undo'), () => restoreNote(data.card))
       } catch (error) {
         if (error?.code === 'stale_revision' && error.data?.card) upsert(error.data.card)
@@ -275,6 +396,7 @@ window.__ModuleLoader__.load({
     // ---------------------------------------------------------------- styling
     const CSS = `
 .cb-root {
+  position: relative;
   height: 100%;
   display: flex;
   flex-direction: column;
@@ -492,6 +614,133 @@ window.__ModuleLoader__.load({
   color: var(--dsw-alias-brand-primary);
   cursor: pointer;
 }
+.cb-drawer-backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 30;
+  background: rgba(0, 0, 0, 0.18);
+}
+.cb-drawer {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 31;
+  width: 420px;
+  max-width: 100%;
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  background: var(--dsw-alias-bg-base);
+  border-left: 1px solid var(--dsw-alias-border-l1);
+  box-shadow: -10px 0 28px rgba(0, 0, 0, 0.18);
+}
+.cb-drawer-head {
+  flex: none;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 14px 16px 10px;
+  border-bottom: 1px solid var(--dsw-alias-border-l1);
+}
+.cb-drawer-titles { flex: 1; min-width: 0; }
+.cb-drawer-title { margin: 0; font-size: 15px; font-weight: 600; word-break: break-word; }
+.cb-drawer-meta { margin-top: 2px; color: var(--dsw-alias-label-secondary); font-size: 11px; }
+.cb-drawer-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  padding: 14px 16px 18px;
+}
+.cb-drawer-text { margin: 0; white-space: pre-wrap; word-break: break-word; }
+.cb-drawer-actions { display: flex; gap: 8px; margin-top: 10px; }
+.cb-section-title {
+  margin: 0 0 8px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--dsw-alias-label-secondary);
+}
+.cb-project-path {
+  padding: 6px 8px;
+  border: 1px solid var(--dsw-alias-border-l1);
+  border-radius: 8px;
+  background: var(--dsw-alias-bg-layer-1);
+  color: var(--dsw-alias-label-secondary);
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.cb-project-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
+.cb-thread { display: flex; align-items: center; gap: 4px; border-bottom: 1px solid var(--dsw-alias-border-l1); }
+.cb-thread-open {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.cb-thread-open:hover .cb-thread-title { color: var(--dsw-alias-label-primary); }
+.cb-thread-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--dsw-alias-border-selected);
+}
+.cb-thread-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--dsw-alias-label-secondary);
+}
+.cb-thread-time { flex: none; font-size: 11px; color: var(--dsw-alias-label-secondary); }
+.cb-thread-archived { opacity: 0.6; }
+.cb-link {
+  align-self: flex-start;
+  padding: 4px 0;
+  border: 0;
+  background: none;
+  color: var(--dsw-alias-label-secondary);
+  font: inherit;
+  font-size: 12px;
+  text-decoration: underline;
+  cursor: pointer;
+}
+.cb-drawer-foot {
+  flex: none;
+  padding: 10px 16px 12px;
+  border-top: 1px solid var(--dsw-alias-border-l1);
+}
+.cb-drawer-foot-row { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
+.cb-drawer-foot-row .cb-muted { flex: 1; min-width: 0; }
+.cb-drawer-error {
+  margin-top: auto;
+  padding: 6px 8px;
+  border: 1px solid var(--dsw-alias-state-error-primary);
+  border-radius: 8px;
+  color: var(--dsw-alias-state-error-primary);
+  font-size: 12px;
+}
+.cb-muted { color: var(--dsw-alias-label-secondary); }
+.cb-small { font-size: 11px; }
+.cb-thread-count { margin-left: 2px; color: var(--dsw-alias-label-secondary); }
+
 @media (max-width: 520px) {
   .cb-head { padding: 12px 14px 8px; padding-top: calc(12px + var(--dsh-frame-top-clearance, 0px)); }
   .cb-scroll { padding: 2px 14px 18px; }
@@ -499,6 +748,8 @@ window.__ModuleLoader__.load({
   .cb-search { width: 120px; }
   .cb-grid { grid-template-columns: 1fr; }
   .cb-count { display: none; }
+  .cb-drawer { width: 100%; border-left: 0; }
+  .cb-drawer-backdrop { display: none; }
 }
 @media (prefers-reduced-motion: reduce) {
   .cb-actions { transition: none; }
@@ -560,7 +811,41 @@ window.__ModuleLoader__.load({
       )
     }
 
-    function EditCard({ card }) {
+    function NoteCard({ card }) {
+      const s = useStore()
+      const activeThreads = s.threads.filter((thread) => thread.cardId === card.id && !thread.archivedAt).length
+
+      return h('article', {
+        className: 'cb-note',
+        style: { '--cb-kind': kindColor(card.kind) },
+        'aria-label': card.title,
+        onClick: (event) => {
+          if (event.target && typeof event.target.closest === 'function' && event.target.closest('button')) return
+          openCard(card.id)
+        },
+      },
+      h('h2', { className: 'cb-note-title' }, card.title),
+      card.body ? h('p', { className: 'cb-note-body' }, card.body) : null,
+      h('div', { className: 'cb-note-foot' },
+        h('span', { className: 'cb-kind' }, kindLabel(card.kind)),
+        h('span', { 'aria-hidden': 'true' }, '·'),
+        h('time', { dateTime: card.updatedAt }, relTime(card.updatedAt)),
+        activeThreads > 0
+          ? h('span', { className: 'cb-thread-count' }, tr('threadCount').replace('{n}', String(activeThreads)))
+          : null,
+        h('div', { className: 'cb-actions' },
+          h('button', {
+            type: 'button',
+            className: 'cb-icon-btn cb-danger',
+            title: tr('tear'),
+            'aria-label': tr('tear'),
+            onClick: () => void archiveNote(card),
+          }, tr('tear')),
+        ),
+      ))
+    }
+
+    function DrawerEditor({ card }) {
       const s = useStore()
       const ref = React.useRef(null)
 
@@ -576,22 +861,22 @@ window.__ModuleLoader__.load({
         }
       }, [])
 
-      return h('article', { className: 'cb-note cb-note-editing', style: { '--cb-kind': kindColor(s.editKind) } },
+      return h('div', null,
         h('textarea', {
           ref,
           className: 'cb-edit-textarea',
-          rows: 6,
-          value: s.editText,
+          rows: 8,
+          value: s.drawerDraft,
           'aria-label': tr('edit'),
-          onChange: (event) => set({ editText: event.target.value }),
+          onChange: (event) => set({ drawerDraft: event.target.value }),
           onKeyDown: (event) => {
             if (event.nativeEvent?.isComposing) return
             if (event.key === 'Escape') {
               event.preventDefault()
-              cancelEdit()
+              cancelDrawerEdit()
             } else if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
               event.preventDefault()
-              void saveEdit(card)
+              void saveDrawerEdit(card)
             }
           },
         }),
@@ -600,62 +885,131 @@ window.__ModuleLoader__.load({
             key: kind,
             type: 'button',
             className: 'cb-chip',
-            'aria-pressed': s.editKind === kind,
-            onClick: () => set({ editKind: kind }),
+            'aria-pressed': s.drawerKind === kind,
+            onClick: () => set({ drawerKind: kind }),
           }, kindLabel(kind))),
           h('div', { className: 'cb-actions-edit' },
-            h('button', { type: 'button', className: 'cb-btn', onClick: cancelEdit }, tr('cancel')),
+            h('button', { type: 'button', className: 'cb-btn', onClick: cancelDrawerEdit }, tr('cancel')),
             h('button', {
               type: 'button',
               className: 'cb-btn cb-btn-primary',
               disabled: s.busy,
-              onClick: () => void saveEdit(card),
+              onClick: () => void saveDrawerEdit(card),
             }, tr('save')),
           ),
         ),
       )
     }
 
-    function NoteCard({ card }) {
-      const s = useStore()
-      if (s.editingId === card.id) return h(EditCard, { card })
-
-      function openEditor() {
-        beginEdit(card)
-      }
-
-      return h('article', {
-        className: 'cb-note',
-        style: { '--cb-kind': kindColor(card.kind) },
-        'aria-label': card.title,
-        onClick: (event) => {
-          if (event.target && typeof event.target.closest === 'function' && event.target.closest('button')) return
-          openEditor()
+    function ThreadRow({ thread, archived }) {
+      return h('div', { className: archived ? 'cb-thread cb-thread-archived' : 'cb-thread' },
+        h('button', {
+          type: 'button',
+          className: 'cb-thread-open',
+          title: tr('openDiscussion'),
+          onClick: () => openSession(thread.sessionId),
         },
-      },
-      h('h2', { className: 'cb-note-title' }, card.title),
-      card.body ? h('p', { className: 'cb-note-body' }, card.body) : null,
-      h('div', { className: 'cb-note-foot' },
-        h('span', { className: 'cb-kind' }, kindLabel(card.kind)),
-        h('span', { 'aria-hidden': 'true' }, '·'),
-        h('time', { dateTime: card.updatedAt }, relTime(card.updatedAt)),
-        h('div', { className: 'cb-actions' },
-          h('button', {
+        h('span', { className: 'cb-thread-dot', 'aria-hidden': 'true' }),
+        h('span', { className: 'cb-thread-title' }, thread.title),
+        h('span', { className: 'cb-thread-time' }, relTime(thread.createdAt))),
+        archived
+          ? h('button', { type: 'button', className: 'cb-icon-btn', onClick: () => void restoreThread(thread) }, tr('restore'))
+          : h('button', {
             type: 'button',
             className: 'cb-icon-btn',
-            title: tr('edit'),
-            'aria-label': tr('edit'),
-            onClick: () => openEditor(),
-          }, tr('edit')),
-          h('button', {
-            type: 'button',
-            className: 'cb-icon-btn cb-danger',
-            title: tr('tear'),
-            'aria-label': tr('tear'),
-            onClick: () => void archiveNote(card),
-          }, tr('tear')),
-        ),
-      ))
+            title: tr('archiveThread'),
+            'aria-label': tr('archiveThread'),
+            onClick: () => void archiveThread(thread),
+          }, tr('archive')),
+      )
+    }
+
+    function Drawer() {
+      const s = useStore()
+      const card = findCard(s.openCardId)
+      if (!card) return null
+      const threads = s.threads.filter((thread) => thread.cardId === card.id)
+      const activeThreads = threads.filter((thread) => !thread.archivedAt)
+      const archivedThreads = threads.filter((thread) => thread.archivedAt)
+
+      return h(React.Fragment, null,
+        h('div', { className: 'cb-drawer-backdrop', onClick: closeDrawer }),
+        h('aside', { className: 'cb-drawer', role: 'dialog', 'aria-label': card.title },
+          h('header', { className: 'cb-drawer-head' },
+            h('div', { className: 'cb-drawer-titles' },
+              h('h2', { className: 'cb-drawer-title' }, card.title),
+              h('div', { className: 'cb-drawer-meta' }, kindLabel(card.kind), ' · ', relTime(card.updatedAt))),
+            h('button', {
+              type: 'button',
+              className: 'cb-icon-btn',
+              title: tr('close'),
+              'aria-label': tr('close'),
+              onClick: closeDrawer,
+            }, '✕')),
+          h('div', { className: 'cb-drawer-body' },
+            s.drawerEditing
+              ? h(DrawerEditor, { card })
+              : h(React.Fragment, null,
+                card.body
+                  ? h('p', { className: 'cb-drawer-text' }, card.body)
+                  : h('p', { className: 'cb-drawer-text cb-muted' }, tr('noBody')),
+                h('div', { className: 'cb-drawer-actions' },
+                  h('button', { type: 'button', className: 'cb-btn', onClick: () => beginDrawerEdit(card) }, tr('edit')),
+                  h('button', { type: 'button', className: 'cb-btn', onClick: () => void archiveNote(card) }, tr('tear'))))
+            ,
+            h('section', null,
+              h('h3', { className: 'cb-section-title' }, tr('project')),
+              card.projectPath
+                ? h(React.Fragment, null,
+                  h('div', { className: 'cb-project-path', title: card.projectPath }, card.projectPath),
+                  h('div', { className: 'cb-project-actions' },
+                    h('button', { type: 'button', className: 'cb-btn', onClick: () => void openProject(card) }, tr('openProject')),
+                    h('span', { className: 'cb-muted cb-small' }, tr('projectHint'))))
+                : h('p', { className: 'cb-muted cb-small' }, tr('projectNotYet'))),
+            h('section', null,
+              h('h3', { className: 'cb-section-title' }, tr('discussions')),
+              activeThreads.length === 0
+                ? h('p', { className: 'cb-muted cb-small' }, tr('noThreads'))
+                : null,
+              activeThreads.map((thread) => h(ThreadRow, { key: thread.id, thread })),
+              archivedThreads.length > 0
+                ? h('button', {
+                  type: 'button',
+                  className: 'cb-link',
+                  onClick: () => set({ showArchivedThreads: !state.showArchivedThreads }),
+                }, s.showArchivedThreads
+                  ? tr('hideArchived')
+                  : tr('showArchived').replace('{n}', String(archivedThreads.length)))
+                : null,
+              s.showArchivedThreads
+                ? archivedThreads.map((thread) => h(ThreadRow, { key: thread.id, thread, archived: true }))
+                : null),
+            s.drawerError ? h('div', { className: 'cb-drawer-error', role: 'alert' }, s.drawerError) : null),
+          h('footer', { className: 'cb-drawer-foot' },
+            h('textarea', {
+              className: 'cb-textarea cb-drawer-input',
+              rows: 2,
+              value: s.discussDraft,
+              placeholder: tr('discussPlaceholder'),
+              'aria-label': tr('discussPlaceholder'),
+              onChange: (event) => set({ discussDraft: event.target.value }),
+              onKeyDown: (event) => {
+                if (event.nativeEvent?.isComposing) return
+                if (event.key === 'Enter' && !event.shiftKey) {
+                  event.preventDefault()
+                  void submitDiscussion()
+                }
+              },
+            }),
+            h('div', { className: 'cb-drawer-foot-row' },
+              h('span', { className: 'cb-muted cb-small' }, card.projectPath ? tr('discussHintExisting') : tr('discussHintUpgrade')),
+              h('button', {
+                type: 'button',
+                className: 'cb-btn cb-btn-primary',
+                disabled: s.discussBusy || s.discussDraft.trim().length === 0,
+                onClick: () => void submitDiscussion(),
+              }, s.discussBusy ? tr('starting') : tr('startDiscussion'))))),
+      )
     }
 
     function Toast() {
@@ -691,9 +1045,9 @@ window.__ModuleLoader__.load({
           const target = event.target
           const typing = target && (target.tagName === 'TEXTAREA' || target.tagName === 'INPUT')
           if (event.key === 'Escape') {
-            if (state.editingId !== null) {
+            if (state.openCardId !== null) {
               event.preventDefault()
-              cancelEdit()
+              closeDrawer()
             } else if (typing && typeof target.blur === 'function') {
               target.blur()
             }
@@ -774,6 +1128,7 @@ window.__ModuleLoader__.load({
           h(Toast),
           h(Composer),
         ),
+        s.openCardId !== null ? h(Drawer) : null,
       )
     }
 
@@ -837,6 +1192,30 @@ window.__ModuleLoader__.load({
               minutesAgo: '{n} 分钟前',
               hoursAgo: '{n} 小时前',
               daysAgo: '{n} 天前',
+              close: '关闭',
+              noBody: '暂无正文',
+              project: '项目',
+              openProject: '打开项目',
+              projectHint: '会话在 DSH 工作区里管理',
+              projectNotYet: '还不是项目。第一次讨论会把这张便签升级成一个独立项目（建文件夹 + 工作区），会话由 DSH 管理。',
+              discussions: '讨论',
+              noThreads: '还没有讨论。说说你想围绕这张便签聊什么。',
+              showArchived: '显示已归档（{n}）',
+              hideArchived: '收起已归档',
+              archiveThread: '归档',
+              archive: '归档',
+              restore: '恢复',
+              openDiscussion: '打开讨论',
+              discussPlaceholder: '新讨论：先说一句…（Enter 开始，Shift+Enter 换行）',
+              discussHintUpgrade: '第一次讨论会创建项目文件夹与工作区',
+              discussHintExisting: '会在 DSH 里打开新会话',
+              startDiscussion: '开始讨论',
+              starting: '正在打开…',
+              toastThreadArchived: '已归档一条讨论',
+              threadCount: '讨论 {n}',
+              errNoSessionService: '打不开会话：客户端服务不可用',
+              discussionStarted: '讨论已创建',
+              open: '打开',
             },
             en: {
               panel: 'Whiteboard',
@@ -848,7 +1227,7 @@ window.__ModuleLoader__.load({
               'kind.reminder': 'Reminder',
               'kind.reference': 'Reference',
               stick: 'Stick',
-              empty: 'The board is empty. Press N, or write in the box above.',
+              empty: 'The board is empty. Press N, or write in the box below.',
               noMatch: 'No notes match',
               loading: 'Loading the board…',
               loadFailed: 'The board could not be loaded. Check the error below, then retry.',
@@ -871,6 +1250,30 @@ window.__ModuleLoader__.load({
               minutesAgo: '{n} min ago',
               hoursAgo: '{n} h ago',
               daysAgo: '{n} d ago',
+              close: 'Close',
+              noBody: 'No body',
+              project: 'Project',
+              openProject: 'Open project',
+              projectHint: 'Sessions are managed in the DSH workspace',
+              projectNotYet: 'Not a project yet. The first discussion turns this note into its own project (folder + workspace); DSH manages the sessions.',
+              discussions: 'Discussions',
+              noThreads: 'No discussions yet. Say what you want to explore around this note.',
+              showArchived: 'Show archived ({n})',
+              hideArchived: 'Hide archived',
+              archiveThread: 'Archive',
+              archive: 'Archive',
+              restore: 'Restore',
+              openDiscussion: 'Open discussion',
+              discussPlaceholder: 'New discussion: say something… (Enter to start, Shift+Enter for a new line)',
+              discussHintUpgrade: 'The first discussion creates the project folder and workspace',
+              discussHintExisting: 'Opens a new session in DSH',
+              startDiscussion: 'Start discussion',
+              starting: 'Opening…',
+              toastThreadArchived: 'Discussion archived',
+              threadCount: '{n} discussions',
+              errNoSessionService: 'Cannot open the session: client service unavailable',
+              discussionStarted: 'Discussion created',
+              open: 'Open',
             },
           }), 'cardbench: dictionaries')
           noteSeat('locale', true)
@@ -882,6 +1285,23 @@ window.__ModuleLoader__.load({
           translate = ctx.locale.bind(NS)
         } catch (error) {
           noteSeat('locale.bind', false, error)
+        }
+
+        // Optional navigation services used by the discussion drawer.
+        try {
+          ctx.inject(['uiWorkspace', 'workspaces'], (scope) => {
+            scope.effect(() => {
+              clientServices.uiWorkspace = scope.uiWorkspace
+              clientServices.workspaces = scope.workspaces
+              noteSeat('clientServices', true)
+              return () => {
+                clientServices.uiWorkspace = null
+                clientServices.workspaces = null
+              }
+            }, 'cardbench: client services')
+          })
+        } catch (error) {
+          noteSeat('clientServices', false, `inject: ${String(error?.message ?? error)}`)
         }
 
         // Full page: keyed `main` slot. `key` must equal the panellist `id`.
