@@ -166,6 +166,7 @@ window.__ModuleLoader__.load({
     }
 
     let composerElement = null
+    let boardElement = null
     function focusComposer() {
       try {
         composerElement?.focus()
@@ -181,6 +182,11 @@ window.__ModuleLoader__.load({
         const data = await send('create', { title, body, kind: state.composerKind })
         upsert(data.card)
         set({ composer: '', error: null })
+        try {
+          if (boardElement) boardElement.scrollTop = 0
+        } catch {
+          /* scrolling is best-effort */
+        }
         focusComposer()
       } catch (error) {
         set({ error: messageOf(error) })
@@ -270,15 +276,28 @@ window.__ModuleLoader__.load({
     const CSS = `
 .cb-root {
   height: 100%;
-  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
   box-sizing: border-box;
-  padding: 20px 24px 40px;
-  padding-top: calc(20px + var(--dsh-frame-top-clearance, 0px));
   color: var(--dsw-alias-label-primary);
   background: var(--dsw-alias-bg-base);
   font: 13px/1.55 system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
 }
-.cb-head { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; }
+.cb-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 16px 24px 10px;
+  padding-top: calc(16px + var(--dsh-frame-top-clearance, 0px));
+}
+.cb-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 2px 24px 24px;
+}
 .cb-title { margin: 0; font-size: 16px; font-weight: 600; }
 .cb-count { color: var(--dsw-alias-label-secondary); font-size: 12px; font-variant-numeric: tabular-nums; }
 .cb-search {
@@ -296,19 +315,28 @@ window.__ModuleLoader__.load({
   outline: 1px solid var(--dsw-alias-brand-primary);
   outline-offset: 1px;
 }
+.cb-dock {
+  position: relative;
+  flex: none;
+  padding: 10px 24px 14px;
+  border-top: 1px solid var(--dsw-alias-border-l1);
+  background: var(--dsw-alias-bg-base);
+}
 .cb-composer {
   border: 1px solid var(--dsw-alias-border-l1);
   background: var(--dsw-alias-bg-layer-1);
   border-radius: var(--dsw-radius-panel, 12px);
   padding: 10px 12px;
-  margin-bottom: 18px;
+  margin-bottom: 0;
 }
 .cb-composer:focus-within { border-color: var(--dsw-alias-brand-primary); }
 .cb-textarea {
   width: 100%;
   box-sizing: border-box;
-  min-height: 48px;
-  resize: vertical;
+  min-height: 44px;
+  max-height: 140px;
+  overflow-y: auto;
+  resize: none;
   border: 0;
   padding: 0;
   background: transparent;
@@ -434,14 +462,16 @@ window.__ModuleLoader__.load({
 }
 .cb-error .cb-btn { margin-left: auto; }
 .cb-toast {
-  position: fixed;
+  position: absolute;
   left: 50%;
-  bottom: 24px;
+  bottom: calc(100% + 10px);
   transform: translateX(-50%);
   z-index: 50;
   display: flex;
   align-items: center;
   gap: 12px;
+  max-width: calc(100% - 32px);
+  box-sizing: border-box;
   padding: 8px 14px;
   border-radius: 10px;
   color: var(--dsw-alias-label-primary);
@@ -459,7 +489,9 @@ window.__ModuleLoader__.load({
   cursor: pointer;
 }
 @media (max-width: 520px) {
-  .cb-root { padding: 14px 14px 32px; padding-top: calc(14px + var(--dsh-frame-top-clearance, 0px)); }
+  .cb-head { padding: 12px 14px 8px; padding-top: calc(12px + var(--dsh-frame-top-clearance, 0px)); }
+  .cb-scroll { padding: 2px 14px 18px; }
+  .cb-dock { padding: 8px 14px 12px; }
   .cb-search { width: 120px; }
   .cb-grid { grid-template-columns: 1fr; }
   .cb-count { display: none; }
@@ -715,7 +747,12 @@ window.__ModuleLoader__.load({
             onChange: (event) => set({ query: event.target.value }),
           }),
         ),
-        h(Composer),
+        h('div', {
+          className: 'cb-scroll',
+          ref: (element) => {
+            boardElement = element
+          },
+        },
         s.error
           ? h('div', { className: 'cb-error', role: 'alert' },
             h('span', null, s.error),
@@ -728,8 +765,11 @@ window.__ModuleLoader__.load({
               },
             }, tr('retry')))
           : null,
-        body,
-        h(Toast),
+        body),
+        h('div', { className: 'cb-dock' },
+          h(Toast),
+          h(Composer),
+        ),
       )
     }
 
