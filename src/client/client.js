@@ -55,6 +55,10 @@ window.__ModuleLoader__.load({
       drawerKind: 'idea',
       discussDraft: '',
       discussBusy: false,
+      discussMode: 'new',
+      forkThreadId: null,
+      renamingThreadId: null,
+      renameDraft: '',
       drawerError: null,
       showArchivedThreads: false,
       error: null,
@@ -218,6 +222,10 @@ window.__ModuleLoader__.load({
         drawerDraft: '',
         drawerError: null,
         discussDraft: '',
+        discussMode: 'new',
+        forkThreadId: null,
+        renamingThreadId: null,
+        renameDraft: '',
         showArchivedThreads: false,
       })
     }
@@ -277,6 +285,35 @@ window.__ModuleLoader__.load({
       }
     }
 
+    function startFork(thread) {
+      set({ discussMode: 'fork', forkThreadId: thread.id, drawerError: null })
+    }
+
+    function cancelFork() {
+      set({ discussMode: 'new', forkThreadId: null })
+    }
+
+    function startRename(thread) {
+      set({ renamingThreadId: thread.id, renameDraft: thread.title, drawerError: null })
+    }
+
+    function cancelRename() {
+      set({ renamingThreadId: null, renameDraft: '' })
+    }
+
+    async function saveRename(thread) {
+      const title = state.renameDraft.trim()
+      if (title.length === 0) return
+      try {
+        const data = await send('renameThread', { id: thread.id, title }, thread.rev)
+        setThread(data.thread)
+        set({ renamingThreadId: null, renameDraft: '' })
+      } catch (error) {
+        if (error?.code === 'stale_revision' && error.data?.thread) setThread(error.data.thread)
+        set({ drawerError: messageOf(error) })
+      }
+    }
+
     function openSession(sessionId) {
       const ui = clientServices.uiWorkspace
       if (!ui) {
@@ -312,16 +349,19 @@ window.__ModuleLoader__.load({
       const card = findCard(state.openCardId)
       const message = state.discussDraft.trim()
       if (!card || message.length === 0 || state.discussBusy) return
+      const forking = state.discussMode === 'fork' && state.forkThreadId !== null
       set({ discussBusy: true, drawerError: null })
       try {
+        const payload = { cardId: card.id, message }
+        if (forking) payload.sourceThreadId = state.forkThreadId
         const data = await api(API.discuss, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ cardId: card.id, message }),
+          body: JSON.stringify(payload),
         })
         if (data?.card) upsert(data.card)
         if (data?.thread) setThread(data.thread)
-        set({ discussDraft: '' })
+        set({ discussDraft: '', discussMode: 'new', forkThreadId: null })
         openSession(data.sessionId)
       } catch (error) {
         if (error?.data?.thread) setThread(error.data.thread)
@@ -740,6 +780,30 @@ window.__ModuleLoader__.load({
 .cb-muted { color: var(--dsw-alias-label-secondary); }
 .cb-small { font-size: 11px; }
 .cb-thread-count { margin-left: 2px; color: var(--dsw-alias-label-secondary); }
+.cb-fork-chip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+  padding: 4px 8px;
+  border: 1px dashed var(--dsw-alias-border-l2);
+  border-radius: 8px;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+}
+.cb-fork-chip-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cb-thread-renaming { padding: 4px 0; }
+.cb-rename-input {
+  flex: 1;
+  min-width: 0;
+  padding: 4px 8px;
+  border: 1px solid var(--dsw-alias-border-selected);
+  border-radius: 6px;
+  background: var(--dsw-alias-bg-layer-1);
+  color: inherit;
+  font: inherit;
+  font-size: 12px;
+}
 
 @media (max-width: 520px) {
   .cb-head { padding: 12px 14px 8px; padding-top: calc(12px + var(--dsh-frame-top-clearance, 0px)); }
@@ -902,6 +966,32 @@ window.__ModuleLoader__.load({
     }
 
     function ThreadRow({ thread, archived }) {
+      const s = useStore()
+
+      if (s.renamingThreadId === thread.id) {
+        return h('div', { className: 'cb-thread cb-thread-renaming' },
+          h('input', {
+            className: 'cb-rename-input',
+            value: s.renameDraft,
+            autoFocus: true,
+            'aria-label': tr('renameThread'),
+            onChange: (event) => set({ renameDraft: event.target.value }),
+            onKeyDown: (event) => {
+              if (event.nativeEvent?.isComposing) return
+              if (event.key === 'Escape') {
+                event.preventDefault()
+                cancelRename()
+              } else if (event.key === 'Enter') {
+                event.preventDefault()
+                void saveRename(thread)
+              }
+            },
+          }),
+          h('button', { type: 'button', className: 'cb-icon-btn', onClick: () => void saveRename(thread) }, tr('save')),
+          h('button', { type: 'button', className: 'cb-icon-btn', onClick: cancelRename }, tr('cancel')),
+        )
+      }
+
       return h('div', { className: archived ? 'cb-thread cb-thread-archived' : 'cb-thread' },
         h('button', {
           type: 'button',
@@ -914,13 +1004,28 @@ window.__ModuleLoader__.load({
         h('span', { className: 'cb-thread-time' }, relTime(thread.createdAt))),
         archived
           ? h('button', { type: 'button', className: 'cb-icon-btn', onClick: () => void restoreThread(thread) }, tr('restore'))
-          : h('button', {
-            type: 'button',
-            className: 'cb-icon-btn',
-            title: tr('archiveThread'),
-            'aria-label': tr('archiveThread'),
-            onClick: () => void archiveThread(thread),
-          }, tr('archive')),
+          : h(React.Fragment, null,
+            h('button', {
+              type: 'button',
+              className: 'cb-icon-btn',
+              title: tr('forkThread'),
+              'aria-label': tr('forkThread'),
+              onClick: () => startFork(thread),
+            }, tr('forkThread')),
+            h('button', {
+              type: 'button',
+              className: 'cb-icon-btn',
+              title: tr('renameThread'),
+              'aria-label': tr('renameThread'),
+              onClick: () => startRename(thread),
+            }, tr('renameThread')),
+            h('button', {
+              type: 'button',
+              className: 'cb-icon-btn',
+              title: tr('archiveThread'),
+              'aria-label': tr('archiveThread'),
+              onClick: () => void archiveThread(thread),
+            }, tr('archive'))),
       )
     }
 
@@ -986,6 +1091,17 @@ window.__ModuleLoader__.load({
                 : null),
             s.drawerError ? h('div', { className: 'cb-drawer-error', role: 'alert' }, s.drawerError) : null),
           h('footer', { className: 'cb-drawer-foot' },
+            s.discussMode === 'fork' && s.forkThreadId !== null
+              ? h('div', { className: 'cb-fork-chip' },
+                h('span', { className: 'cb-fork-chip-text' }, tr('forkFrom').replace('{title}', (s.threads.find((thread) => thread.id === s.forkThreadId) ?? {}).title ?? '')),
+                h('button', {
+                  type: 'button',
+                  className: 'cb-icon-btn',
+                  title: tr('cancel'),
+                  'aria-label': tr('cancel'),
+                  onClick: cancelFork,
+                }, '✕'))
+              : null,
             h('textarea', {
               className: 'cb-textarea cb-drawer-input',
               rows: 2,
@@ -1002,13 +1118,15 @@ window.__ModuleLoader__.load({
               },
             }),
             h('div', { className: 'cb-drawer-foot-row' },
-              h('span', { className: 'cb-muted cb-small' }, card.projectPath ? tr('discussHintExisting') : tr('discussHintUpgrade')),
+              h('span', { className: 'cb-muted cb-small' }, s.discussMode === 'fork'
+                ? tr('forkHint')
+                : (card.projectPath ? tr('discussHintExisting') : tr('discussHintUpgrade'))),
               h('button', {
                 type: 'button',
                 className: 'cb-btn cb-btn-primary',
                 disabled: s.discussBusy || s.discussDraft.trim().length === 0,
                 onClick: () => void submitDiscussion(),
-              }, s.discussBusy ? tr('starting') : tr('startDiscussion'))))),
+              }, s.discussBusy ? tr('starting') : (s.discussMode === 'fork' ? tr('startFork') : tr('startDiscussion')))))),
       )
     }
 
@@ -1216,6 +1334,11 @@ window.__ModuleLoader__.load({
               errNoSessionService: '打不开会话：客户端服务不可用',
               discussionStarted: '讨论已创建',
               open: '打开',
+              renameThread: '重命名',
+              forkThread: '分叉',
+              forkFrom: '从「{title}」分叉',
+              startFork: '分叉并开始',
+              forkHint: '继承这条讨论到当前为止的上下文',
             },
             en: {
               panel: 'Whiteboard',
@@ -1274,6 +1397,11 @@ window.__ModuleLoader__.load({
               errNoSessionService: 'Cannot open the session: client service unavailable',
               discussionStarted: 'Discussion created',
               open: 'Open',
+              renameThread: 'Rename',
+              forkThread: 'Fork',
+              forkFrom: 'Fork of "{title}"',
+              startFork: 'Fork and start',
+              forkHint: 'Inherits this discussion up to now',
             },
           }), 'cardbench: dictionaries')
           noteSeat('locale', true)

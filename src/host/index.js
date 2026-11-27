@@ -33,6 +33,7 @@ import {
   KINDS,
   MAX_BODY,
   MAX_MESSAGE,
+  MAX_THREAD_TITLE,
   MAX_TITLE,
   ROUTES,
   STATUSES,
@@ -82,6 +83,12 @@ function normalizeMessage(value) {
   const message = asString(value, 'message', MAX_MESSAGE).trim()
   if (message.length === 0) invalid('message must not be empty')
   return message
+}
+
+function normalizeThreadTitle(value) {
+  const title = asString(value, 'title', MAX_THREAD_TITLE).trim()
+  if (title.length === 0) invalid('title must not be empty')
+  return title
 }
 
 function normalizeKind(value) {
@@ -165,6 +172,16 @@ function validateThread(value) {
     throw new TypeError('thread.nativeArchivedAt is invalid')
   }
   if (!Number.isInteger(thread.rev) || thread.rev < 1) throw new TypeError('thread.rev is not a positive integer')
+  if (thread.parentThreadId !== undefined) {
+    if (typeof thread.parentThreadId !== 'string' || !KEY_RE.test(thread.parentThreadId)) {
+      throw new TypeError('thread.parentThreadId is invalid')
+    }
+  }
+  if (thread.parentSessionId !== undefined) {
+    if (typeof thread.parentSessionId !== 'string' || thread.parentSessionId.length === 0) {
+      throw new TypeError('thread.parentSessionId is invalid')
+    }
+  }
   return thread
 }
 
@@ -461,6 +478,32 @@ export function apply(ctx) {
         return json(200, { ok: true, thread })
       }
 
+      if (verb === 'renameThread') {
+        const id = requireId(payload)
+        const ifRev = requireIfRev(body.ifRev)
+        const title = normalizeThreadTitle(payload.title)
+        const table = opened.table(DOMAIN.threads)
+        if (table.get(id) === undefined) return json(404, { ok: false, error: ERRORS.notFound })
+        const thread = await table.update(id, (current) => {
+          if (current.rev !== ifRev) throw new StaleRevision(current, 'thread')
+          return { ...current, title, rev: current.rev + 1 }
+        })
+        // Keep the harness session list coherent, best-effort only.
+        const sessionController = ctx.get('sessionController')
+        if (sessionController) {
+          try {
+            await sessionController.rename({ sessionId: thread.sessionId, title })
+          } catch (error) {
+            try {
+              ctx.logger.warn(`cardbench: session rename failed: ${String(error?.message ?? error)}`)
+            } catch {
+              /* logging only */
+            }
+          }
+        }
+        return json(200, { ok: true, thread })
+      }
+
       return json(400, { ok: false, error: ERRORS.invalid, message: `unknown verb: ${String(verb)}` })
     } catch (error) {
       return failure(error)
@@ -520,6 +563,95 @@ export function apply(ctx) {
             title: `${truncate(card.title, 36)} · ${card.id.slice(0, 8)}`,
           })).workspace
         }
+      }
+
+      const sourceThreadId = body?.sourceThreadId
+      if (sourceThreadId !== undefined) {
+        if (typeof sourceThreadId !== 'string' || !KEY_RE.test(sourceThreadId)) {
+          return json(400, { ok: false, error: ERRORS.invalid, message: 'sourceThreadId is malformed' })
+        }
+        const source = threadsTable.get(sourceThreadId)
+        if (source === undefined) return json(404, { ok: false, error: ERRORS.notFound })
+        if (source.cardId !== card.id) {
+          return json(400, { ok: false, error: ERRORS.invalid, message: 'sourceThreadId belongs to another card' })
+        }
+
+        let childSessionId
+        try {
+          const child = await sessionController.fork({ sessionId: source.sessionId })
+          childSessionId = child?.sessionId
+        } catch (error) {
+          return json(502, {
+            ok: false,
+            error: 'fork_failed',
+            message: `could not fork the discussion: ${String(error?.message ?? error)}`,
+          })
+        }
+        if (typeof childSessionId !== 'string' || childSessionId.length === 0) {
+          return json(502, { ok: false, error: 'fork_failed', message: 'fork returned no session id' })
+        }
+
+        let forkPromptError = null
+        try {
+          await sessionController.prompt({
+            requestId: `cardbench-${randomUUID()}`,
+            sessionId: childSessionId,
+            mode: 'queue',
+            content: [{ type: 'text', text: buildDiscussionPrompt(card, message) }],
+          }, AbortSignal.timeout(30000))
+        } catch (error) {
+          forkPromptError = error
+        }
+
+        const siblings = [...threadsTable.entries()].filter(([, thread]) => thread.cardId === card.id)
+        const forkTitle = `${truncate(card.title, 30)} · 分叉 ${siblings.length + 1}`
+        try {
+          await sessionController.rename({ sessionId: childSessionId, title: forkTitle })
+        } catch (error) {
+          try {
+            ctx.logger.warn(`cardbench: session rename failed: ${String(error?.message ?? error)}`)
+          } catch {
+            /* logging only */
+          }
+        }
+
+        const forkedAt = new Date().toISOString()
+        const forkedThread = {
+          id: randomUUID(),
+          cardId: card.id,
+          sessionId: childSessionId,
+          kind: 'discussion',
+          title: forkTitle,
+          createdAt: forkedAt,
+          archivedAt: null,
+          nativeArchivedAt: null,
+          parentThreadId: source.id,
+          parentSessionId: source.sessionId,
+          rev: 1,
+        }
+        await threadsTable.put(forkedThread.id, forkedThread)
+
+        let forkedCard = card
+        if (card.projectPath !== dir) {
+          forkedCard = await cards.update(card.id, (current) => ({
+            ...current,
+            projectPath: dir,
+            updatedAt: forkedAt,
+            rev: current.rev + 1,
+          }))
+        }
+
+        if (forkPromptError !== null) {
+          return json(502, {
+            ok: false,
+            error: ERRORS.prompt,
+            message: String(forkPromptError?.message ?? forkPromptError),
+            sessionId: childSessionId,
+            thread: forkedThread,
+            card: forkedCard,
+          })
+        }
+        return json(200, { ok: true, sessionId: childSessionId, thread: forkedThread, card: forkedCard })
       }
 
       const sessionCreated = await sessionController.create({ workspaceId: workspace.workspaceId })

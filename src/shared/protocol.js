@@ -15,12 +15,13 @@ export const KINDS = ['idea', 'reminder', 'reference']
 export const STATUSES = ['active', 'archived']
 
 /** Write verbs accepted by `dispatch`. */
-export const VERBS = ['create', 'update', 'archive', 'restore', 'archiveThread', 'restoreThread']
+export const VERBS = ['create', 'update', 'archive', 'restore', 'archiveThread', 'restoreThread', 'renameThread']
 
 /** Record limits (code points, enforced on both ends). */
 export const MAX_TITLE = 200
 export const MAX_BODY = 4000
 export const MAX_MESSAGE = 4000
+export const MAX_THREAD_TITLE = 120
 
 /** Stable error codes surfaced to the client. */
 export const ERRORS = {
