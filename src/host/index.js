@@ -328,8 +328,7 @@ async function ensureProjectDir(card) {
 }
 
 /** Compose the first-message context block for a discussion. */
-function buildDiscussionPrompt(card, message) {
-  const body = card.body.length > CONTEXT_BODY_LIMIT
+function buildDiscussionPrompt(card, message) {  const body = card.body.length > CONTEXT_BODY_LIMIT
     ? `${card.body.slice(0, CONTEXT_BODY_LIMIT)}…`
     : card.body
   return [
@@ -343,6 +342,170 @@ function buildDiscussionPrompt(card, message) {
     '',
     `（用户）${message}`,
   ].join('\n')
+}
+
+// ---------------------------------------------------------------- agent tool
+// A raw ToolDefinition (no `defineTool` import) because a linked bundle must
+// stay dependency-free (P13). `parameters` is the supported JSON Schema subset
+// that the registry validates before exposing the tool to a model.
+
+const TOOL_PARAMETERS = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    action: {
+      type: 'string',
+      enum: ['list', 'get', 'create', 'update', 'archive', 'restore'],
+      description: 'Operation to perform.',
+    },
+    id: { type: 'string', description: 'Card id for get/update/archive/restore.' },
+    title: { type: 'string', description: 'Card title for create/update; at most 200 characters.' },
+    body: { type: 'string', description: 'Card body for create/update; at most 4000 characters.' },
+    kind: { type: 'string', enum: [...KINDS], description: 'Sticky-note kind.' },
+    ifRev: { type: 'integer', description: 'Current card revision; required for update/archive/restore.' },
+    includeArchived: { type: 'boolean', description: 'Also list archived cards.' },
+    limit: { type: 'integer', description: 'Maximum cards returned by list; default 50, max 200.' },
+  },
+  required: ['action'],
+}
+
+const TOOL_OUTPUT_SCHEMA = {
+  type: 'object',
+  additionalProperties: true,
+  properties: {
+    ok: { type: 'boolean' },
+    action: { type: 'string' },
+    card: { type: 'object', additionalProperties: true },
+    cards: { type: 'array', items: { type: 'object', additionalProperties: true } },
+    threads: { type: 'array', items: { type: 'object', additionalProperties: true } },
+    message: { type: 'string' },
+  },
+  required: ['ok', 'action'],
+}
+
+function renderToolResult(_args, value) {
+  const lines = []
+  if (Array.isArray(value?.cards)) {
+    lines.push(`${value.cards.length} card(s)`)
+    for (const card of value.cards) {
+      const discussions = card.discussions > 0 ? `  ${card.discussions} discussion(s)` : ''
+      lines.push(`- ${card.id}  [${card.kind}/${card.status}] ${card.title}  rev ${card.rev}${discussions}`)
+    }
+  } else if (value?.card) {
+    const card = value.card
+    lines.push(`${card.title}  [${card.kind}/${card.status}]  rev ${card.rev}  id ${card.id}`)
+    if (card.projectPath) lines.push(`project: ${card.projectPath}`)
+    if (card.body) lines.push(card.body)
+    if (Array.isArray(value.threads)) {
+      for (const thread of value.threads) {
+        lines.push(`- ${thread.archivedAt ? '(archived) ' : ''}${thread.title}  ${thread.sessionId}`)
+      }
+    }
+  } else if (value?.message) {
+    lines.push(value.message)
+  }
+  return [{ type: 'text', text: lines.join('\n') || 'ok' }]
+}
+
+/** One tool action over the open domain; throws to surface a model-facing error. */
+async function runToolAction(opened, args) {
+  const action = typeof args?.action === 'string' ? args.action : ''
+  const cards = opened.table(DOMAIN.table)
+  const threadsTable = opened.table(DOMAIN.threads)
+  const allThreads = () => [...threadsTable.entries()].map(([, thread]) => thread)
+
+  if (action === 'list') {
+    const includeArchived = args.includeArchived === true
+    const limit = Number.isInteger(args.limit) ? Math.max(1, Math.min(200, args.limit)) : 50
+    const counts = new Map()
+    for (const thread of allThreads()) {
+      if (thread.archivedAt) continue
+      counts.set(thread.cardId, (counts.get(thread.cardId) ?? 0) + 1)
+    }
+    const visible = [...cards.entries()]
+      .map(([, card]) => card)
+      .filter((card) => includeArchived || card.status === 'active')
+      .sort(byUpdatedAtDesc)
+      .slice(0, limit)
+      .map((card) => ({
+        id: card.id,
+        title: card.title,
+        kind: card.kind,
+        status: card.status,
+        rev: card.rev,
+        updatedAt: card.updatedAt,
+        projectPath: card.projectPath ?? null,
+        discussions: counts.get(card.id) ?? 0,
+      }))
+    return { ok: true, action, cards: visible }
+  }
+
+  if (action === 'get') {
+    const id = requireId(args)
+    const card = cards.get(id)
+    if (card === undefined) throw new Error(`card not found: ${id}`)
+    const threads = allThreads().filter((thread) => thread.cardId === id).sort(byCreatedAtDesc)
+    return { ok: true, action, card, threads }
+  }
+
+  if (action === 'create') {
+    const card = buildCard({
+      title: normalizeTitle(args.title),
+      body: normalizeBody(args.body ?? ''),
+      kind: normalizeKind(args.kind ?? 'idea'),
+      source: { actor: 'agent' },
+    })
+    await cards.put(card.id, card)
+    return { ok: true, action, card }
+  }
+
+  if (action === 'update') {
+    const id = requireId(args)
+    const ifRev = requireIfRev(args.ifRev)
+    if (cards.get(id) === undefined) throw new Error(`card not found: ${id}`)
+    const card = await cards.update(id, (current) => {
+      if (current.rev !== ifRev) throw new StaleRevision(current, 'card')
+      return {
+        ...current,
+        title: args.title === undefined ? current.title : normalizeTitle(args.title),
+        body: args.body === undefined ? current.body : normalizeBody(args.body),
+        kind: args.kind === undefined ? current.kind : normalizeKind(args.kind),
+        updatedAt: new Date().toISOString(),
+        rev: current.rev + 1,
+      }
+    })
+    return { ok: true, action, card }
+  }
+
+  if (action === 'archive' || action === 'restore') {
+    const id = requireId(args)
+    const ifRev = requireIfRev(args.ifRev)
+    if (cards.get(id) === undefined) throw new Error(`card not found: ${id}`)
+    const status = action === 'archive' ? 'archived' : 'active'
+    const card = await cards.update(id, (current) => {
+      if (current.rev !== ifRev) throw new StaleRevision(current, 'card')
+      return current.status === status
+        ? current
+        : { ...current, status, updatedAt: new Date().toISOString(), rev: current.rev + 1 }
+    })
+    return { ok: true, action, card }
+  }
+
+  throw new Error(`unknown action: ${action}`)
+}
+
+function createCardbenchTool(ensureDomain) {
+  return {
+    name: 'cardbench',
+    description: 'Read and edit the Cardbench whiteboard of sticky notes. list finds cards, get returns one card with its discussions, create/update/archive/restore change a card. update, archive and restore require ifRev from a previous read.',
+    parameters: TOOL_PARAMETERS,
+    output: { schema: TOOL_OUTPUT_SCHEMA, render: renderToolResult },
+    async execute(args) {
+      const opened = await ensureDomain()
+      if (opened === null) throw new Error('cardbench storage is unavailable')
+      return runToolAction(opened, args ?? {})
+    },
+  }
 }
 
 /**
@@ -742,6 +905,22 @@ export function apply(ctx) {
     } catch (error) {
       console.error(`[cardbench] route registration failed: ${route.path}`, error)
     }
+  }
+
+  // Agent tool: optional, so a profile without the tools service still works.
+  try {
+    ctx.inject(['tools'], (scope) => {
+      scope.effect(() => {
+        try {
+          return scope.tools.register(createCardbenchTool(ensureDomain))
+        } catch (error) {
+          console.error('[cardbench] agent tool registration failed', error)
+          return () => {}
+        }
+      }, 'cardbench: agent tool')
+    })
+  } catch (error) {
+    console.error('[cardbench] tools service injection failed', error)
   }
 
   ctx.effect(() => () => {
