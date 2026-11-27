@@ -311,10 +311,14 @@ window.__ModuleLoader__.load({
   color: inherit;
   font: inherit;
 }
-.cb-search:focus-visible, .cb-textarea:focus-visible, .cb-edit-textarea:focus-visible {
-  outline: 1px solid var(--dsw-alias-brand-primary);
+.cb-search:focus-visible, .cb-btn:focus-visible, .cb-chip:focus-visible,
+.cb-icon-btn:focus-visible, .cb-toast-action:focus-visible {
+  outline: 2px solid var(--dsw-alias-border-selected);
   outline-offset: 1px;
 }
+/* Text surfaces show focus through the composer border; a ring on the
+   textarea itself reads as a stray white line over a dark board. */
+.cb-textarea:focus-visible, .cb-edit-textarea:focus-visible { outline: none; }
 .cb-dock {
   position: relative;
   flex: none;
@@ -329,7 +333,7 @@ window.__ModuleLoader__.load({
   padding: 10px 12px;
   margin-bottom: 0;
 }
-.cb-composer:focus-within { border-color: var(--dsw-alias-brand-primary); }
+.cb-composer:focus-within { border-color: var(--dsw-alias-border-selected); }
 .cb-textarea {
   width: 100%;
   box-sizing: border-box;
@@ -357,8 +361,9 @@ window.__ModuleLoader__.load({
   border: 1px solid var(--dsw-alias-border-l1);
 }
 .cb-chip[aria-pressed="true"] {
-  color: var(--dsw-alias-brand-primary);
-  border-color: var(--dsw-alias-brand-primary);
+  color: var(--dsw-alias-label-primary);
+  border-color: var(--dsw-alias-border-selected);
+  background: var(--dsw-alias-bg-layer-2);
 }
 .cb-btn {
   font: inherit;
@@ -426,7 +431,6 @@ window.__ModuleLoader__.load({
   cursor: pointer;
 }
 .cb-icon-btn:hover { background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-primary); }
-.cb-icon-btn:focus-visible { outline: 1px solid var(--dsw-alias-brand-primary); outline-offset: 1px; }
 .cb-danger:hover { color: var(--dsw-alias-state-error-primary); }
 .cb-edit-textarea {
   width: 100%;
