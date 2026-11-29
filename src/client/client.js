@@ -46,6 +46,8 @@ window.__ModuleLoader__.load({
       cards: [],
       threads: [],
       kinds: KIND_ORDER.slice(),
+      boardStatus: 'active',
+      noteErrors: {},
       query: '',
       composer: '',
       composerKind: 'idea',
@@ -348,7 +350,7 @@ window.__ModuleLoader__.load({
     async function submitDiscussion() {
       const card = findCard(state.openCardId)
       const message = state.discussDraft.trim()
-      if (!card || message.length === 0 || state.discussBusy) return
+      if (!card || card.status !== 'active' || card.pendingAction || message.length === 0 || state.discussBusy) return
       const forking = state.discussMode === 'fork' && state.forkThreadId !== null
       set({ discussBusy: true, drawerError: null })
       try {
@@ -378,26 +380,39 @@ window.__ModuleLoader__.load({
       }
     }
 
-    async function archiveNote(card) {
+    async function changeNoteStatus(card, action) {
+      if (state.busy || state.discussBusy) return
+      const noteErrors = { ...state.noteErrors }
+      delete noteErrors[card.id]
+      set({ noteErrors })
       try {
-        const data = await send('archive', { id: card.id }, card.rev)
+        const data = await send(action, { id: card.id }, card.rev)
         upsert(data.card)
         if (state.openCardId === card.id) closeDrawer()
-        showToast(tr('toastArchived'), tr('undo'), () => restoreNote(data.card))
+        if (action === 'archive') {
+          showToast(tr('toastArchived'), tr('undo'), () => changeNoteStatus(data.card, 'restore'))
+        } else {
+          showToast(tr('toastRestored'), null, null)
+        }
       } catch (error) {
-        if (error?.code === 'stale_revision' && error.data?.card) upsert(error.data.card)
-        set({ error: messageOf(error) })
-      }
-    }
-
-    async function restoreNote(card) {
-      try {
-        const data = await send('restore', { id: card.id }, card.rev)
-        upsert(data.card)
-        showToast(tr('toastRestored'), null, null)
-      } catch (error) {
-        if (error?.code === 'stale_revision' && error.data?.card) upsert(error.data.card)
-        set({ error: messageOf(error) })
+        const current = error?.data?.card || card
+        if (error?.data?.card) upsert(current)
+        const failures = error?.data?.failedThreads || []
+        const detail = failures.map((thread) => {
+          const reason = thread.code === 'workspace/session-active'
+            ? tr('sessionRunning')
+            : thread.message || thread.code || tr('errGeneric')
+          return `${thread.title || thread.sessionId} — ${reason}`
+        }).join('\n')
+        const message = error?.code === 'session_sync_failed'
+          ? [tr('syncFailed'), detail || messageOf(error)].join('\n')
+          : messageOf(error)
+        // Undo can fail while the archived note is outside the current view.
+        if (state.boardStatus !== current.status) {
+          closeDrawer()
+          set({ boardStatus: current.status, query: '' })
+        }
+        set({ noteErrors: { ...state.noteErrors, [card.id]: message } })
       }
     }
 
@@ -449,6 +464,7 @@ window.__ModuleLoader__.load({
 .cb-head {
   flex: none;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 10px;
   padding: 16px 24px 10px;
@@ -488,6 +504,7 @@ window.__ModuleLoader__.load({
   border-top: 1px solid var(--dsw-alias-border-l1);
   background: var(--dsw-alias-bg-base);
 }
+.cb-toast-host { position: relative; flex: none; }
 .cb-composer {
   border: 1px solid var(--dsw-alias-border-l1);
   background: var(--dsw-alias-bg-layer-1);
@@ -560,6 +577,9 @@ window.__ModuleLoader__.load({
 .cb-note:hover { border-color: var(--dsw-alias-border-l2); border-left-color: var(--cb-kind, var(--dsw-alias-brand-primary)); }
 .cb-note-editing { cursor: default; }
 .cb-note-title { margin: 0 0 4px; font-size: 13px; font-weight: 600; word-break: break-word; }
+.cb-note-open { padding: 0; border: 0; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.cb-note-open:focus-visible { outline: 2px solid var(--dsw-alias-border-selected); }
+.cb-note-error { white-space: pre-line; overflow-wrap: anywhere; margin: 5px 0; color: var(--dsw-alias-state-error-primary); }
 .cb-note-body {
   margin: 0;
   color: var(--dsw-alias-label-secondary);
@@ -582,6 +602,8 @@ window.__ModuleLoader__.load({
 .cb-kind { color: var(--cb-kind, var(--dsw-alias-label-secondary)); }
 .cb-actions { display: flex; gap: 2px; margin-left: auto; opacity: 0; transition: opacity 0.12s ease; }
 .cb-note:hover .cb-actions, .cb-note:focus-within .cb-actions, .cb-note:focus .cb-actions { opacity: 1; }
+.cb-actions-visible { opacity: 1; }
+@media (hover: none) { .cb-actions { opacity: 1; } }
 .cb-icon-btn {
   font: inherit;
   font-size: 11px;
@@ -593,7 +615,6 @@ window.__ModuleLoader__.load({
   cursor: pointer;
 }
 .cb-icon-btn:hover { background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-primary); }
-.cb-danger:hover { color: var(--dsw-alias-state-error-primary); }
 .cb-edit-textarea {
   width: 100%;
   box-sizing: border-box;
@@ -875,6 +896,27 @@ window.__ModuleLoader__.load({
       )
     }
 
+    function NoteStatusButton({ card, className }) {
+      const s = useStore()
+      const action = card.pendingAction || (card.status === 'active' ? 'archive' : 'restore')
+      const hasThreads = s.threads.some((thread) => thread.cardId === card.id)
+      const label = card.pendingAction
+        ? tr(action === 'archive' ? 'retryArchive' : 'retryRestore')
+        : tr(action === 'restore' ? 'restore' : (hasThreads ? 'tearWithSessions' : 'tear'))
+      return h('button', {
+        type: 'button',
+        className,
+        disabled: s.busy || s.discussBusy,
+        onClick: () => void changeNoteStatus(card, action),
+      }, label)
+    }
+
+    function NoteStatusError({ card }) {
+      const s = useStore()
+      const message = s.noteErrors[card.id] || (card.pendingAction ? tr('syncPending') : '')
+      return message ? h('p', { className: 'cb-note-error', role: 'alert' }, message) : null
+    }
+
     function NoteCard({ card }) {
       const s = useStore()
       const activeThreads = s.threads.filter((thread) => thread.cardId === card.id && !thread.archivedAt).length
@@ -888,8 +930,10 @@ window.__ModuleLoader__.load({
           openCard(card.id)
         },
       },
-      h('h2', { className: 'cb-note-title' }, card.title),
+      h('h2', { className: 'cb-note-title' },
+        h('button', { type: 'button', className: 'cb-note-open', onClick: () => openCard(card.id) }, card.title)),
       card.body ? h('p', { className: 'cb-note-body' }, card.body) : null,
+      h(NoteStatusError, { card }),
       h('div', { className: 'cb-note-foot' },
         h('span', { className: 'cb-kind' }, kindLabel(card.kind)),
         h('span', { 'aria-hidden': 'true' }, '·'),
@@ -897,14 +941,8 @@ window.__ModuleLoader__.load({
         activeThreads > 0
           ? h('span', { className: 'cb-thread-count' }, tr('threadCount').replace('{n}', String(activeThreads)))
           : null,
-        h('div', { className: 'cb-actions' },
-          h('button', {
-            type: 'button',
-            className: 'cb-icon-btn cb-danger',
-            title: tr('tear'),
-            'aria-label': tr('tear'),
-            onClick: () => void archiveNote(card),
-          }, tr('tear')),
+        h('div', { className: card.pendingAction || card.status === 'archived' ? 'cb-actions cb-actions-visible' : 'cb-actions' },
+          h(NoteStatusButton, { card, className: 'cb-icon-btn' }),
         ),
       ))
     }
@@ -965,8 +1003,14 @@ window.__ModuleLoader__.load({
       )
     }
 
-    function ThreadRow({ thread, archived }) {
+    function ThreadRow({ thread, archived, readOnly }) {
       const s = useStore()
+
+      if (readOnly) {
+        return h('div', { className: 'cb-thread' },
+          h('span', { className: 'cb-thread-title' }, thread.title),
+          h('span', { className: 'cb-thread-time' }, relTime(thread.createdAt)))
+      }
 
       if (s.renamingThreadId === thread.id) {
         return h('div', { className: 'cb-thread cb-thread-renaming' },
@@ -1033,6 +1077,7 @@ window.__ModuleLoader__.load({
       const s = useStore()
       const card = findCard(s.openCardId)
       if (!card) return null
+      const readOnly = card.status !== 'active' || Boolean(card.pendingAction)
       const threads = s.threads.filter((thread) => thread.cardId === card.id)
       const activeThreads = threads.filter((thread) => !thread.archivedAt)
       const archivedThreads = threads.filter((thread) => thread.archivedAt)
@@ -1052,31 +1097,31 @@ window.__ModuleLoader__.load({
               onClick: closeDrawer,
             }, '✕')),
           h('div', { className: 'cb-drawer-body' },
-            s.drawerEditing
+            s.drawerEditing && !readOnly
               ? h(DrawerEditor, { card })
               : h(React.Fragment, null,
                 card.body
                   ? h('p', { className: 'cb-drawer-text' }, card.body)
                   : h('p', { className: 'cb-drawer-text cb-muted' }, tr('noBody')),
                 h('div', { className: 'cb-drawer-actions' },
-                  h('button', { type: 'button', className: 'cb-btn', onClick: () => beginDrawerEdit(card) }, tr('edit')),
-                  h('button', { type: 'button', className: 'cb-btn', onClick: () => void archiveNote(card) }, tr('tear'))))
-            ,
+                  !readOnly && h('button', { type: 'button', className: 'cb-btn', onClick: () => beginDrawerEdit(card) }, tr('edit')),
+                  h(NoteStatusButton, { card, className: 'cb-btn' }))),
+            h(NoteStatusError, { card }),
             h('section', null,
               h('h3', { className: 'cb-section-title' }, tr('project')),
               card.projectPath
                 ? h(React.Fragment, null,
                   h('div', { className: 'cb-project-path', title: card.projectPath }, card.projectPath),
-                  h('div', { className: 'cb-project-actions' },
+                  !readOnly && h('div', { className: 'cb-project-actions' },
                     h('button', { type: 'button', className: 'cb-btn', onClick: () => void openProject(card) }, tr('openProject')),
                     h('span', { className: 'cb-muted cb-small' }, tr('projectHint'))))
                 : h('p', { className: 'cb-muted cb-small' }, tr('projectNotYet'))),
             h('section', null,
               h('h3', { className: 'cb-section-title' }, tr('discussions')),
-              activeThreads.length === 0
-                ? h('p', { className: 'cb-muted cb-small' }, tr('noThreads'))
+              threads.length === 0
+                ? h('p', { className: 'cb-muted cb-small' }, tr(readOnly ? 'noStoredThreads' : 'noThreads'))
                 : null,
-              activeThreads.map((thread) => h(ThreadRow, { key: thread.id, thread })),
+              activeThreads.map((thread) => h(ThreadRow, { key: thread.id, thread, readOnly })),
               archivedThreads.length > 0
                 ? h('button', {
                   type: 'button',
@@ -1087,10 +1132,10 @@ window.__ModuleLoader__.load({
                   : tr('showArchived').replace('{n}', String(archivedThreads.length)))
                 : null,
               s.showArchivedThreads
-                ? archivedThreads.map((thread) => h(ThreadRow, { key: thread.id, thread, archived: true }))
+                ? archivedThreads.map((thread) => h(ThreadRow, { key: thread.id, thread, archived: true, readOnly }))
                 : null),
             s.drawerError ? h('div', { className: 'cb-drawer-error', role: 'alert' }, s.drawerError) : null),
-          h('footer', { className: 'cb-drawer-foot' },
+          !readOnly && h('footer', { className: 'cb-drawer-foot' },
             s.discussMode === 'fork' && s.forkThreadId !== null
               ? h('div', { className: 'cb-fork-chip' },
                 h('span', { className: 'cb-fork-chip-text' }, tr('forkFrom').replace('{title}', (s.threads.find((thread) => thread.id === s.forkThreadId) ?? {}).title ?? '')),
@@ -1140,6 +1185,7 @@ window.__ModuleLoader__.load({
           ? h('button', {
             type: 'button',
             className: 'cb-toast-action',
+            disabled: s.busy || s.discussBusy,
             onClick: () => {
               const action = toast.action
               set({ toast: null })
@@ -1171,8 +1217,8 @@ window.__ModuleLoader__.load({
             }
             return
           }
-          if (typing) return
-          if (event.key === 'n' || event.key === 'N') {
+          if (typing || state.openCardId !== null) return
+          if ((event.key === 'n' || event.key === 'N') && state.boardStatus === 'active') {
             event.preventDefault()
             focusComposer()
           } else if (event.key === '/') {
@@ -1188,11 +1234,12 @@ window.__ModuleLoader__.load({
         return () => window.removeEventListener('keydown', onKeyDown)
       }, [])
 
-      const active = s.cards.filter((card) => card.status === 'active')
+      const inArchive = s.boardStatus === 'archived'
+      const listed = s.cards.filter((card) => card.status === s.boardStatus)
       const query = s.query.trim().toLowerCase()
       const visible = query.length === 0
-        ? active
-        : active.filter((card) => `${card.title}\n${card.body}\n${card.kind}`.toLowerCase().includes(query))
+        ? listed
+        : listed.filter((card) => `${card.title}\n${card.body}\n${card.kind}\n${kindLabel(card.kind)}`.toLowerCase().includes(query))
 
       let body
       if (s.phase === 'error' && s.cards.length === 0) {
@@ -1200,7 +1247,7 @@ window.__ModuleLoader__.load({
       } else if (s.phase === 'loading' && s.cards.length === 0) {
         body = h('div', { className: 'cb-empty' }, tr('loading'))
       } else if (visible.length === 0) {
-        body = h('div', { className: 'cb-empty' }, query.length > 0 ? tr('noMatch') : tr('empty'))
+        body = h('div', { className: 'cb-empty' }, query.length > 0 ? tr('noMatch') : tr(inArchive ? 'archiveEmpty' : 'empty'))
       } else {
         body = h('div', { className: 'cb-grid' }, visible.map((card) => h(NoteCard, { key: card.id, card })))
       }
@@ -1208,10 +1255,19 @@ window.__ModuleLoader__.load({
       return h('div', { className: 'cb-root' },
         h(Styles),
         h('header', { className: 'cb-head' },
-          h('h1', { className: 'cb-title' }, tr('title')),
-          h('span', { className: 'cb-count' }, active.length === 0
+          h('h1', { className: 'cb-title' }, tr(inArchive ? 'archiveBox' : 'title')),
+          h('span', { className: 'cb-count' }, listed.length === 0
             ? tr('countZero')
-            : tr('count').replace('{n}', String(active.length))),
+            : tr('count').replace('{n}', String(listed.length))),
+          h('button', {
+            type: 'button',
+            className: 'cb-btn',
+            onClick: () => {
+              closeDrawer()
+              set({ boardStatus: inArchive ? 'active' : 'archived', query: '' })
+              if (boardElement) boardElement.scrollTop = 0
+            },
+          }, tr(inArchive ? 'backToBoard' : 'archiveBox')),
           h('input', {
             ref: searchRef,
             className: 'cb-search',
@@ -1242,9 +1298,9 @@ window.__ModuleLoader__.load({
             }, tr('retry')))
           : null,
         body),
-        h('div', { className: 'cb-dock' },
+        h('div', { className: inArchive ? 'cb-toast-host' : 'cb-dock' },
           h(Toast),
-          h(Composer),
+          !inArchive && h(Composer),
         ),
         s.openCardId !== null ? h(Drawer) : null,
       )
@@ -1280,6 +1336,16 @@ window.__ModuleLoader__.load({
             zh: {
               panel: '白板',
               title: '想法白板',
+              archiveBox: '归档箱',
+              archiveEmpty: '归档箱里还没有便签。',
+              backToBoard: '返回白板',
+              tearWithSessions: '归档便签和会话',
+              retryArchive: '重试归档',
+              retryRestore: '重试恢复',
+              syncPending: '会话同步尚未完成。',
+              syncFailed: '部分会话未能同步，可重试。',
+              sessionRunning: '会话还有工作在运行。等工作结束后重试。',
+              noStoredThreads: '暂无讨论。',
               placeholder: '想到什么？贴一张…（Enter 贴上，Shift+Enter 换行）',
               search: '搜索便签',
               kindHint: '类型',
@@ -1299,7 +1365,7 @@ window.__ModuleLoader__.load({
               undo: '撤销',
               count: '{n} 张便签',
               countZero: '还没有便签',
-              toastArchived: '已撕掉一张便签',
+              toastArchived: '便签已移入归档箱',
               toastRestored: '便签已贴回',
               errNetwork: '连不上宿主，请确认 DSH 还在运行',
               errAuth: '登录态已失效：请用启动时打印的新 URL 重新打开',
@@ -1343,6 +1409,16 @@ window.__ModuleLoader__.load({
             en: {
               panel: 'Whiteboard',
               title: 'Idea whiteboard',
+              archiveBox: 'Archive',
+              archiveEmpty: 'No archived notes yet.',
+              backToBoard: 'Back to board',
+              tearWithSessions: 'Archive note and sessions',
+              retryArchive: 'Retry archive',
+              retryRestore: 'Retry restore',
+              syncPending: 'Session sync is incomplete.',
+              syncFailed: 'Some sessions could not be synced. You can retry.',
+              sessionRunning: 'This session still has work running. Retry when it finishes.',
+              noStoredThreads: 'No discussions yet.',
               placeholder: 'Stick a note… (Enter to stick, Shift+Enter for a new line)',
               search: 'Search notes',
               kindHint: 'Kind',
@@ -1362,7 +1438,7 @@ window.__ModuleLoader__.load({
               undo: 'Undo',
               count: '{n} notes',
               countZero: 'No notes yet',
-              toastArchived: 'Note torn off',
+              toastArchived: 'Note moved to the archive',
               toastRestored: 'Note stuck back',
               errNetwork: 'Cannot reach the host; is DSH still running?',
               errAuth: 'Session expired: reopen the URL printed by the launcher',

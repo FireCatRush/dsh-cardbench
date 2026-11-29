@@ -30,6 +30,7 @@ export const ERRORS = {
   stale: 'stale_revision',
   storage: 'storage_unavailable',
   discuss: 'discuss_unavailable',
+  sessionSync: 'session_sync_failed',
   prompt: 'prompt_failed',
   internal: 'internal',
 }

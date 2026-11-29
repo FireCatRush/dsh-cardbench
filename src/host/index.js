@@ -5,13 +5,12 @@
  *   - one durable domain `cardbench` (per-record `cards` + `threads`),
  *   - admitted Fetch routes: read the board, one write entry point
  *     (`dispatch(verb, payload, ifRev)`), and `discuss` (lazy project upgrade),
- *   - no tools, no schedule, no SSE — those are later adapter slices.
+ *   - an optional Agent tool over the same board and card lifecycle.
  *
  * Resources (ADR-13):
- *   - sessions / workspaces belong to the harness; this plugin only creates them
- *     through public services and never deletes either,
- *   - our archive fields are local: we never call the native session archive by
- *     default, so the host sidebar is untouched,
+ *   - card archive and restore use native session services; individual
+ *     discussion visibility is local to the board,
+ *   - archive operations preserve workspace registrations and project files,
  *   - the only filesystem writes are under `$DSH_HOME/cardbench/projects/<cardId>`,
  *     and nothing non-empty is ever removed.
  *
@@ -125,6 +124,13 @@ function validateCard(value) {
   normalizeKind(card.kind)
   if (typeof card.status !== 'string' || !STATUS_SET.has(card.status)) {
     throw new TypeError('card.status is invalid')
+  }
+  if (card.pendingAction !== undefined && !['archive', 'restore'].includes(card.pendingAction)) {
+    throw new TypeError('card.pendingAction is invalid')
+  }
+  if (card.archiveOwnedSessionIds !== undefined && (!Array.isArray(card.archiveOwnedSessionIds) ||
+    card.archiveOwnedSessionIds.some((id) => typeof id !== 'string' || !id.length))) {
+    throw new TypeError('card.archiveOwnedSessionIds is invalid')
   }
   if (!Array.isArray(card.tags) || card.tags.some((tag) => typeof tag !== 'string')) {
     throw new TypeError('card.tags must be a string array')
@@ -385,15 +391,18 @@ const TOOL_OUTPUT_SCHEMA = {
 
 function renderToolResult(_args, value) {
   const lines = []
+  if (value?.ok === false && value.message) lines.push(value.message)
   if (Array.isArray(value?.cards)) {
     lines.push(`${value.cards.length} card(s)`)
     for (const card of value.cards) {
       const discussions = card.discussions > 0 ? `  ${card.discussions} discussion(s)` : ''
-      lines.push(`- ${card.id}  [${card.kind}/${card.status}] ${card.title}  rev ${card.rev}${discussions}`)
+      const pending = card.pendingAction ? `  pending ${card.pendingAction}` : ''
+      lines.push(`- ${card.id}  [${card.kind}/${card.status}] ${card.title}  rev ${card.rev}${discussions}${pending}`)
     }
   } else if (value?.card) {
     const card = value.card
     lines.push(`${card.title}  [${card.kind}/${card.status}]  rev ${card.rev}  id ${card.id}`)
+    if (card.pendingAction) lines.push(`pending: ${card.pendingAction}`)
     if (card.projectPath) lines.push(`project: ${card.projectPath}`)
     if (card.body) lines.push(card.body)
     if (Array.isArray(value.threads)) {
@@ -401,14 +410,14 @@ function renderToolResult(_args, value) {
         lines.push(`- ${thread.archivedAt ? '(archived) ' : ''}${thread.title}  ${thread.sessionId}`)
       }
     }
-  } else if (value?.message) {
+  } else if (value?.ok !== false && value?.message) {
     lines.push(value.message)
   }
   return [{ type: 'text', text: lines.join('\n') || 'ok' }]
 }
 
 /** One tool action over the open domain; throws to surface a model-facing error. */
-async function runToolAction(opened, args) {
+async function runToolAction(opened, args, changeCardStatus) {
   const action = typeof args?.action === 'string' ? args.action : ''
   const cards = opened.table(DOMAIN.table)
   const threadsTable = opened.table(DOMAIN.threads)
@@ -432,6 +441,7 @@ async function runToolAction(opened, args) {
         title: card.title,
         kind: card.kind,
         status: card.status,
+        ...(card.pendingAction ? { pendingAction: card.pendingAction } : {}),
         rev: card.rev,
         updatedAt: card.updatedAt,
         projectPath: card.projectPath ?? null,
@@ -478,34 +488,132 @@ async function runToolAction(opened, args) {
   }
 
   if (action === 'archive' || action === 'restore') {
-    const id = requireId(args)
-    const ifRev = requireIfRev(args.ifRev)
-    if (cards.get(id) === undefined) throw new Error(`card not found: ${id}`)
-    const status = action === 'archive' ? 'archived' : 'active'
-    const card = await cards.update(id, (current) => {
-      if (current.rev !== ifRev) throw new StaleRevision(current, 'card')
-      return current.status === status
-        ? current
-        : { ...current, status, updatedAt: new Date().toISOString(), rev: current.rev + 1 }
-    })
-    return { ok: true, action, card }
+    const result = await changeCardStatus(opened, requireId(args), requireIfRev(args.ifRev), action)
+    return { ...result, action }
   }
 
   throw new Error(`unknown action: ${action}`)
 }
 
-function createCardbenchTool(ensureDomain) {
+function createCardbenchTool(ensureDomain, changeCardStatus) {
   return {
     name: 'cardbench',
-    description: 'Read and edit the Cardbench whiteboard of sticky notes. list finds cards, get returns one card with its discussions, create/update/archive/restore change a card. update, archive and restore require ifRev from a previous read.',
+    description: 'Read and edit Cardbench sticky notes. Archive also archives linked DSH sessions; restore reopens sessions archived by the card. Active sessions can block archival. Retry a pending action with the latest card rev. Update, archive and restore require ifRev.',
     parameters: TOOL_PARAMETERS,
     output: { schema: TOOL_OUTPUT_SCHEMA, render: renderToolResult },
     async execute(args) {
       const opened = await ensureDomain()
       if (opened === null) throw new Error('cardbench storage is unavailable')
-      return runToolAction(opened, args ?? {})
+      return runToolAction(opened, args ?? {}, changeCardStatus)
     },
   }
+}
+
+// Write the intent before calling the host. After an interrupted write the
+// next request can reconcile the session against DSH's durable archive set.
+async function syncCardSession(ctx, cards, cardId, action, sessionId) {
+  const controller = ctx.get('workspaceController')
+  if (!controller) throw new Error('DSH workspace controller is unavailable')
+
+  async function setOwned(owned) {
+    await cards.update(cardId, (card) => {
+      const ids = card.archiveOwnedSessionIds ?? []
+      if (ids.includes(sessionId) === owned) return card
+      return {
+        ...card,
+        archiveOwnedSessionIds: owned ? [...ids, sessionId] : ids.filter((id) => id !== sessionId),
+        rev: card.rev + 1,
+      }
+    })
+  }
+
+  if (action === 'restore') {
+    try {
+      await controller.unarchiveSession({ sessionId })
+    } catch (error) {
+      if (error?.code !== 'session/not-found') throw error
+    }
+    await setOwned(false)
+    return
+  }
+
+  const registry = ctx.get('workspaceRegistry')
+  if (!Array.isArray(registry?.archivedSessionIds)) throw new Error('DSH session archive state is unavailable')
+  if (registry.archivedSessionIds.includes(sessionId)) return
+  const owned = cards.get(cardId).archiveOwnedSessionIds?.includes(sessionId)
+  if (!owned) {
+    await setOwned(true)
+    if (registry.archivedSessionIds.includes(sessionId)) {
+      // Another DSH surface archived it while we were saving the intent.
+      await setOwned(false)
+      return
+    }
+  }
+  try {
+    await controller.archiveSession({ sessionId })
+  } catch (error) {
+    if (error?.code === 'workspace/session-active' || error?.code === 'session/not-found' ||
+      !registry.archivedSessionIds.includes(sessionId)) {
+      await setOwned(false)
+    }
+    if (error?.code !== 'session/not-found') throw error
+  }
+}
+
+async function syncCardStatus(ctx, opened, id, ifRev, action) {
+  const cards = opened.table(DOMAIN.table)
+  const stored = cards.get(id)
+  if (!stored) return { ok: false, error: ERRORS.notFound, message: `Card not found: ${id}` }
+  const status = action === 'archive' ? 'archived' : 'active'
+  const linked = [...opened.table(DOMAIN.threads).entries()].map(([, thread]) => thread)
+    .filter((thread) => thread.cardId === id)
+  const targets = action === 'archive' ? linked
+    : linked.filter((thread) => stored.archiveOwnedSessionIds?.includes(thread.sessionId))
+  const card = await cards.update(id, (current) => {
+    if (current.rev !== ifRev) throw new StaleRevision(current, 'card')
+    if (current.pendingAction || current.status === status) return current
+    return {
+      ...current,
+      ...(targets.length ? { pendingAction: action } : { status }),
+      rev: current.rev + 1,
+      updatedAt: new Date().toISOString(),
+    }
+  })
+  if (!card.pendingAction) return { ok: true, card }
+  if (card.pendingAction !== action) {
+    return {
+      ok: false, error: ERRORS.sessionSync, card, failedThreads: [],
+      message: `The card has an unfinished ${card.pendingAction} operation. Retry it with revision ${card.rev}.`,
+    }
+  }
+
+  const failedThreads = []
+  for (const { id: threadId, title, sessionId } of targets) {
+    try {
+      await syncCardSession(ctx, cards, id, action, sessionId)
+    } catch (error) {
+      failedThreads.push({
+        id: threadId, title, sessionId,
+        code: error?.code ?? ERRORS.sessionSync,
+        message: String(error?.message ?? error),
+      })
+    }
+  }
+  if (failedThreads.length) {
+    const latest = cards.get(id)
+    const details = failedThreads.map((thread) => `${thread.title} (${thread.code}): ${thread.message}`).join('\n')
+    return {
+      ok: false, error: ERRORS.sessionSync, card: latest, failedThreads,
+      message: `Could not ${action} all discussions. Retry with revision ${latest.rev}.\n${details}`,
+    }
+  }
+  const finished = await cards.update(id, (current) => {
+    const next = { ...current, status, rev: current.rev + 1, updatedAt: new Date().toISOString() }
+    delete next.pendingAction
+    if (!next.archiveOwnedSessionIds?.length || action === 'restore') delete next.archiveOwnedSessionIds
+    return next
+  })
+  return { ok: true, card: finished }
 }
 
 /**
@@ -516,6 +624,24 @@ export function apply(ctx) {
   let domain = null
   let openError = null
   let disposed = false
+  const cardOperations = new Map()
+
+  // A queued discuss/fork has either persisted its thread or failed before
+  // archive enumerates it. Other cards can still accept work independently.
+  async function withCard(id, operation) {
+    const previous = cardOperations.get(id) ?? Promise.resolve()
+    const running = previous.then(operation, operation)
+    cardOperations.set(id, running)
+    try {
+      return await running
+    } finally {
+      if (cardOperations.get(id) === running) cardOperations.delete(id)
+    }
+  }
+
+  function changeCardStatus(opened, id, ifRev, action) {
+    return withCard(id, () => syncCardStatus(ctx, opened, id, ifRev, action))
+  }
 
   const ready = ctx.storageDomain
     .open(spec)
@@ -622,10 +748,9 @@ export function apply(ctx) {
       if (verb === 'archive' || verb === 'restore') {
         const id = requireId(payload)
         const ifRev = requireIfRev(body.ifRev)
-        const status = verb === 'archive' ? 'archived' : 'active'
-        return await mutate(opened, id, ifRev, (current) => (current.status === status
-          ? current
-          : { ...current, status, updatedAt: new Date().toISOString(), rev: current.rev + 1 }))
+        const result = await changeCardStatus(opened, id, ifRev, verb)
+        if (result.ok) return json(200, result)
+        return json(result.error === ERRORS.notFound ? 404 : 409, result)
       }
 
       if (verb === 'archiveThread' || verb === 'restoreThread') {
@@ -693,14 +818,14 @@ export function apply(ctx) {
       return json(400, { ok: false, error: ERRORS.invalid, message: 'cardId is missing or malformed' })
     }
 
-    try {
+    async function startDiscussion() {
       const message = normalizeMessage(body?.message)
       const cards = opened.table(DOMAIN.table)
       const threadsTable = opened.table(DOMAIN.threads)
       const card = cards.get(cardId)
       if (card === undefined) return json(404, { ok: false, error: ERRORS.notFound })
-      if (card.status !== 'active') {
-        return json(400, { ok: false, error: ERRORS.invalid, message: 'archived cards cannot start a discussion' })
+      if (card.status !== 'active' || card.pendingAction) {
+        return json(400, { ok: false, error: ERRORS.invalid, card, message: 'archived cards and cards with a pending archive operation cannot start a discussion' })
       }
 
       const workspaceController = ctx.get('workspaceController')
@@ -883,6 +1008,10 @@ export function apply(ctx) {
       }
 
       return json(200, { ok: true, sessionId, thread, card: updatedCard })
+    }
+
+    try {
+      return await withCard(cardId, startDiscussion)
     } catch (error) {
       return failure(error)
     }
@@ -912,7 +1041,7 @@ export function apply(ctx) {
     ctx.inject(['tools'], (scope) => {
       scope.effect(() => {
         try {
-          return scope.tools.register(createCardbenchTool(ensureDomain))
+          return scope.tools.register(createCardbenchTool(ensureDomain, changeCardStatus))
         } catch (error) {
           console.error('[cardbench] agent tool registration failed', error)
           return () => {}
