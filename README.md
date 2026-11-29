@@ -50,6 +50,8 @@ dsh plugin --profile <profile-name> add "<path-to-this-repo>"
 
 旧版本已撕掉的卡片也会出现在归档箱里。恢复这些卡片时，已有会话沿用原先在 DSH 中的归档状态。
 
+如果 DSH 当前选中的会话也被归档，宿主会清空会话选择并切出白板。点侧栏的「白板」即可回到归档箱入口，也能看到需要重试的卡片。
+
 ## 数据存在哪
 
 - 目录：`$DSH_HOME/storages/cardbench/cards/<id>.json`（每条便签一个文件，带 `rev`）
