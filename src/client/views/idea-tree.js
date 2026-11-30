@@ -1,4 +1,5 @@
 import { MAX_MESSAGE, MAX_THREAD_TITLE } from '../../shared/protocol.js'
+import { createTurnHistoryView } from './turn-history.js'
 
 /** Normalize older forks, orphaned records and cycles into one navigable tree. */
 export function buildIdeaTree(card, threads) {
@@ -61,6 +62,7 @@ function selectionKey(cardId) { return 'dsh-cardbench.tree.selection.v1.' + card
 export function createIdeaTreeView({ React, tr, controller, CardBody }) {
   const h = React.createElement
   const { useState, useMemo, useRef } = React
+  const TurnHistory = createTurnHistoryView({ React, tr, controller })
 
   function Tree({ card, threads }) {
     const { drawerError } = controller.useStore()
@@ -252,7 +254,11 @@ export function createIdeaTreeView({ React, tr, controller, CardBody }) {
           h('div', { className: 'cb-tree-actions' },
             h('button', { type: 'submit', className: 'cb-btn cb-btn-primary', disabled: busy || !text.trim() }, tr(inputIsChat ? 'treeSend' : 'treeSaveChild')),
             h('button', { type: 'button', className: 'cb-btn', disabled: busy, onClick: () => editForm(null) }, tr('cancel')))),
-        (error || drawerError) && h('p', { className: 'cb-drawer-error', role: 'alert' }, error || drawerError)))
+        (error || drawerError) && h('p', { className: 'cb-drawer-error', role: 'alert' }, error || drawerError),
+        h(TurnHistory, {
+          key: selected.id + ':' + (selected.thread?.sessionId ?? ''),
+          cardId: card.id, nodeId: selected.id, hasSession,
+        })))
   }
 
   return function IdeaTree({ card, threads }) {

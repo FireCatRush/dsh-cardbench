@@ -291,6 +291,17 @@ export function createBoardController(React, tr, clientServices) {
     if (data?.thread) setThread(data.thread)
   }
 
+  async function readLatestTurn(cardId, nodeId, signal) {
+    const query = new URLSearchParams({ cardId, nodeId })
+    const result = await api(API.latestTurn + '?' + query, { cache: 'no-store', signal })
+    if (!result?.ok || !['turn', 'empty', 'unbound'].includes(result.state)) {
+      const error = new Error(tr('errGeneric'))
+      error.code = 'history_invalid'
+      throw error
+    }
+    return result
+  }
+
   async function chatWithNode(cardId, nodeId, message, isCurrent = () => true) {
     let data
     try {
@@ -467,7 +478,7 @@ export function createBoardController(React, tr, clientServices) {
   }
   return {
     changeView, changeBoardStatus, showBoard, openIdeaTree,
-    createIdeaNode, chatWithNode, getNodesFor, getSnapshot, set, useStore, load,
+    createIdeaNode, chatWithNode, readLatestTurn, getNodesFor, getSnapshot, set, useStore, load,
     splitNote, focusComposer, createNote, findCard, openCard,
     closeDrawer, beginDrawerEdit, cancelDrawerEdit, saveDrawerEdit, archiveThread,
     restoreThread, startFork, cancelFork, startRename, cancelRename,

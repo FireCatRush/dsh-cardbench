@@ -4,6 +4,7 @@ export function createTransport(tr) {
     try {
       response = await fetch(path, options)
     } catch (error) {
+      if (options?.signal?.aborted) throw error
       const failure = new Error(tr('errNetwork'))
       failure.cause = error
       throw failure
@@ -11,7 +12,8 @@ export function createTransport(tr) {
     let data = null
     try {
       data = await response.json()
-    } catch {
+    } catch (error) {
+      if (options?.signal?.aborted) throw error
       /* a non-JSON body is reported through the status below */
     }
     if (!response.ok) {

@@ -264,6 +264,7 @@
       try {
         response = await fetch(path, options);
       } catch (error) {
+        if (options?.signal?.aborted) throw error;
         const failure = new Error(tr("errNetwork"));
         failure.cause = error;
         throw failure;
@@ -271,7 +272,8 @@
       let data = null;
       try {
         data = await response.json();
-      } catch {
+      } catch (error) {
+        if (options?.signal?.aborted) throw error;
       }
       if (!response.ok) {
         const failure = new Error(response.status === 401 ? tr("errAuth") : data?.message || data?.error || `HTTP ${response.status}`);
@@ -300,7 +302,8 @@
   var ROUTES = {
     cards: "/api/cardbench/cards",
     dispatch: "/api/cardbench/dispatch",
-    discuss: "/api/cardbench/discuss"
+    discuss: "/api/cardbench/discuss",
+    latestTurn: "/api/cardbench/latest-turn"
   };
 
   // src/client/controller.js
@@ -556,6 +559,16 @@ ${card.body}` : card.title,
       if (data?.card) upsert(data.card);
       if (data?.thread) setThread(data.thread);
     }
+    async function readLatestTurn(cardId, nodeId, signal) {
+      const query = new URLSearchParams({ cardId, nodeId });
+      const result = await api(ROUTES.latestTurn + "?" + query, { cache: "no-store", signal });
+      if (!result?.ok || !["turn", "empty", "unbound"].includes(result.state)) {
+        const error = new Error(tr("errGeneric"));
+        error.code = "history_invalid";
+        throw error;
+      }
+      return result;
+    }
     async function chatWithNode(cardId, nodeId, message, isCurrent = () => true) {
       let data;
       try {
@@ -720,6 +733,7 @@ ${card.body}` : card.title,
       openIdeaTree,
       createIdeaNode,
       chatWithNode,
+      readLatestTurn,
       getNodesFor,
       getSnapshot,
       set,
@@ -1537,6 +1551,137 @@ ${kindLabel(card.kind)}`.toLowerCase().includes(query));
     return { WhiteboardPage, SidebarIcon };
   }
 
+  // src/client/views/turn-history.js
+  var endReasons = /* @__PURE__ */ new Map([
+    ["completed", "turnCompleted"],
+    ["aborted", "turnAborted"],
+    ["interrupted", "turnInterrupted"],
+    ["blocked", "turnBlocked"],
+    ["error", "turnFailed"],
+    ["max-tokens", "turnMaxTokens"],
+    ["forked", "turnForked"]
+  ]);
+  function isRecord(record) {
+    return Number.isSafeInteger(record?.seq) && typeof record.text === "string";
+  }
+  function isHistory(data) {
+    if (data?.state === "unbound") return true;
+    if (!Number.isSafeInteger(data?.cursor) || data.cursor < -1) return false;
+    if (data.state === "empty") return true;
+    const turn = data?.turn;
+    return data?.state === "turn" && Number.isSafeInteger(turn?.number) && Number.isSafeInteger(turn.startSeq) && Array.isArray(turn.questions) && turn.questions.every(isRecord) && (turn.answer === null || isRecord(turn.answer)) && (turn.endReason === null || typeof turn.endReason === "string");
+  }
+  function createTurnHistoryView({ React, tr, controller }) {
+    const h = React.createElement;
+    function endStatus(reason) {
+      if (reason === null) return tr("turnNotEnded");
+      if (!reason || reason === "unknown") return tr("turnUnknown");
+      const key = endReasons.get(reason);
+      return key ? tr(key) : tr("turnOtherReason").replace("{reason}", () => reason);
+    }
+    function readError(error) {
+      if (error?.status === 401) return tr("errAuth");
+      switch (error?.code) {
+        case "history_unavailable":
+          return tr("turnUnavailable");
+        case "session_missing":
+          return tr("turnSessionMissing");
+        case "not_found":
+          return tr("turnNodeMissing");
+        case "history_limit":
+          return tr("turnLimit");
+        case "history_invalid":
+          return tr("turnInvalid");
+        case "storage_unavailable":
+          return tr("errStorage");
+        default:
+          return tr(error?.cause ? "errNetwork" : "turnReadError");
+      }
+    }
+    function TurnText({ record }) {
+      return h("p", { className: "cb-turn-text", "data-event-seq": record.seq }, record.text);
+    }
+    function HistoryResult({ data }) {
+      if (data.state !== "turn") {
+        const label = data.state === "unbound" ? "turnUnbound" : data.inherited ? "turnInheritedOnly" : "turnEmpty";
+        return h("p", { className: "cb-turn-empty" }, tr(label));
+      }
+      const { turn } = data;
+      return h(
+        React.Fragment,
+        null,
+        h(
+          "div",
+          { className: "cb-turn-meta" },
+          h("strong", null, tr("turnNumber").replace("{n}", String(turn.number))),
+          h("span", null, endStatus(turn.endReason))
+        ),
+        h(
+          "div",
+          { className: "cb-turn-records" },
+          h("h4", null, tr("turnQuestion")),
+          turn.questions.length ? turn.questions.map((record) => h(TurnText, { key: record.seq, record })) : h("p", { className: "cb-turn-empty" }, tr("turnNoQuestion")),
+          h("h4", null, tr("turnAnswer")),
+          turn.answer ? h(TurnText, { record: turn.answer }) : h("p", { className: "cb-turn-empty" }, tr("turnNoAnswer"))
+        )
+      );
+    }
+    return function TurnHistory({ cardId, nodeId, hasSession }) {
+      const [view, setView] = React.useState(null);
+      const current = React.useRef(null);
+      React.useEffect(() => () => current.current?.abort(), []);
+      function close() {
+        current.current?.abort();
+        current.current = null;
+        setView(null);
+      }
+      async function read() {
+        current.current?.abort();
+        const request = new AbortController();
+        current.current = request;
+        setView({ phase: "loading" });
+        try {
+          const data = await controller.readLatestTurn(cardId, nodeId, request.signal);
+          if (request.signal.aborted) return;
+          setView(isHistory(data) ? { phase: "ready", data } : { phase: "error", message: tr("turnInvalid") });
+        } catch (error) {
+          if (!request.signal.aborted) setView({ phase: "error", message: readError(error) });
+        }
+      }
+      const expanded = view !== null;
+      const contentId = "cb-turn-history-" + nodeId;
+      return h(
+        "section",
+        { className: "cb-turn-history", "aria-label": tr("turnLatest") },
+        h(
+          "header",
+          null,
+          h("h3", null, tr("turnLatest")),
+          hasSession && h("button", {
+            type: "button",
+            className: "cb-link",
+            "aria-expanded": expanded,
+            "aria-controls": expanded ? contentId : void 0,
+            onClick: expanded ? close : read
+          }, tr(expanded ? "turnHide" : "turnShow"))
+        ),
+        !hasSession && h("p", { className: "cb-turn-empty" }, tr("turnUnbound")),
+        expanded && h(
+          "div",
+          { className: "cb-turn-content", id: contentId },
+          view.phase === "loading" && h("p", { role: "status", className: "cb-turn-empty" }, tr("turnLoading")),
+          view.phase === "error" && h("p", { role: "alert", className: "cb-turn-error" }, view.message),
+          view.phase === "ready" && h(HistoryResult, { data: view.data }),
+          h(
+            "button",
+            { type: "button", className: "cb-btn", onClick: read },
+            tr(view.phase === "error" ? "retry" : "turnRefresh")
+          )
+        )
+      );
+    };
+  }
+
   // src/client/views/idea-tree.js
   function buildIdeaTree(card, threads) {
     const root = { id: card.id, title: card.title, parent: null, children: [], thread: null };
@@ -1596,6 +1741,7 @@ ${kindLabel(card.kind)}`.toLowerCase().includes(query));
   function createIdeaTreeView({ React, tr, controller, CardBody }) {
     const h = React.createElement;
     const { useState, useMemo, useRef } = React;
+    const TurnHistory = createTurnHistoryView({ React, tr, controller });
     function Tree({ card, threads }) {
       const { drawerError } = controller.useStore();
       const { root, nodes } = useMemo(() => buildIdeaTree(card, threads), [card, threads]);
@@ -1878,7 +2024,13 @@ ${kindLabel(card.kind)}`.toLowerCase().includes(query));
               h("button", { type: "button", className: "cb-btn", disabled: busy, onClick: () => editForm(null) }, tr("cancel"))
             )
           ),
-          (error || drawerError) && h("p", { className: "cb-drawer-error", role: "alert" }, error || drawerError)
+          (error || drawerError) && h("p", { className: "cb-drawer-error", role: "alert" }, error || drawerError),
+          h(TurnHistory, {
+            key: selected.id + ":" + (selected.thread?.sessionId ?? ""),
+            cardId: card.id,
+            nodeId: selected.id,
+            hasSession
+          })
         )
       );
     }
@@ -2052,6 +2204,35 @@ ${kindLabel(card.kind)}`.toLowerCase().includes(query));
       treeSend: "发送并打开会话",
       treeArchiveNode: "归档节点",
       treeRestoreNode: "恢复节点",
+      turnLatest: "最近一轮",
+      turnShow: "查看原文",
+      turnHide: "收起原文",
+      turnRefresh: "刷新原文",
+      turnLoading: "正在读取原文…",
+      turnUnavailable: "会话历史暂时无法读取，请重试。",
+      turnSessionMissing: "DSH 中找不到此节点关联的会话。",
+      turnNodeMissing: "找不到这张卡片或节点。",
+      turnReadError: "读取会话原文失败，请重试。",
+      turnLimit: "本轮超出单次读取范围，可在 DSH 原会话中查看。",
+      turnInvalid: "轮次记录不完整，暂时无法显示原文。",
+      turnUnbound: "此节点尚未开始讨论。",
+      turnEmpty: "会话中还没有轮次记录。",
+      turnNumber: "第 {n} 轮",
+      turnQuestion: "发送给 Agent 的用户消息原文",
+      turnAnswer: "Agent 已提交的回复",
+      turnNoQuestion: "本轮没有可显示的用户文本。",
+      turnNoAnswer: "本轮没有已提交的文本回复。",
+      turnCompleted: "已完成",
+      turnAborted: "已取消",
+      turnInterrupted: "已中断",
+      turnBlocked: "受阻结束",
+      turnFailed: "出错结束",
+      turnMaxTokens: "达到输出上限",
+      turnForked: "于分叉处结束",
+      turnNotEnded: "尚无结束记录",
+      turnUnknown: "结束原因未知",
+      turnOtherReason: "其他结束原因（{reason}）",
+      turnInheritedOnly: "此会话继承了上级历史，尚无本节点自己的轮次。",
       layout: "白板布局",
       resizePanes: "调整主窗宽度",
       gridView: "网格",
@@ -2158,6 +2339,35 @@ ${kindLabel(card.kind)}`.toLowerCase().includes(query));
       treeSend: "Send and open session",
       treeArchiveNode: "Archive node",
       treeRestoreNode: "Restore node",
+      turnLatest: "Latest turn",
+      turnShow: "View original",
+      turnHide: "Hide original",
+      turnRefresh: "Refresh original",
+      turnLoading: "Loading original messages…",
+      turnUnavailable: "Session history is temporarily unavailable. Try again.",
+      turnSessionMissing: "DSH could not find the session linked to this node.",
+      turnNodeMissing: "The card or node could not be found.",
+      turnReadError: "Could not read the original messages. Try again.",
+      turnLimit: "This turn exceeds the read limit. Open the original session in DSH to see it.",
+      turnInvalid: "The turn record is incomplete. Its original messages could not be displayed.",
+      turnUnbound: "This node has no discussion yet.",
+      turnEmpty: "This session has no recorded turns yet.",
+      turnNumber: "Turn {n}",
+      turnQuestion: "Original user messages sent to the agent",
+      turnAnswer: "Committed agent reply",
+      turnNoQuestion: "This turn contains no displayable user text.",
+      turnNoAnswer: "This turn has no committed text reply.",
+      turnCompleted: "Completed",
+      turnAborted: "Cancelled",
+      turnInterrupted: "Interrupted",
+      turnBlocked: "Blocked",
+      turnFailed: "Ended with an error",
+      turnMaxTokens: "Output limit reached",
+      turnForked: "Ended at fork",
+      turnNotEnded: "No end recorded",
+      turnUnknown: "Unknown end reason",
+      turnOtherReason: "Other end reason ({reason})",
+      turnInheritedOnly: "This session has inherited history and no turns of its own yet.",
       layout: "Board layout",
       resizePanes: "Resize main pane",
       gridView: "Grid",
@@ -2796,7 +3006,7 @@ ${kindLabel(card.kind)}`.toLowerCase().includes(query));
   var split_resizer_default = '.cb-split-resizer { display: none; }\n@container cardbench (width > 660px) {\n  .cb-split {\n    grid-template-columns: minmax(0, var(--cb-primary-width, 65%)) 12px minmax(0, 1fr);\n    grid-template-areas: "detail resizer rail";\n    column-gap: 0;\n  }\n  .cb-split-resizer {\n    grid-area: resizer;\n    display: grid;\n    place-items: center;\n    cursor: col-resize;\n    touch-action: none;\n    user-select: none;\n    outline-offset: -2px;\n  }\n  .cb-split-resizer::after {\n    content: "";\n    width: 3px;\n    height: 32px;\n    border-radius: 3px;\n    background: var(--dsw-alias-border-l1);\n  }\n  .cb-split-resizer:is(:hover, :focus-visible, [data-dragging])::after {\n    background: var(--dsw-alias-brand-primary);\n  }\n  .cb-split-resizer:focus-visible { outline: 2px solid var(--dsw-alias-border-selected); }\n}\n';
 
   // src/client/idea-tree.css
-  var idea_tree_default = ".cb-idea-tree {\n  display: grid;\n  grid-template-columns: minmax(180px, .85fr) minmax(0, 1.65fr);\n  align-items: start;\n  gap: 12px;\n  min-width: 0;\n}\n.cb-tree-map, .cb-tree-detail {\n  min-width: 0;\n  box-sizing: border-box;\n  border: 1px solid var(--dsw-alias-border-l1);\n  border-radius: var(--dsw-radius-panel, 12px);\n  background: var(--dsw-alias-bg-layer-1);\n}\n.cb-tree-map { overflow: hidden; }\n.cb-tree-heading {\n  margin: 0;\n  padding: 11px 14px;\n  font-size: 13px;\n  font-weight: 600;\n  border-bottom: 1px solid var(--dsw-alias-border-l1);\n}\n.cb-tree-rows { padding: 6px; max-height: 65vh; overflow: auto; }\n.cb-tree-row {\n  position: relative;\n  display: flex;\n  align-items: center;\n  min-height: 32px;\n  padding-inline-start: calc(3px + var(--cb-tree-indent) * 13px);\n  gap: 2px;\n  border-radius: 6px;\n}\n.cb-tree-row:hover { background: var(--dsw-alias-bg-layer-2); }\n.cb-tree-row[data-selected] {\n  background: var(--dsw-alias-bg-layer-2);\n  box-shadow: inset 2px 0 0 var(--dsw-alias-brand-primary);\n}\n.cb-tree-row button, .cb-tree-path button {\n  color: inherit; font: inherit; background: transparent; border: 0; cursor: pointer;\n}\n.cb-tree-row button:focus-visible, .cb-tree-path button:focus-visible,\n.cb-tree-form :is(textarea, input):focus-visible {\n  outline: 2px solid var(--dsw-alias-border-selected); outline-offset: -1px;\n}\n.cb-tree-toggle, .cb-tree-leaf {\n  display: grid;\n  place-items: center;\n  width: 20px;\n  flex: 0 0 20px;\n  height: 27px;\n  box-sizing: border-box;\n}\n.cb-tree-toggle { padding: 0; border-radius: 5px; }\n.cb-tree-toggle:hover { box-shadow: inset 0 0 0 1px var(--dsw-alias-border-l2); }\n.cb-tree-leaf::before {\n  content: '';\n  width: 6px; height: 9px;\n  border-inline-start: 1px solid var(--dsw-alias-border-l2);\n  border-bottom: 1px solid var(--dsw-alias-border-l2);\n  transform: translateY(-2px);\n}\n.cb-tree-select {\n  flex: 1; min-width: 0;\n  display: flex; align-items: center; gap: 7px;\n  text-align: start; padding: 6px 8px 6px 0;\n  border-radius: 5px;\n}\n.cb-tree-row-title { min-width: 0; overflow-wrap: anywhere; }\n.cb-tree-row[data-selected] .cb-tree-row-title { font-weight: 600; }\n.cb-tree-tag {\n  flex: none; padding: 0 5px; color: var(--dsw-alias-label-secondary); font-size: 10px;\n  border-radius: 4px; border: 1px solid var(--dsw-alias-border-l1);\n}\n.cb-tree-session-icon {\n  position: relative; flex: none; width: 10px; height: 7px; border-radius: 3px;\n  border: 1px solid var(--dsw-alias-label-secondary); margin-inline-start: auto;\n}\n.cb-tree-session-icon::after {\n  content: ''; position: absolute; left: 2px; bottom: -3px; height: 3px;\n  border-inline-start: 1px solid var(--dsw-alias-label-secondary); transform: skew(-25deg);\n}\n.cb-tree-detail { padding: 14px 16px 16px; }\n.cb-tree-path { display: flex; flex-wrap: wrap; align-items: baseline; gap: 5px; margin-bottom: 16px; }\n.cb-tree-path, .cb-tree-meta { color: var(--dsw-alias-label-secondary); font-size: 11px; }\n.cb-tree-path button { padding: 0; text-decoration: underline; text-underline-offset: 2px; }\n.cb-tree-path > * { max-width: 100%; overflow-wrap: anywhere; }\n.cb-tree-meta { display: flex; gap: 8px; align-items: center; }\n.cb-tree-node-title { margin: 3px 0 12px; line-height: 1.3; font-size: 20px; font-weight: 600; overflow-wrap: anywhere; }\n.cb-tree-content { margin: 12px 0 16px; }\n.cb-tree-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }\n.cb-tree-actions .cb-link { margin: 0; }\n.cb-tree-form {\n  display: grid; gap: 9px; margin-top: 14px; padding-top: 12px;\n  border-top: 1px solid var(--dsw-alias-border-l1);\n}\n.cb-tree-form label { display: grid; gap: 4px; color: var(--dsw-alias-label-secondary); font-size: 12px; }\n.cb-tree-context { margin: 0; color: var(--dsw-alias-label-secondary); font-size: 12px; overflow-wrap: anywhere; }\n.cb-tree-form :is(input, textarea) {\n  box-sizing: border-box; width: 100%; padding: 7px 9px;\n  border: 1px solid var(--dsw-alias-border-l2); border-radius: 7px;\n  background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary); font: inherit;\n}\n.cb-tree-form textarea { resize: vertical; min-height: 68px; }\n.cb-tree-detail .cb-drawer-error { margin: 10px 0 0; overflow-wrap: anywhere; }\n@container cardbench (max-width: 650px) {\n  .cb-idea-tree { grid-template-columns: minmax(0, 1fr); align-content: start; gap: 8px; }\n  .cb-tree-rows { max-height: 34vh; }\n  .cb-tree-detail { padding: 11px 12px 12px; }\n  .cb-tree-path { margin-bottom: 9px; }\n}\n";
+  var idea_tree_default = ".cb-idea-tree {\n  display: grid;\n  grid-template-columns: minmax(180px, .85fr) minmax(0, 1.65fr);\n  align-items: start;\n  gap: 12px;\n  min-width: 0;\n}\n.cb-tree-map, .cb-tree-detail {\n  min-width: 0;\n  box-sizing: border-box;\n  border: 1px solid var(--dsw-alias-border-l1);\n  border-radius: var(--dsw-radius-panel, 12px);\n  background: var(--dsw-alias-bg-layer-1);\n}\n.cb-tree-map { overflow: hidden; }\n.cb-tree-heading {\n  margin: 0;\n  padding: 11px 14px;\n  font-size: 13px;\n  font-weight: 600;\n  border-bottom: 1px solid var(--dsw-alias-border-l1);\n}\n.cb-tree-rows { padding: 6px; max-height: 65vh; overflow: auto; }\n.cb-tree-row {\n  position: relative;\n  display: flex;\n  align-items: center;\n  min-height: 32px;\n  padding-inline-start: calc(3px + var(--cb-tree-indent) * 13px);\n  gap: 2px;\n  border-radius: 6px;\n}\n.cb-tree-row:hover { background: var(--dsw-alias-bg-layer-2); }\n.cb-tree-row[data-selected] {\n  background: var(--dsw-alias-bg-layer-2);\n  box-shadow: inset 2px 0 0 var(--dsw-alias-brand-primary);\n}\n.cb-tree-row button, .cb-tree-path button {\n  color: inherit; font: inherit; background: transparent; border: 0; cursor: pointer;\n}\n.cb-tree-row button:focus-visible, .cb-tree-path button:focus-visible,\n.cb-tree-form :is(textarea, input):focus-visible {\n  outline: 2px solid var(--dsw-alias-border-selected); outline-offset: -1px;\n}\n.cb-tree-toggle, .cb-tree-leaf {\n  display: grid;\n  place-items: center;\n  width: 20px;\n  flex: 0 0 20px;\n  height: 27px;\n  box-sizing: border-box;\n}\n.cb-tree-toggle { padding: 0; border-radius: 5px; }\n.cb-tree-toggle:hover { box-shadow: inset 0 0 0 1px var(--dsw-alias-border-l2); }\n.cb-tree-leaf::before {\n  content: '';\n  width: 6px; height: 9px;\n  border-inline-start: 1px solid var(--dsw-alias-border-l2);\n  border-bottom: 1px solid var(--dsw-alias-border-l2);\n  transform: translateY(-2px);\n}\n.cb-tree-select {\n  flex: 1; min-width: 0;\n  display: flex; align-items: center; gap: 7px;\n  text-align: start; padding: 6px 8px 6px 0;\n  border-radius: 5px;\n}\n.cb-tree-row-title { min-width: 0; overflow-wrap: anywhere; }\n.cb-tree-row[data-selected] .cb-tree-row-title { font-weight: 600; }\n.cb-tree-tag {\n  flex: none; padding: 0 5px; color: var(--dsw-alias-label-secondary); font-size: 10px;\n  border-radius: 4px; border: 1px solid var(--dsw-alias-border-l1);\n}\n.cb-tree-session-icon {\n  position: relative; flex: none; width: 10px; height: 7px; border-radius: 3px;\n  border: 1px solid var(--dsw-alias-label-secondary); margin-inline-start: auto;\n}\n.cb-tree-session-icon::after {\n  content: ''; position: absolute; left: 2px; bottom: -3px; height: 3px;\n  border-inline-start: 1px solid var(--dsw-alias-label-secondary); transform: skew(-25deg);\n}\n.cb-tree-detail { padding: 14px 16px 16px; }\n.cb-tree-path { display: flex; flex-wrap: wrap; align-items: baseline; gap: 5px; margin-bottom: 16px; }\n.cb-tree-path, .cb-tree-meta { color: var(--dsw-alias-label-secondary); font-size: 11px; }\n.cb-tree-path button { padding: 0; text-decoration: underline; text-underline-offset: 2px; }\n.cb-tree-path > * { max-width: 100%; overflow-wrap: anywhere; }\n.cb-tree-meta { display: flex; gap: 8px; align-items: center; }\n.cb-tree-node-title { margin: 3px 0 12px; line-height: 1.3; font-size: 20px; font-weight: 600; overflow-wrap: anywhere; }\n.cb-tree-content { margin: 12px 0 16px; }\n.cb-tree-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }\n.cb-tree-actions .cb-link { margin: 0; }\n.cb-tree-form {\n  display: grid; gap: 9px; margin-top: 14px; padding-top: 12px;\n  border-top: 1px solid var(--dsw-alias-border-l1);\n}\n.cb-tree-form label { display: grid; gap: 4px; color: var(--dsw-alias-label-secondary); font-size: 12px; }\n.cb-tree-context { margin: 0; color: var(--dsw-alias-label-secondary); font-size: 12px; overflow-wrap: anywhere; }\n.cb-tree-form :is(input, textarea) {\n  box-sizing: border-box; width: 100%; padding: 7px 9px;\n  border: 1px solid var(--dsw-alias-border-l2); border-radius: 7px;\n  background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary); font: inherit;\n}\n.cb-tree-form textarea { resize: vertical; min-height: 68px; }\n.cb-tree-detail .cb-drawer-error { margin: 10px 0 0; overflow-wrap: anywhere; }\n.cb-turn-history { margin-top: 16px; padding-top: 11px; border-top: 1px solid var(--dsw-alias-border-l1); }\n.cb-turn-history header { display: flex; align-items: baseline; flex-wrap: wrap; gap: 10px; }\n.cb-turn-history h3 { margin: 0; font-size: 13px; }\n.cb-turn-history .cb-link { margin: 0; }\n.cb-turn-content { margin-top: 9px; }\n.cb-turn-meta { display: flex; flex-wrap: wrap; gap: 4px 9px; color: var(--dsw-alias-label-secondary); font-size: 12px; }\n.cb-turn-meta strong { color: var(--dsw-alias-label-primary); }\n.cb-turn-records h4 { margin: 12px 0 4px; font-size: 12px; color: var(--dsw-alias-label-secondary); }\n.cb-turn-text {\n  white-space: pre-wrap;\n  overflow-wrap: anywhere;\n  margin: 3px 0 7px;\n  padding-inline-start: 8px;\n  border-inline-start: 2px solid var(--dsw-alias-border-l2);\n}\n.cb-turn-empty { margin: 4px 0; font-size: 12px; color: var(--dsw-alias-label-secondary); }\n.cb-turn-error { margin: 5px 0; color: var(--dsw-alias-state-error-primary); overflow-wrap: anywhere; }\n.cb-turn-content > .cb-btn { margin-top: 5px; }\n@container cardbench (max-width: 650px) {\n  .cb-idea-tree { grid-template-columns: minmax(0, 1fr); align-content: start; gap: 8px; }\n  .cb-tree-rows { max-height: 34vh; }\n  .cb-tree-detail { padding: 11px 12px 12px; }\n  .cb-tree-path { margin-bottom: 9px; }\n}\n";
 
   // src/client/entry.js
   window.__ModuleLoader__.load({
