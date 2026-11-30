@@ -10,6 +10,7 @@ Cardbench 是一个 DSH 插件。可以在白板上整理卡片，在想法树�
 - **看**：网格显示卡片预览。切到「并排」后，主窗显示当前卡片的正文、项目和讨论，侧列用来切换卡片。窄屏将侧列收成横向卡片带
 - **排**：拖动卡片手柄调整顺序，或聚焦手柄后用方向键移动。默认按最近更新排列。布局、分隔条宽度和手动顺序由当前浏览器保存
 - **贴代码**：正文支持用三个反引号围住的代码块，保留缩进和换行。网格显示预览，详情可查看完整代码
+- **接数据**：详情里点「插入数据」可以粘贴任意 JSON。其他插件、Agent 和已获 DSH 授权的程序也能将带类型、版本与来源的数据贴进卡片，或原位更新它
 - **想法树**：把卡片作为根，逐层添加子想法。可以先写完整棵树，只在准备讨论的节点上发送第一条消息。同一张卡下的会话共用一个 DSH 工作区
 - **回看问答**：在节点详情展开「查看原文」，可读本分支最近一轮发送给 Agent 的文本、最后一条有正文的回答和结束状态。已归档的讨论也能回看
 - **聊**：第一次讨论会把便签**升级成项目**（独立文件夹 + DSH 工作区 + 会话）；之后每条讨论都是一个原生会话，首条消息自动带卡片上下文
@@ -18,7 +19,7 @@ Cardbench 是一个 DSH 插件。可以在白板上整理卡片，在想法树�
 - **找**：`/` 聚焦搜索，按标题/正文/类型过滤；`N` 直接开始贴
 - **类型**：想法 / 提醒 / 参考，三档语义色
 - **双语 + 明暗**：中文、English；跟随宿主明暗主题；窄屏自动单列
-- **Agent 可读写**：内置 `cardbench` 工具（`list / get / create / update / archive / restore`），和 UI 共用同一份数据
+- **Agent 可读写**：内置 `cardbench` 工具提供卡片读写、归档、恢复，以及 `insertBlock` 和 `replaceBlock` 两种数据操作
 
 ## 安装
 
@@ -34,6 +35,15 @@ dsh plugin --profile <profile-name> add "<path-to-this-repo>"
 ```
 
 安装后按提示启用或重启 DSH，再从左栏打开「白板」。本地目录安装会链接到仓库。修改客户端源码后运行 `npm run build` 并重启测试实例。npm 包包含可读的 Host 源码、共享协议、客户端单文件和插件资源。
+
+要按版本测试升级，可在仓库运行 `npm pack`。关闭该测试实例，在**安装时的同一个 profile** 对新版压缩包再次执行 `add`，然后重新启动。以 Web profile 为例：
+
+```powershell
+dsh plugin --profile web add "D:\packages\dsh-cardbench-0.0.5.tgz"
+dsh plugin --profile web list --depth 0 --json
+```
+
+发布改动时提升 `package.json` 版本，保留 `npm pack` 生成的带版本文件名。rc.5 和 alpha.3 的实测中，覆盖同路径、同版本的 tgz 后再次 `add` 显示成功，实际安装内容仍是旧版。
 
 卸载时，在「插件」的已安装列表选择 Cardbench，或对安装时的同一 profile 执行 `dsh plugin --profile <profile-name> remove dsh-cardbench`。插件关联的卡片、原生会话和项目文件会保留。若要一并收起原生讨论，可先在白板中归档对应卡片。
 
@@ -62,7 +72,48 @@ dsh plugin --profile <profile-name> add "<path-to-this-repo>"
 
 旧版本已撕掉的卡片也会出现在归档箱里。恢复这些卡片时，已有会话沿用原先在 DSH 中的归档状态。
 
-如果 DSH 当前选中的会话也被归档，宿主会清空会话选择并切出白板。点侧栏的「白板」即可回到归档箱入口，也能看到需要重试的卡片。
+如果归档的是 DSH 当前选中的会话，白板会在宿主更新选择后重新显示。操作期间主动切换页面或窗口会取消这次返回。开聊被中断时，卡片详情和想法树会显示恢复入口。若 DSH 没有确认原生分叉的结果，需要先在原生会话列表核对，再点「结束本次尝试」。
+
+## 接入自己的数据
+
+每块数据由卡片内唯一的 `id`、`type`、正整数 `version` 和任意 JSON 值 `data` 组成。`source` 可选，使用时要填 `provider`。可附上外部记录 ID、来源名称和 HTTP(S) 链接。旧卡的正文继续独立保存。以下是构建系统把已有报告贴到卡片的请求体：
+
+```json
+{
+  "verb": "insertBlock",
+  "payload": {
+    "id": "目标卡片ID",
+    "block": {
+      "id": "build-781",
+      "type": "ci.build",
+      "version": 1,
+      "data": { "state": "running", "completed": 12, "total": 18 },
+      "source": { "provider": "build-system", "externalId": "781", "label": "夜间构建" }
+    }
+  }
+}
+```
+
+| 接入方 | 写入与读取 |
+|---|---|
+| DSH Host 插件 | 注入 Cordis 服务 `cardbenchBlocks`，调用 `getCard(id)`、`insertBlock({ id, block })` 或 `replaceBlock({ id, block, ifRev })`。这里的 `id` 是目标卡片 ID。操作均返回 Promise |
+| 已授权的 HTTP 客户端 | 将上述 JSON POST 到 `/api/cardbench/dispatch`。读取用 `GET /api/cardbench/cards`；可用响应的 `ETag` 配合 `If-None-Match`，未变化时返回 304 |
+| DSH Agent | 调用 `cardbench({ action: 'insertBlock', id, block })`，或用 `action: 'replaceBlock'` 并带上 `ifRev`。读取单卡用 `action: 'get'` |
+| 手动粘贴 | 在活动卡片详情点「插入数据」，填写类型并粘贴 JSON。界面生成块 ID，保存为该类型的第 1 版 |
+
+用同一个块 ID 重试同一次插入不会产生副本。改已有数据用 `replaceBlock`，HTTP 请求把 `ifRev` 放在与 `verb` 同一层，值取读取到的卡片 `rev`。遇到修订冲突时先重读，再决定如何合并。归档期间已有数据可读。
+
+生产者负责从自己的文件、设备、HTTP API、Webhook 或 DSH 作业取数，并管理凭据与采样频率。一个块最多 64 KiB，一张卡最多 128 个块，块总计最多 1 MiB。高频数据可以在来源端保留历史，在白板上定期替换一个有界快照或发布报告链接。
+
+客户端插件可注入 `cardbenchRenderers` 注册自己的呈现方式。例如在已注入服务的客户端 `apply(ctx)` 中，`React` 由宿主提供：
+
+```js
+ctx.effect(() => ctx.cardbenchRenderers.register('ci.build', 1, ({ block }) =>
+  React.createElement('span', null, block.data.completed + ' / ' + block.data.total)
+))
+```
+
+渲染器按类型与版本匹配，收到 `{ block, preview }`。未安装对应插件、插件被卸载或组件渲染失败时，白板仍可展示原始 JSON。升级渲染器时可以同时保留多个版本。
 
 ## 数据存在哪
 
@@ -73,14 +124,14 @@ dsh plugin --profile <profile-name> add "<path-to-this-repo>"
 ## 限制（v0 故意不做）
 
 - 节点摘要、任务进度、定时执行和多白板留待后续版本
-- 正文支持文本与围栏代码块；尚无图片/附件、多人协作
-- 无多窗口实时同步（第二个窗口需刷新）、无系统级桌面通知
+- 内置正文支持文字与围栏代码，数据块支持 JSON；尚无二进制附件上传或多人协同编辑
+- 可见白板每 15 秒检查一次数据修订，切回窗口也会检查，可点「刷新白板」立即获取。当前没有系统级桌面通知
 - **没有删除**：讨论和卡片只有归档/恢复；项目只注册不解除
 - Agent 工具只覆盖卡片读写，还不能由 Agent 发起讨论或建项目
 
 ## 兼容性
 
-- 宿主：DSH `0.2.2-rc.5`（Windows 上的真实 DSH Web 与 Chromium 已验证）
+- 宿主：Windows 上的 DSH Web `0.2.2-rc.5`、`0.2.3-alpha.3`，使用真实 CLI 与 Chromium 验证
 - 客户端：单文件可读 bundle，运行时只 `require('react')`。esbuild 仅用于开发时打包
 - 只能使用宿主主题 token（`--dsw-alias-*`），不写死颜色
 
