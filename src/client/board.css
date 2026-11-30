@@ -10,6 +10,43 @@
   background: var(--dsw-alias-bg-base);
   font: 13px/1.55 system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
 }
+.cb-tabs {
+  display: flex;
+  flex: none;
+  gap: 16px;
+  padding: var(--dsh-frame-top-clearance, 0px) 20px 0;
+  border-bottom: 1px solid var(--dsw-alias-border-l1);
+}
+.cb-tab {
+  padding: 9px 2px 7px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  color: var(--dsw-alias-label-secondary);
+  background: transparent;
+  font: inherit;
+  cursor: pointer;
+}
+.cb-tab[aria-selected="true"] {
+  border-bottom-color: var(--dsw-alias-brand-primary, currentColor);
+  color: var(--dsw-alias-label-primary);
+  font-weight: 650;
+}
+.cb-tab:focus-visible, .cb-root-picker select:focus-visible {
+  outline: 2px solid var(--dsw-alias-border-selected);
+  outline-offset: -2px;
+}
+.cb-root-picker { display: flex; align-items: center; gap: 8px; min-width: 0; color: var(--dsw-alias-label-secondary); }
+.cb-root-picker select {
+  min-width: 0;
+  max-width: min(52cqw, 32rem);
+  padding: 5px 8px;
+  border: 1px solid var(--dsw-alias-border-l1);
+  border-radius: 7px;
+  background: var(--dsw-alias-bg-layer-1);
+  color: var(--dsw-alias-label-primary);
+  font: inherit;
+  text-overflow: ellipsis;
+}
 .cb-head {
   flex: none;
   display: flex;
@@ -17,7 +54,6 @@
   align-items: center;
   gap: 10px;
   padding: 14px 20px;
-  padding-top: calc(14px + var(--dsh-frame-top-clearance, 0px));
   border-bottom: 1px solid var(--dsw-alias-border-l1);
 }
 .cb-scroll {
@@ -487,7 +523,8 @@
 .cb-note[data-current="true"] { border-color: var(--dsw-alias-border-selected); box-shadow: inset 3px 0 0 var(--dsw-alias-brand-primary); }
 .cb-archive-link { margin: 0; }
 @container cardbench (max-width: 660px) {
-  .cb-head { gap: 8px; padding: 10px 12px; padding-top: calc(10px + var(--dsh-frame-top-clearance, 0px)); }
+  .cb-tabs { padding-inline: 12px; }
+  .cb-head { gap: 8px; padding: 10px 12px; }
   .cb-scroll { padding: 10px 12px; }
   .cb-dock { padding: 6px 12px 8px; }
   .cb-split { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(195px, 1fr); grid-template-areas: "rail" "detail"; gap: 8px; }

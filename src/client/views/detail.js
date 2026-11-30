@@ -173,6 +173,7 @@ export function createDetailView({ React, controller, tr, format, CardBody, note
                 ? h(CardBody, { body: card.body })
                 : h('p', { className: 'cb-drawer-text cb-muted' }, tr('noBody')),
               h('div', { className: 'cb-drawer-actions' },
+                h('button', { type: 'button', className: 'cb-btn', onClick: () => controller.openIdeaTree(card.id) }, tr('treeOpen')),
                 !readOnly && h('button', { type: 'button', className: 'cb-btn', onClick: () => beginDrawerEdit(card) }, tr('edit')),
                 h(NoteStatusButton, { card, className: 'cb-btn' }))),
           h(NoteStatusError, { card }),

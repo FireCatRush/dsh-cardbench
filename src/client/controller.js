@@ -28,12 +28,19 @@ export function createBoardController(React, tr, clientServices) {
   }
 
   const listeners = new Set()
+  const navigationKey = 'dsh-cardbench.navigation.v1'
+  let navigation
+  try {
+    navigation = JSON.parse(window.sessionStorage.getItem(navigationKey))
+  } catch { /* Some DSH clients disable browser storage. */ }
   let state = {
     phase: 'idle',
     cards: [],
     threads: [],
     kinds: KIND_ORDER.slice(),
-    boardStatus: 'active',
+    boardStatus: navigation?.boardStatus === 'archived' ? 'archived' : 'active',
+    section: navigation?.section === 'tree' ? 'tree' : 'board',
+    treeCardId: typeof navigation?.treeCardId === 'string' ? navigation.treeCardId : null,
     view: readView(),
     noteErrors: {},
     query: '',
@@ -74,6 +81,32 @@ export function createBoardController(React, tr, clientServices) {
     return React.useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
   }
 
+  function navigate(patch) {
+    set({ drawerError: null, ...patch })
+    const { section, boardStatus, treeCardId } = state
+    try {
+      window.sessionStorage.setItem(navigationKey, JSON.stringify({ section, boardStatus, treeCardId }))
+    } catch { /* Navigation remains available in memory. */ }
+  }
+
+  function openIdeaTree(cardId) {
+    const available = state.cards.filter((card) => card.status === state.boardStatus)
+    const root = available.find((card) => card.id === cardId)
+      ?? available.find((card) => card.id === state.treeCardId) ?? available[0]
+    navigate({ section: 'tree', treeCardId: root?.id ?? null, openCardId: null, drawerEditing: false })
+  }
+
+  function changeBoardStatus(boardStatus) {
+    closeDrawer()
+    const root = state.cards.find((card) => card.status === boardStatus)
+    navigate({ boardStatus, query: '', treeCardId: root?.id ?? null })
+  }
+
+  function showBoard() {
+    if (state.view === 'split' && state.treeCardId) openCard(state.treeCardId)
+    navigate({ section: 'board' })
+  }
+
   let toastTimer = null
   function showToast(message, actionLabel, action) {
     if (toastTimer !== null) clearTimeout(toastTimer)
@@ -93,6 +126,7 @@ export function createBoardController(React, tr, clientServices) {
   }
 
   function upsert(card) {
+    if (findCard(card.id)?.rev > card.rev) return
     set({ cards: sortCards([card, ...state.cards.filter((item) => item.id !== card.id)]) })
   }
 
@@ -169,16 +203,31 @@ export function createBoardController(React, tr, clientServices) {
 
   let indexedThreads
   let threadsByCard
-  function getThreadsFor(cardId) {
+  let sessionsByCard
+  function indexThreads() {
     if (indexedThreads !== state.threads) {
       threadsByCard = new Map()
+      sessionsByCard = new Map()
       for (const thread of state.threads) {
         if (!threadsByCard.has(thread.cardId)) threadsByCard.set(thread.cardId, [])
         threadsByCard.get(thread.cardId).push(thread)
+        if (thread.sessionId) {
+          if (!sessionsByCard.has(thread.cardId)) sessionsByCard.set(thread.cardId, [])
+          sessionsByCard.get(thread.cardId).push(thread)
+        }
       }
       indexedThreads = state.threads
     }
-    return threadsByCard.get(cardId) ?? []
+  }
+
+  const emptyThreads = Object.freeze([])
+  function getNodesFor(cardId) {
+    indexThreads()
+    return threadsByCard.get(cardId) ?? emptyThreads
+  }
+  function getThreadsFor(cardId) {
+    indexThreads()
+    return sessionsByCard.get(cardId) ?? emptyThreads
   }
 
   function openCard(cardId) {
@@ -227,7 +276,41 @@ export function createBoardController(React, tr, clientServices) {
   }
 
   function setThread(thread) {
+    if (state.threads.find((item) => item.id === thread.id)?.rev > thread.rev) return
     set({ threads: [thread, ...state.threads.filter((item) => item.id !== thread.id)] })
+  }
+
+  async function createIdeaNode(cardId, parentThreadId, title, nodeId) {
+    const data = await send('createNode', { id: cardId, parentThreadId: parentThreadId ?? cardId, title, nodeId })
+    setThread(data.thread)
+    return data.thread
+  }
+
+  function applyBinding(data) {
+    if (data?.card) upsert(data.card)
+    if (data?.thread) setThread(data.thread)
+  }
+
+  async function chatWithNode(cardId, nodeId, message, isCurrent = () => true) {
+    let data
+    try {
+      data = await api(API.discuss, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ cardId, nodeId, message }),
+      })
+    } catch (error) {
+      // A failed first prompt can still leave a valid, resumable native session.
+      applyBinding(error.data)
+      throw error
+    }
+    applyBinding(data)
+    if (state.section === 'tree' && state.treeCardId === cardId && isCurrent()) {
+      if (!openSession(data.sessionId)) throw new Error(state.drawerError)
+    } else {
+      showToast(tr('discussionStarted'), tr('openDiscussion'), () => openSession(data.sessionId))
+    }
+    return data
   }
 
   async function archiveThread(thread) {
@@ -325,8 +408,7 @@ export function createBoardController(React, tr, clientServices) {
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(payload),
       })
-      if (data?.card) upsert(data.card)
-      if (data?.thread) setThread(data.thread)
+      applyBinding(data)
       if (state.openCardId === card.id) {
         set({ discussDraft: '', discussMode: 'new', forkThreadId: null })
         openSession(data.sessionId)
@@ -334,8 +416,7 @@ export function createBoardController(React, tr, clientServices) {
         showToast(tr('discussionStarted'), tr('openDiscussion'), () => openSession(data.sessionId))
       }
     } catch (error) {
-      if (error?.data?.thread) setThread(error.data.thread)
-      if (error?.data?.card) upsert(error.data.card)
+      applyBinding(error.data)
       if (state.openCardId === card.id) set({ drawerError: messageOf(error) })
       else showToast(messageOf(error), null, null)
       if (error?.data?.sessionId) {
@@ -379,13 +460,14 @@ export function createBoardController(React, tr, clientServices) {
       // Undo can fail while the archived note is outside the current view.
       if (state.boardStatus !== current.status) {
         closeDrawer()
-        set({ boardStatus: current.status, query: '' })
+        changeBoardStatus(current.status)
       }
       set({ noteErrors: { ...state.noteErrors, [card.id]: message } })
     }
   }
   return {
-    changeView, getSnapshot, set, useStore, load,
+    changeView, changeBoardStatus, showBoard, openIdeaTree,
+    createIdeaNode, chatWithNode, getNodesFor, getSnapshot, set, useStore, load,
     splitNote, focusComposer, createNote, findCard, openCard,
     closeDrawer, beginDrawerEdit, cancelDrawerEdit, saveDrawerEdit, archiveThread,
     restoreThread, startFork, cancelFork, startRename, cancelRename,

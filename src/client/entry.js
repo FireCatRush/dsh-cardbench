@@ -5,10 +5,12 @@ import { createFormatters } from './format.js'
 import { createNoteViews } from './views/notes.js'
 import { createDetailView } from './views/detail.js'
 import { createBoardViews } from './views/page.js'
+import { createIdeaTreeView } from './views/idea-tree.js'
 import { createSplitResizer } from './split-resizer.js'
 import { labels } from './labels.js'
 import boardStyles from './board.css'
 import resizerStyles from './split-resizer.css'
+import treeStyles from './idea-tree.css'
 
 window.__ModuleLoader__.load({
   id: 'dsh-cardbench',
@@ -39,9 +41,10 @@ window.__ModuleLoader__.load({
       React, controller, tr, format, CardBody, notes,
     })
     const SplitResizer = createSplitResizer(React)
-    const stylesheet = boardStyles + '\n' + resizerStyles
+    const IdeaTree = createIdeaTreeView({ React, tr, controller, CardBody })
+    const stylesheet = [boardStyles, resizerStyles, treeStyles].join('\n')
     const { WhiteboardPage, SidebarIcon } = createBoardViews({
-      React, controller, tr, format, notes, Drawer, useArrangement, stylesheet, SplitResizer,
+      React, controller, tr, format, notes, Drawer, IdeaTree, useArrangement, stylesheet, SplitResizer,
     })
 
     return {
