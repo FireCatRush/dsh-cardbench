@@ -1,6 +1,6 @@
 import { createBoardArrangement } from './arrangement.js'
 import { createBoardController } from './controller.js'
-import { createContentView } from './content.js'
+import { BlockRenderers, createContentView } from './content.js'
 import { createFormatters } from './format.js'
 import { createNoteViews } from './views/notes.js'
 import { createDetailView } from './views/detail.js'
@@ -33,7 +33,8 @@ window.__ModuleLoader__.load({
     const controller = createBoardController(React, tr, clientServices)
     const format = createFormatters(tr)
     const { DragHandle, useArrangement } = createBoardArrangement({ React, storageKey: 'dsh-cardbench.order.v1' })
-    const CardBody = createContentView(React)
+    const renderers = new BlockRenderers()
+    const CardBody = createContentView(React, { registry: renderers })
     const notes = createNoteViews({
       React, controller, tr, format, CardBody, DragHandle,
     })
@@ -70,16 +71,31 @@ window.__ModuleLoader__.load({
           noteSeat('locale.bind', false, error)
         }
 
+        if (ctx.provide) {
+          try {
+            ctx.provide('cardbenchRenderers', {
+              register(type, version, component) {
+                if (!Number.isSafeInteger(version) || version < 1) throw new TypeError('Expected a positive block version')
+                return renderers.register(type, component, version)
+              },
+            })
+          } catch (error) { noteSeat('cardbenchRenderers', false, error) }
+        }
+
         // Optional navigation services used by the discussion drawer.
         try {
-          ctx.inject(['uiWorkspace', 'workspaces'], (scope) => {
+          ctx.inject(['uiWorkspace', 'workspaces', 'layout', 'sessions'], (scope) => {
             scope.effect(() => {
               clientServices.uiWorkspace = scope.uiWorkspace
               clientServices.workspaces = scope.workspaces
+              clientServices.layout = scope.layout
+              clientServices.sessions = scope.sessions
               noteSeat('clientServices', true)
               return () => {
                 clientServices.uiWorkspace = null
                 clientServices.workspaces = null
+                clientServices.layout = null
+                clientServices.sessions = null
               }
             }, 'cardbench: client services')
           })

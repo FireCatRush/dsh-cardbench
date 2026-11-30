@@ -1,4 +1,6 @@
 import { MAX_MESSAGE, MAX_THREAD_TITLE } from '../../shared/protocol.js'
+import { newRequestId } from '../request-id.js'
+import { createDiscussionRecovery } from './discussion-recovery.js'
 import { createTurnHistoryView } from './turn-history.js'
 
 /** Normalize older forks, orphaned records and cycles into one navigable tree. */
@@ -60,6 +62,7 @@ function visibleNodes(root, collapsed) {
 function selectionKey(cardId) { return 'dsh-cardbench.tree.selection.v1.' + cardId }
 
 export function createIdeaTreeView({ React, tr, controller, CardBody }) {
+  const Recovery = createDiscussionRecovery({ React, tr, controller })
   const h = React.createElement
   const { useState, useMemo, useRef } = React
   const TurnHistory = createTurnHistoryView({ React, tr, controller })
@@ -179,7 +182,7 @@ export function createIdeaTreeView({ React, tr, controller, CardBody }) {
         // Retain the ID across retries, including a response lost after commit.
         const created = await run(() => {
           if (attempt.current?.title !== value) {
-            const id = Array.from(crypto.getRandomValues(new Uint32Array(4)), n => n.toString(16).padStart(8, '0')).join('')
+            const id = newRequestId()
             attempt.current = { title: value, id }
           }
           return controller.createIdeaNode(card.id, selected.id, value, attempt.current.id)
@@ -212,7 +215,7 @@ export function createIdeaTreeView({ React, tr, controller, CardBody }) {
     }
 
     const inputIsChat = form === 'chat'
-    const showForm = !readOnly && (form === 'child' || (inputIsChat && !hasSession))
+    const showForm = !readOnly && (form === 'child' || (inputIsChat && !hasSession && !card.pendingDiscussion))
     let source = inputIsChat ? selected.parent : null
     while (source && !source.thread?.sessionId) source = source.parent
     return h('div', { className: 'cb-idea-tree' },
@@ -230,9 +233,10 @@ export function createIdeaTreeView({ React, tr, controller, CardBody }) {
           archived || card.status === 'archived' ? h('span', { className: 'cb-tree-tag' }, tr('treeArchived')) : null,
           card.pendingAction ? h('span', null, tr('syncPending')) : null),
         h('h2', { className: 'cb-tree-node-title' }, selected.title),
-        selected === root && card.body ? h('div', { className: 'cb-tree-content' }, h(CardBody, { body: card.body })) : null,
+        card.pendingDiscussion && h(Recovery, { key: card.pendingDiscussion.operationId, card }),
+        selected === root && (card.body || card.blocks?.length) ? h('div', { className: 'cb-tree-content' }, h(CardBody, { body: card.body, blocks: card.blocks })) : null,
         h('div', { className: 'cb-tree-actions' },
-          !readOnly && h('button', { type: 'button', className: 'cb-btn cb-btn-primary', disabled: busy, onClick: () => {
+          !readOnly && h('button', { type: 'button', className: 'cb-btn cb-btn-primary', disabled: busy || Boolean(card.pendingDiscussion && !hasSession), onClick: () => {
             if (hasSession) { clearError(); controller.openSession(selected.thread.sessionId) }
             else editForm('chat')
           } }, tr(hasSession ? 'treeResumeChat' : 'treeStartChat')),

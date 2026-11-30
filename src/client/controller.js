@@ -1,4 +1,6 @@
 import { createTransport } from './transport.js'
+import { newRequestId } from './request-id.js'
+import { keepBoardOnArchive } from './archive-navigation.js'
 import { KINDS as KIND_ORDER, MAX_BODY, MAX_TITLE, ROUTES as API } from '../shared/protocol.js'
 import { truncate } from '../shared/text.js'
 
@@ -19,7 +21,7 @@ function reconcileRead(records, initial, current) {
 /** Own the panel state and transport for one loaded DSH client. */
 export function createBoardController(React, tr, clientServices) {
 
-  const { api, messageOf, readLatestTurn } = createTransport(tr)
+  const { api, messageOf, readBoard, readLatestTurn } = createTransport(tr)
 
   // ---------------------------------------------------------------- store
   const viewKey = 'dsh-cardbench.view.v1'
@@ -158,24 +160,35 @@ export function createBoardController(React, tr, clientServices) {
   }
 
   let latestRead = 0
-  async function load() {
+  let boardETag
+  async function load({ background = false, signal } = {}) {
+    if (background && state.phase === 'loading') return
     const request = ++latestRead
     const initial = state
-    set({ phase: 'loading', error: null })
+    if (!background) set({ phase: 'loading', error: null })
     try {
-      const data = await api(API.cards, { cache: 'no-store' })
-      if (request !== latestRead) return
+      const result = await readBoard(boardETag, signal)
+      if (request !== latestRead || signal?.aborted) return
+      if (result.unchanged) {
+        if (state.phase !== 'ready') set({ phase: 'ready', error: null })
+        return
+      }
+      const { data } = result
       if (!Array.isArray(data?.cards) || (data.threads !== undefined && !Array.isArray(data.threads))) {
         throw new Error(tr('errBoardFormat'))
       }
+      boardETag = result.etag
       set({
         phase: 'ready',
+        ...(state.phase === 'error' ? { error: null } : {}),
         cards: sortCards(reconcileRead(data.cards, initial.cards, state.cards)),
         threads: reconcileRead(data.threads ?? [], initial.threads, state.threads),
         kinds: Array.isArray(data?.kinds) && data.kinds.length > 0 ? data.kinds : KIND_ORDER.slice(),
       })
     } catch (error) {
-      if (request === latestRead) set({ phase: 'error', error: messageOf(error) })
+      if (request === latestRead && !signal?.aborted && (!background || !state.cards.length)) {
+        set({ phase: 'error', error: messageOf(error) })
+      }
     }
   }
 
@@ -329,6 +342,13 @@ export function createBoardController(React, tr, clientServices) {
     set({ threads: [thread, ...state.threads.filter((item) => item.id !== thread.id)] })
   }
 
+  async function insertBlock(cardId, block) {
+    try {
+      const data = await send('insertBlock', { id: cardId, block })
+      upsert(data.card)
+    } catch (error) { throw new Error(messageOf(error)) }
+  }
+
   async function createIdeaNode(cardId, parentThreadId, title, nodeId) {
     const data = await send('createNode', { id: cardId, parentThreadId: parentThreadId ?? cardId, title, nodeId })
     setThread(data.thread)
@@ -446,24 +466,52 @@ export function createBoardController(React, tr, clientServices) {
     }
   }
 
+  const attemptKey = 'dsh-cardbench.discussion-attempt.v1'
+  let drawerAttempts = []
+  try {
+    const stored = JSON.parse(window.sessionStorage.getItem(attemptKey))
+    drawerAttempts = Array.isArray(stored) ? stored : (stored?.id ? [stored] : [])
+  }
+  catch { /* The current tab still deduplicates in memory. */ }
+  function saveAttempts() {
+    try {
+      if (drawerAttempts.length) window.sessionStorage.setItem(attemptKey, JSON.stringify(drawerAttempts))
+      else window.sessionStorage.removeItem(attemptKey)
+    } catch { /* Some embedded clients disable tab storage. */ }
+  }
+  function drawerRequestId(cardId, message, source) {
+    const saved = drawerAttempts.find(a => a?.cardId === cardId && a.message === message && a.source === source)
+    if (saved) return saved.id
+    const id = newRequestId()
+    drawerAttempts.push({ cardId, message, source, id })
+    saveAttempts()
+    return id
+  }
+  function forgetAttempt(id) {
+    drawerAttempts = drawerAttempts.filter(a => a?.id !== id)
+    saveAttempts()
+  }
   async function submitDiscussion() {
     const card = findCard(state.openCardId)
     const draft = state.discussDraft
     const message = draft.trim()
     const version = navigationVersion
     const sourceThreadId = state.forkThreadId
-    if (!card || card.status !== 'active' || card.pendingAction || message.length === 0 || state.discussBusy) return
+    if (!card || card.status !== 'active' || card.pendingAction || card.pendingDiscussion || message.length === 0 || state.discussBusy) return
     const forking = state.discussMode === 'fork' && sourceThreadId !== null
     set({ discussBusy: true, drawerError: null })
     try {
-      const payload = { cardId: card.id, message }
+      const operationId = drawerRequestId(card.id, message, sourceThreadId)
+      const payload = { cardId: card.id, message, operationId }
       if (forking) payload.sourceThreadId = sourceThreadId
       const data = await api(API.discuss, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(payload),
       })
+      if (!data?.sessionId || typeof data.sessionId !== 'string') throw new Error(tr('errIncompleteResponse'))
       applyBinding(data)
+      forgetAttempt(operationId)
       if (isCurrentDetail(version, card.id) && state.discussDraft === draft && state.forkThreadId === sourceThreadId) {
         set({ discussDraft: '', discussMode: 'new', forkThreadId: null })
         openSession(data.sessionId)
@@ -485,12 +533,35 @@ export function createBoardController(React, tr, clientServices) {
     }
   }
 
+  async function recoverDiscussion(card, recovery) {
+    const pending = card.pendingDiscussion
+    if (!pending || state.discussBusy) return
+    set({ discussBusy: true, drawerError: null })
+    try {
+      const data = await api(API.discuss, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ cardId: card.id, operationId: pending.operationId, recovery }),
+      })
+      if (data?.card?.id !== card.id || (recovery === 'resume' && typeof data.sessionId !== 'string')) {
+        throw new Error(tr('errIncompleteResponse'))
+      }
+      applyBinding(data)
+      forgetAttempt(pending.operationId)
+      if (data.sessionId) showToast(tr('discussionRecovered'), tr('openDiscussion'), () => openSession(data.sessionId))
+    } catch (error) {
+      applyBinding(error.data)
+      showToast(messageOf(error), null, null)
+    } finally { set({ discussBusy: false }) }
+  }
+
   async function changeNoteStatus(card, action) {
     if (state.busy || state.discussBusy) return
     const version = navigationVersion
     const noteErrors = { ...state.noteErrors }
     delete noteErrors[card.id]
     set({ noteErrors })
+    const finishNavigation = action === 'archive'
+      ? keepBoardOnArchive(clientServices, getThreadsFor(card.id).map(thread => thread.sessionId)) : undefined
     try {
       const data = await send(action, { id: card.id }, card.rev)
       upsert(data.card)
@@ -516,17 +587,17 @@ export function createBoardController(React, tr, clientServices) {
       // Undo can fail while the archived note is outside the current view.
       if (version === navigationVersion && state.boardStatus !== current.status) changeBoardStatus(current.status)
       set({ noteErrors: { ...state.noteErrors, [card.id]: message } })
-    }
+    } finally { finishNavigation?.() }
   }
   return {
-    changeView, changeBoardStatus, showBoard, openIdeaTree, leavePage,
+    changeView, changeBoardStatus, showBoard, openIdeaTree, leavePage, insertBlock,
     createIdeaNode, chatWithNode, readLatestTurn, getNodesFor, getSnapshot, set, useStore, load,
     splitNote, focusComposer, createNote, findCard, openCard,
     closeDrawer, beginDrawerEdit, cancelDrawerEdit, saveDrawerEdit,
     archiveThread: thread => changeThreadStatus(thread, 'archiveThread'),
     restoreThread: thread => changeThreadStatus(thread, 'restoreThread'),
     startFork, cancelFork, startRename, cancelRename,
-    saveRename, openSession, openProject, submitDiscussion, changeNoteStatus,
+    saveRename, openSession, openProject, submitDiscussion, recoverDiscussion, changeNoteStatus,
     elements, KIND_ORDER, getThreadsFor,
   }
 }

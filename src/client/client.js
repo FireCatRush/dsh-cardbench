@@ -298,7 +298,7 @@
     return data.state === "turn" && Number.isSafeInteger(turn?.number) && Number.isSafeInteger(turn.startSeq) && Array.isArray(turn.questions) && turn.questions.every(isTextRecord) && (turn.answer === null || isTextRecord(turn.answer)) && (turn.endReason === null || typeof turn.endReason === "string");
   }
   function createTransport(tr) {
-    async function api(path, options) {
+    async function request(path, options) {
       let response;
       try {
         response = await fetch(path, options);
@@ -308,11 +308,15 @@
         failure.cause = error;
         throw failure;
       }
+      return response;
+    }
+    async function decode(response, signal) {
       let data = null;
       try {
         data = await response.json();
       } catch (error) {
-        if (options?.signal?.aborted) throw error;
+        if (signal?.aborted) throw error;
+        if (response.ok) throw new Error(tr("errIncompleteResponse"));
       }
       if (!response.ok) {
         const failure = new Error(response.status === 401 ? tr("errAuth") : data?.message || data?.error || `HTTP ${response.status}`);
@@ -322,6 +326,20 @@
         throw failure;
       }
       return data;
+    }
+    async function api(path, options) {
+      return decode(await request(path, options), options?.signal);
+    }
+    async function readBoard(etag, signal) {
+      const deadline = globalThis.AbortSignal?.timeout(12e3);
+      const readSignal = signal && deadline ? AbortSignal.any([signal, deadline]) : signal || deadline;
+      const response = await request(ROUTES.cards, {
+        cache: "no-store",
+        headers: etag ? { "if-none-match": etag } : {},
+        signal: readSignal
+      });
+      if (response.status === 304) return { unchanged: true };
+      return { data: await decode(response, readSignal), etag: response.headers?.get("etag") };
     }
     function messageOf(error) {
       if (error?.status === 401) return tr("errAuth");
@@ -341,7 +359,61 @@
       }
       return data;
     }
-    return { api, messageOf, readLatestTurn };
+    return { api, messageOf, readBoard, readLatestTurn };
+  }
+
+  // src/client/request-id.js
+  function newRequestId() {
+    return Array.from(
+      crypto.getRandomValues(new Uint32Array(4)),
+      (word) => word.toString(16).padStart(8, "0")
+    ).join("");
+  }
+
+  // src/client/archive-navigation.js
+  function keepBoardOnArchive(services, sessionIds, host = globalThis.window) {
+    const layout = services.layout;
+    const workspaces = services.workspaces?.list;
+    if (!sessionIds.length || layout?.panelInfo?.getSnapshot().activePanelId !== "cardbench" || !workspaces) return;
+    const byId = services.sessions?.list.getSnapshot().byId;
+    const current = sessionIds.find((id) => byId?.[id]?.retainedBy?.mainView > 0);
+    if (!current || workspaces.getSnapshot().archivedSessionIds.includes(current)) return;
+    let watching = true;
+    const inputs = ["pointerdown", "keydown", "pagehide"];
+    const disposers = [];
+    function stop() {
+      watching = false;
+      for (const dispose of disposers.splice(0)) dispose();
+      for (const input of inputs) host.removeEventListener(input, stop, true);
+      host.removeEventListener("blur", stop);
+    }
+    function check() {
+      if (!watching) return;
+      if (services.layout !== layout) {
+        stop();
+        return;
+      }
+      const selected = layout.panelInfo.getSnapshot().activePanelId;
+      if (selected === "cardbench") return;
+      if (selected !== null) {
+        stop();
+        return;
+      }
+      const archived = workspaces.getSnapshot().archivedSessionIds;
+      if (archived.includes(current)) {
+        stop();
+        layout.selectPanel("cardbench");
+      }
+    }
+    const inspect = () => queueMicrotask(check);
+    disposers.push(layout.panelInfo.subscribe(inspect), workspaces.subscribe(inspect));
+    for (const input of inputs) host.addEventListener(input, stop, true);
+    host.addEventListener("blur", stop);
+    return () => {
+      if (!watching) return;
+      const timer = setTimeout(stop, 2e3);
+      disposers.push(() => clearTimeout(timer));
+    };
   }
 
   // src/shared/text.js
@@ -366,7 +438,7 @@
     return [...result.values()];
   }
   function createBoardController(React, tr, clientServices) {
-    const { api, messageOf, readLatestTurn } = createTransport(tr);
+    const { api, messageOf, readBoard, readLatestTurn } = createTransport(tr);
     const viewKey = "dsh-cardbench.view.v1";
     function readView() {
       try {
@@ -485,24 +557,35 @@
       set({ cards: sortCards([card, ...state.cards.filter((item) => item.id !== card.id)]) });
     }
     let latestRead = 0;
-    async function load() {
+    let boardETag;
+    async function load({ background = false, signal } = {}) {
+      if (background && state.phase === "loading") return;
       const request = ++latestRead;
       const initial = state;
-      set({ phase: "loading", error: null });
+      if (!background) set({ phase: "loading", error: null });
       try {
-        const data = await api(ROUTES.cards, { cache: "no-store" });
-        if (request !== latestRead) return;
+        const result = await readBoard(boardETag, signal);
+        if (request !== latestRead || signal?.aborted) return;
+        if (result.unchanged) {
+          if (state.phase !== "ready") set({ phase: "ready", error: null });
+          return;
+        }
+        const { data } = result;
         if (!Array.isArray(data?.cards) || data.threads !== void 0 && !Array.isArray(data.threads)) {
           throw new Error(tr("errBoardFormat"));
         }
+        boardETag = result.etag;
         set({
           phase: "ready",
+          ...state.phase === "error" ? { error: null } : {},
           cards: sortCards(reconcileRead(data.cards, initial.cards, state.cards)),
           threads: reconcileRead(data.threads ?? [], initial.threads, state.threads),
           kinds: Array.isArray(data?.kinds) && data.kinds.length > 0 ? data.kinds : KINDS.slice()
         });
       } catch (error) {
-        if (request === latestRead) set({ phase: "error", error: messageOf(error) });
+        if (request === latestRead && !signal?.aborted && (!background || !state.cards.length)) {
+          set({ phase: "error", error: messageOf(error) });
+        }
       }
     }
     let pendingWrites = 0;
@@ -639,6 +722,14 @@ ${card.body}` : card.title,
       if (state.threads.find((item) => item.id === thread.id)?.rev > thread.rev) return;
       set({ threads: [thread, ...state.threads.filter((item) => item.id !== thread.id)] });
     }
+    async function insertBlock(cardId, block) {
+      try {
+        const data = await send("insertBlock", { id: cardId, block });
+        upsert(data.card);
+      } catch (error) {
+        throw new Error(messageOf(error));
+      }
+    }
     async function createIdeaNode(cardId, parentThreadId, title, nodeId) {
       const data = await send("createNode", { id: cardId, parentThreadId: parentThreadId ?? cardId, title, nodeId });
       setThread(data.thread);
@@ -743,24 +834,53 @@ ${card.body}` : card.title,
         if (isCurrentDetail(version, card.id)) set({ drawerError: String(error?.message ?? error) });
       }
     }
+    const attemptKey = "dsh-cardbench.discussion-attempt.v1";
+    let drawerAttempts = [];
+    try {
+      const stored = JSON.parse(window.sessionStorage.getItem(attemptKey));
+      drawerAttempts = Array.isArray(stored) ? stored : stored?.id ? [stored] : [];
+    } catch {
+    }
+    function saveAttempts() {
+      try {
+        if (drawerAttempts.length) window.sessionStorage.setItem(attemptKey, JSON.stringify(drawerAttempts));
+        else window.sessionStorage.removeItem(attemptKey);
+      } catch {
+      }
+    }
+    function drawerRequestId(cardId, message, source) {
+      const saved = drawerAttempts.find((a) => a?.cardId === cardId && a.message === message && a.source === source);
+      if (saved) return saved.id;
+      const id = newRequestId();
+      drawerAttempts.push({ cardId, message, source, id });
+      saveAttempts();
+      return id;
+    }
+    function forgetAttempt(id) {
+      drawerAttempts = drawerAttempts.filter((a) => a?.id !== id);
+      saveAttempts();
+    }
     async function submitDiscussion() {
       const card = findCard(state.openCardId);
       const draft = state.discussDraft;
       const message = draft.trim();
       const version = navigationVersion;
       const sourceThreadId = state.forkThreadId;
-      if (!card || card.status !== "active" || card.pendingAction || message.length === 0 || state.discussBusy) return;
+      if (!card || card.status !== "active" || card.pendingAction || card.pendingDiscussion || message.length === 0 || state.discussBusy) return;
       const forking = state.discussMode === "fork" && sourceThreadId !== null;
       set({ discussBusy: true, drawerError: null });
       try {
-        const payload = { cardId: card.id, message };
+        const operationId = drawerRequestId(card.id, message, sourceThreadId);
+        const payload = { cardId: card.id, message, operationId };
         if (forking) payload.sourceThreadId = sourceThreadId;
         const data = await api(ROUTES.discuss, {
           method: "POST",
           headers: { "content-type": "application/json" },
           body: JSON.stringify(payload)
         });
+        if (!data?.sessionId || typeof data.sessionId !== "string") throw new Error(tr("errIncompleteResponse"));
         applyBinding(data);
+        forgetAttempt(operationId);
         if (isCurrentDetail(version, card.id) && state.discussDraft === draft && state.forkThreadId === sourceThreadId) {
           set({ discussDraft: "", discussMode: "new", forkThreadId: null });
           openSession(data.sessionId);
@@ -781,12 +901,36 @@ ${card.body}` : card.title,
         set({ discussBusy: false });
       }
     }
+    async function recoverDiscussion(card, recovery) {
+      const pending = card.pendingDiscussion;
+      if (!pending || state.discussBusy) return;
+      set({ discussBusy: true, drawerError: null });
+      try {
+        const data = await api(ROUTES.discuss, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ cardId: card.id, operationId: pending.operationId, recovery })
+        });
+        if (data?.card?.id !== card.id || recovery === "resume" && typeof data.sessionId !== "string") {
+          throw new Error(tr("errIncompleteResponse"));
+        }
+        applyBinding(data);
+        forgetAttempt(pending.operationId);
+        if (data.sessionId) showToast(tr("discussionRecovered"), tr("openDiscussion"), () => openSession(data.sessionId));
+      } catch (error) {
+        applyBinding(error.data);
+        showToast(messageOf(error), null, null);
+      } finally {
+        set({ discussBusy: false });
+      }
+    }
     async function changeNoteStatus(card, action) {
       if (state.busy || state.discussBusy) return;
       const version = navigationVersion;
       const noteErrors = { ...state.noteErrors };
       delete noteErrors[card.id];
       set({ noteErrors });
+      const finishNavigation = action === "archive" ? keepBoardOnArchive(clientServices, getThreadsFor(card.id).map((thread) => thread.sessionId)) : void 0;
       try {
         const data = await send(action, { id: card.id }, card.rev);
         upsert(data.card);
@@ -807,6 +951,8 @@ ${card.body}` : card.title,
         const message = error?.code === "session_sync_failed" ? [tr("syncFailed"), detail || messageOf(error)].join("\n") : messageOf(error);
         if (version === navigationVersion && state.boardStatus !== current.status) changeBoardStatus(current.status);
         set({ noteErrors: { ...state.noteErrors, [card.id]: message } });
+      } finally {
+        finishNavigation?.();
       }
     }
     return {
@@ -815,6 +961,7 @@ ${card.body}` : card.title,
       showBoard,
       openIdeaTree,
       leavePage,
+      insertBlock,
       createIdeaNode,
       chatWithNode,
       readLatestTurn,
@@ -842,6 +989,7 @@ ${card.body}` : card.title,
       openSession,
       openProject,
       submitDiscussion,
+      recoverDiscussion,
       changeNoteStatus,
       elements,
       KIND_ORDER: KINDS,
@@ -852,17 +1000,32 @@ ${card.body}` : card.title,
   // src/client/content.js
   var BlockRenderers = class {
     #components = /* @__PURE__ */ new Map();
-    register(type, component) {
+    #listeners = /* @__PURE__ */ new Set();
+    #revision = 0;
+    subscribe = (listener) => {
+      this.#listeners.add(listener);
+      return () => this.#listeners.delete(listener);
+    };
+    getSnapshot = () => this.#revision;
+    #changed() {
+      this.#revision++;
+      for (const listener of this.#listeners) listener();
+    }
+    register(type, component, version) {
       if (typeof type !== "string" || !type || typeof component !== "function") throw new TypeError("Expected a block type and component");
-      if (this.#components.has(type)) throw new Error("Block renderer already registered: " + type);
+      const key = JSON.stringify([type, version]);
+      if (this.#components.has(key)) throw new Error("Block renderer already registered: " + key);
       const registration = { component };
-      this.#components.set(type, registration);
+      this.#components.set(key, registration);
+      this.#changed();
       return () => {
-        if (this.#components.get(type) === registration) this.#components.delete(type);
+        if (this.#components.get(key) !== registration) return;
+        this.#components.delete(key);
+        this.#changed();
       };
     }
-    get(type) {
-      return this.#components.get(type)?.component;
+    get(type, version) {
+      return this.#components.get(JSON.stringify([type, version]))?.component;
     }
   };
   function readNoteBlocks(body) {
@@ -880,6 +1043,20 @@ ${card.body}` : card.title,
     if (textStart < body.length) blocks.push({ type: "text", text: body.slice(textStart) });
     return blocks;
   }
+  function createRendererBoundary(React) {
+    return class RendererBoundary extends React.Component {
+      state = { failed: false, block: this.props.block };
+      static getDerivedStateFromProps({ block }, state) {
+        return block === state.block ? null : { block, failed: false };
+      }
+      static getDerivedStateFromError() {
+        return { failed: true };
+      }
+      render() {
+        return this.state.failed ? this.props.fallback : this.props.children;
+      }
+    };
+  }
   function createContentView(React, { read = readNoteBlocks, registry = new BlockRenderers() } = {}) {
     const h = React.createElement;
     if (!registry.get("text")) {
@@ -892,10 +1069,47 @@ ${card.body}` : card.title,
         h("code", { "data-language": block.language || void 0 }, block.text)
       ));
     }
-    return function CardBody({ body, preview = false }) {
-      const blocks = read(body);
-      const visible = preview ? blocks.slice(0, 1) : blocks;
-      return h(React.Fragment, null, visible.map((block, i) => h(registry.get(block.type) ?? registry.get("text"), { key: i, block, preview })));
+    function RawData({ block, preview }) {
+      return h(
+        "pre",
+        { className: preview ? "cb-code cb-code-preview" : "cb-code" },
+        JSON.stringify(block.data, null, preview ? void 0 : 2)
+      );
+    }
+    let Boundary;
+    function StoredBlock({ block, preview }) {
+      const revision = React.useSyncExternalStore(registry.subscribe, registry.getSnapshot, registry.getSnapshot);
+      const Renderer = registry.get(block.type, block.version);
+      const props = { block, preview };
+      let content = h(RawData, props);
+      if (Renderer) {
+        Boundary ??= createRendererBoundary(React);
+        content = h(Boundary, { key: revision, block, fallback: content }, h(Renderer, props));
+      }
+      const source = block.source;
+      return h(
+        "div",
+        { className: "cb-data-block", "data-block-id": block.id },
+        h(
+          "div",
+          { className: "cb-data-caption" },
+          block.type + " · v" + block.version,
+          source && h("span", { title: source.externalId }, source.label || source.provider)
+        ),
+        content,
+        !preview && source?.url && h("a", { className: "cb-link", href: source.url, target: "_blank", rel: "noreferrer" }, source.url)
+      );
+    }
+    return function CardBody({ body = "", blocks = [], preview = false }) {
+      const note = read(body);
+      const visible = preview ? note.slice(0, 1) : note;
+      const stored = preview ? blocks.slice(0, note.length ? 0 : 1) : blocks;
+      return h(
+        React.Fragment,
+        null,
+        visible.map((block, index) => h(registry.get(block.type) ?? registry.get("text"), { key: index, block, preview })),
+        stored.map((block) => h(StoredBlock, { key: block.id, block, preview }))
+      );
     };
   }
 
@@ -1004,7 +1218,8 @@ ${card.body}` : card.title,
       return h("button", {
         type: "button",
         className,
-        disabled: s.busy || s.discussBusy,
+        disabled: s.busy || s.discussBusy || Boolean(card.pendingDiscussion),
+        title: card.pendingDiscussion ? tr("pendingDiscussion") : void 0,
         onClick: () => void changeNoteStatus(card, action)
       }, label);
     }
@@ -1046,7 +1261,7 @@ ${card.body}` : card.title,
             }
           }, card.title)
         ),
-        card.body ? h(CardBody, { body: card.body, preview: true }) : null,
+        card.body || card.blocks?.length ? h(CardBody, { body: card.body, blocks: card.blocks, preview: true }) : null,
         !compact && h(NoteStatusError, { card }),
         h(
           "div",
@@ -1063,6 +1278,111 @@ ${card.body}` : card.title,
       );
     }
     return { Composer, NoteCard, NoteStatusButton, NoteStatusError };
+  }
+
+  // src/client/views/insert-data.js
+  function createInsertData({ React, tr, controller }) {
+    const h = React.createElement;
+    return function InsertData({ card }) {
+      const [open, setOpen] = React.useState(false);
+      const [type, setType] = React.useState("json");
+      const [text, setText] = React.useState("");
+      const [error, setError] = React.useState("");
+      const [busy, setBusy] = React.useState(false);
+      const attempt = React.useRef(null);
+      async function submit(event) {
+        event.preventDefault();
+        if (busy) return;
+        let data;
+        try {
+          data = JSON.parse(text);
+        } catch {
+          setError(tr("invalidJson"));
+          return;
+        }
+        const name = type.trim();
+        if (attempt.current?.text !== text || attempt.current?.name !== name) {
+          attempt.current = { id: newRequestId(), text, name };
+        }
+        setBusy(true);
+        setError("");
+        try {
+          await controller.insertBlock(card.id, { id: attempt.current.id, type: name, version: 1, data });
+          setText("");
+          setOpen(false);
+          attempt.current = null;
+        } catch (failure) {
+          setError(failure.message);
+        } finally {
+          setBusy(false);
+        }
+      }
+      if (!open) return h("button", { className: "cb-btn", type: "button", onClick: () => setOpen(true) }, tr("insertData"));
+      return h(
+        "form",
+        { className: "cb-insert-form", onSubmit: submit },
+        h("label", null, tr("blockType"), h("input", {
+          className: "cb-rename-input",
+          value: type,
+          disabled: busy,
+          required: true,
+          onChange: (event) => setType(event.target.value)
+        })),
+        h("label", null, tr("blockJson"), h("textarea", {
+          className: "cb-textarea",
+          value: text,
+          disabled: busy,
+          required: true,
+          autoFocus: true,
+          rows: 5,
+          onChange: (event) => setText(event.target.value)
+        })),
+        error && h("p", { className: "cb-drawer-error", role: "alert" }, error),
+        h(
+          "div",
+          { className: "cb-drawer-actions" },
+          h("button", { className: "cb-btn cb-btn-primary", type: "submit", disabled: busy || !text.trim() || !type.trim() }, tr("insertData")),
+          h("button", { className: "cb-btn", type: "button", disabled: busy, onClick: () => {
+            setError("");
+            setOpen(false);
+          } }, tr("cancel"))
+        )
+      );
+    };
+  }
+
+  // src/client/views/discussion-recovery.js
+  function createDiscussionRecovery({ React, controller, tr }) {
+    const h = React.createElement;
+    return function DiscussionRecovery({ card }) {
+      const pending = card.pendingDiscussion;
+      const [confirm, setConfirm] = React.useState(false);
+      const { discussBusy } = controller.useStore();
+      const uncertainFork = pending.mode === "fork" && pending.phase === "allocating";
+      return h(
+        "section",
+        { className: "cb-recovery", "aria-label": tr("pendingDiscussion") },
+        h("strong", null, tr("pendingDiscussion")),
+        h("p", null, tr(uncertainFork ? "checkFork" : pending.phase === "rejected" ? "promptRejected" : "continuePending")),
+        h(
+          "div",
+          { className: "cb-drawer-actions" },
+          !uncertainFork && h("button", {
+            type: "button",
+            className: "cb-btn cb-btn-primary",
+            disabled: discussBusy,
+            onClick: () => void controller.recoverDiscussion(card, "resume")
+          }, tr("resumeAttempt")),
+          h("button", { type: "button", className: "cb-btn", disabled: discussBusy, onClick: () => {
+            if (confirm) {
+              setConfirm(false);
+              void controller.recoverDiscussion(card, "dismiss");
+            } else setConfirm(true);
+          } }, tr(confirm ? "confirmDismiss" : "dismissAttempt")),
+          confirm && h("button", { type: "button", className: "cb-link", onClick: () => setConfirm(false) }, tr("cancel"))
+        )
+      );
+    };
   }
 
   // src/client/views/detail.js
@@ -1091,6 +1411,8 @@ ${card.body}` : card.title,
     } = controller;
     const { kindLabel, kindColor, relTime } = format;
     const { NoteStatusButton, NoteStatusError } = notes;
+    const InsertData = createInsertData({ React, tr, controller });
+    const Recovery = createDiscussionRecovery({ React, controller, tr });
     function DrawerEditor({ card }) {
       const s = useStore();
       const ref = React.useRef(null);
@@ -1274,16 +1596,18 @@ ${card.body}` : card.title,
             s.drawerEditing && !readOnly ? h(DrawerEditor, { card }) : h(
               React.Fragment,
               null,
-              card.body ? h(CardBody, { body: card.body }) : h("p", { className: "cb-drawer-text cb-muted" }, tr("noBody")),
+              card.body || card.blocks?.length ? h(CardBody, { body: card.body, blocks: card.blocks }) : h("p", { className: "cb-drawer-text cb-muted" }, tr("noBody")),
               h(
                 "div",
                 { className: "cb-drawer-actions" },
                 h("button", { type: "button", className: "cb-btn", onClick: () => controller.openIdeaTree(card.id) }, tr("treeOpen")),
                 !readOnly && h("button", { type: "button", className: "cb-btn", onClick: () => beginDrawerEdit(card) }, tr("edit")),
                 h(NoteStatusButton, { card, className: "cb-btn" })
-              )
+              ),
+              !readOnly && h(InsertData, { key: card.id, card })
             ),
             h(NoteStatusError, { card }),
+            card.pendingDiscussion && h(Recovery, { key: card.pendingDiscussion.operationId, card }),
             h(
               "section",
               null,
@@ -1315,7 +1639,7 @@ ${card.body}` : card.title,
             ),
             s.drawerError ? h("div", { className: "cb-drawer-error", role: "alert" }, s.drawerError) : null
           ),
-          !readOnly && h(
+          !readOnly && !card.pendingDiscussion && h(
             "footer",
             { className: "cb-drawer-foot" },
             s.discussMode === "fork" && s.forkThreadId !== null ? h(
@@ -1361,6 +1685,47 @@ ${card.body}` : card.title,
       );
     }
     return Drawer;
+  }
+
+  // src/client/board-refresh.js
+  function watchBoard(load, { page = document, host = window, interval = 15e3 } = {}) {
+    let timer;
+    let request;
+    let active = true;
+    function schedule() {
+      clearTimeout(timer);
+      if (active && page.visibilityState !== "hidden") timer = setTimeout(refresh, interval);
+    }
+    async function refresh() {
+      if (!active || request || page.visibilityState === "hidden") return;
+      const current = new AbortController();
+      request = current;
+      try {
+        await load({ background: true, signal: current.signal });
+      } finally {
+        if (request === current) {
+          request = null;
+          schedule();
+        }
+      }
+    }
+    function visibilityChanged() {
+      if (page.visibilityState === "hidden") {
+        clearTimeout(timer);
+        request?.abort();
+        request = null;
+      } else void refresh();
+    }
+    page.addEventListener("visibilitychange", visibilityChanged);
+    host.addEventListener("focus", refresh);
+    void refresh();
+    return () => {
+      active = false;
+      clearTimeout(timer);
+      request?.abort();
+      page.removeEventListener("visibilitychange", visibilityChanged);
+      host.removeEventListener("focus", refresh);
+    };
   }
 
   // src/client/views/page.js
@@ -1432,8 +1797,12 @@ ${card.body}` : card.title,
       const s = useStore();
       const searchRef = React.useRef(null);
       React.useEffect(() => {
-        if (getSnapshot().phase === "idle") void load();
-        return controller.leavePage;
+        const stop = globalThis.document ? watchBoard(load) : void 0;
+        if (!globalThis.document && getSnapshot().phase === "idle") void load();
+        return () => {
+          stop?.();
+          controller.leavePage();
+        };
       }, []);
       React.useEffect(() => {
         function onKeyDown(event) {
@@ -1471,10 +1840,11 @@ ${card.body}` : card.title,
       const split = !tree && s.view === "split";
       const listed = s.cards.filter((card) => card.status === s.boardStatus);
       const query = s.query.trim().toLowerCase();
-      const matches = query.length === 0 ? listed : listed.filter((card) => `${card.title}
-${card.body}
-${card.kind}
-${kindLabel(card.kind)}`.toLowerCase().includes(query));
+      const matches = query.length === 0 ? listed : listed.filter((card) => {
+        const fields = [card.title, card.body, card.kind, kindLabel(card.kind)];
+        for (const block of card.blocks ?? []) fields.push(block.type, block.source?.provider, block.source?.label, block.source?.externalId);
+        return fields.join("\n").toLowerCase().includes(query);
+      });
       const arrangement = useArrangement(listed, matches, tree ? "tree" : s.view);
       const visible = arrangement.orderedCards;
       const selected = visible.find((card) => card.id === s.openCardId) || visible[0];
@@ -1491,7 +1861,7 @@ ${kindLabel(card.kind)}`.toLowerCase().includes(query));
       let body;
       if (s.phase === "error" && s.cards.length === 0) {
         body = h("div", { className: "cb-empty" }, tr("loadFailed"));
-      } else if (s.phase === "loading" && s.cards.length === 0) {
+      } else if ((s.phase === "loading" || s.phase === "idle") && s.cards.length === 0) {
         body = h("div", { className: "cb-empty" }, tr("loading"));
       } else if (tree) {
         body = root ? h(IdeaTree, { key: root.id, card: root, threads: controller.getNodesFor(root.id) }) : h("div", { className: "cb-empty" }, tr(inArchive ? "archiveEmpty" : "treeEmpty"));
@@ -1549,6 +1919,7 @@ ${kindLabel(card.kind)}`.toLowerCase().includes(query));
             h("h1", { className: "cb-title" }, tr(inArchive ? "archiveBox" : "title")),
             h("span", { className: "cb-count" }, listed.length === 0 ? tr("countZero") : tr("count").replace("{n}", String(listed.length)))
           ),
+          h("button", { type: "button", className: "cb-link", disabled: s.phase === "loading", onClick: () => void load() }, tr("refreshBoard")),
           h("button", {
             type: "button",
             className: "cb-link cb-archive-link",
@@ -1816,6 +2187,7 @@ ${kindLabel(card.kind)}`.toLowerCase().includes(query));
     return "dsh-cardbench.tree.selection.v1." + cardId;
   }
   function createIdeaTreeView({ React, tr, controller, CardBody }) {
+    const Recovery = createDiscussionRecovery({ React, tr, controller });
     const h = React.createElement;
     const { useState, useMemo, useRef } = React;
     const TurnHistory = createTurnHistoryView({ React, tr, controller });
@@ -1946,7 +2318,7 @@ ${kindLabel(card.kind)}`.toLowerCase().includes(query));
         if (form === "child") {
           const created = await run(() => {
             if (attempt.current?.title !== value) {
-              const id = Array.from(crypto.getRandomValues(new Uint32Array(4)), (n) => n.toString(16).padStart(8, "0")).join("");
+              const id = newRequestId();
               attempt.current = { title: value, id };
             }
             return controller.createIdeaNode(card.id, selected.id, value, attempt.current.id);
@@ -2010,7 +2382,7 @@ ${kindLabel(card.kind)}`.toLowerCase().includes(query));
         );
       }
       const inputIsChat = form === "chat";
-      const showForm = !readOnly && (form === "child" || inputIsChat && !hasSession);
+      const showForm = !readOnly && (form === "child" || inputIsChat && !hasSession && !card.pendingDiscussion);
       let source = inputIsChat ? selected.parent : null;
       while (source && !source.thread?.sessionId) source = source.parent;
       return h(
@@ -2043,11 +2415,12 @@ ${kindLabel(card.kind)}`.toLowerCase().includes(query));
             card.pendingAction ? h("span", null, tr("syncPending")) : null
           ),
           h("h2", { className: "cb-tree-node-title" }, selected.title),
-          selected === root && card.body ? h("div", { className: "cb-tree-content" }, h(CardBody, { body: card.body })) : null,
+          card.pendingDiscussion && h(Recovery, { key: card.pendingDiscussion.operationId, card }),
+          selected === root && (card.body || card.blocks?.length) ? h("div", { className: "cb-tree-content" }, h(CardBody, { body: card.body, blocks: card.blocks })) : null,
           h(
             "div",
             { className: "cb-tree-actions" },
-            !readOnly && h("button", { type: "button", className: "cb-btn cb-btn-primary", disabled: busy, onClick: () => {
+            !readOnly && h("button", { type: "button", className: "cb-btn cb-btn-primary", disabled: busy || Boolean(card.pendingDiscussion && !hasSession), onClick: () => {
               if (hasSession) {
                 clearError();
                 controller.openSession(selected.thread.sessionId);
@@ -2252,6 +2625,20 @@ ${kindLabel(card.kind)}`.toLowerCase().includes(query));
   // src/client/labels.js
   var labels = {
     zh: {
+      insertData: "插入数据",
+      blockType: "数据类型",
+      blockJson: "JSON 内容",
+      invalidJson: "JSON 格式有误，请检查后再插入。",
+      errIncompleteResponse: "DSH 回执不完整，请重试原操作。",
+      refreshBoard: "刷新白板",
+      pendingDiscussion: "有一次未完成的开聊",
+      checkFork: "DSH 尚未确认分叉结果。请在原生会话列表中核对是否已有新分支，再结束本次尝试。",
+      promptRejected: "会话已保存，DSH 未接收首句。可以重试投递，或结束尝试后从原会话继续。",
+      continuePending: "可以恢复上一次操作，继续建立关联或投递已保存的首句。结束尝试会保留已知的会话。",
+      resumeAttempt: "恢复开聊",
+      dismissAttempt: "结束本次尝试",
+      confirmDismiss: "确认结束尝试",
+      discussionRecovered: "会话已关联",
       panel: "白板",
       title: "想法白板",
       boardTab: "白板",
@@ -2388,6 +2775,20 @@ ${kindLabel(card.kind)}`.toLowerCase().includes(query));
       forkHint: "继承这条讨论到当前为止的上下文"
     },
     en: {
+      insertData: "Insert data",
+      blockType: "Data type",
+      blockJson: "JSON content",
+      invalidJson: "Check the JSON syntax and try again.",
+      errIncompleteResponse: "The DSH response was incomplete. Retry the same operation.",
+      refreshBoard: "Refresh board",
+      pendingDiscussion: "Unfinished discussion",
+      checkFork: "DSH has not confirmed the fork. Check the native session list for an existing branch before ending this attempt.",
+      promptRejected: "The session was saved. DSH rejected the first message. Retry delivery or end this attempt and continue in the session.",
+      continuePending: "Resume to finish linking the session or delivering the saved message. Ending the attempt keeps any known session.",
+      resumeAttempt: "Resume discussion",
+      dismissAttempt: "End this attempt",
+      confirmDismiss: "Confirm end",
+      discussionRecovered: "Session linked",
       panel: "Whiteboard",
       title: "Idea whiteboard",
       boardTab: "Board",
@@ -2770,6 +3171,13 @@ ${kindLabel(card.kind)}`.toLowerCase().includes(query));
   font: 12px/1.55 ui-monospace, Consolas, monospace;
 }
 .cb-code-preview { max-height: 5.5em; overflow: hidden; }
+.cb-data-block { display: grid; gap: 4px; min-width: 0; margin-block: 6px; }
+.cb-data-block .cb-link { overflow-wrap: anywhere; }
+.cb-data-caption { display: flex; gap: 10px; flex-wrap: wrap; color: var(--dsw-alias-label-secondary); font-size: 12px; overflow-wrap: anywhere; }
+.cb-insert-form, .cb-insert-form label { display: grid; gap: 6px; min-width: 0; }
+.cb-insert-form { margin-block: 10px; }
+.cb-recovery { padding: 10px 12px; border: 1px solid var(--dsw-alias-border-l1); border-radius: 6px; }
+.cb-recovery p { margin-block: 6px; }
 .cb-note-error { white-space: pre-line; overflow-wrap: anywhere; margin: 5px 0; color: var(--dsw-alias-state-error-primary); }
 .cb-note-body {
   margin: 0;
@@ -3107,7 +3515,8 @@ ${kindLabel(card.kind)}`.toLowerCase().includes(query));
       const controller = createBoardController(React, tr, clientServices);
       const format = createFormatters(tr);
       const { DragHandle, useArrangement } = createBoardArrangement({ React, storageKey: "dsh-cardbench.order.v1" });
-      const CardBody = createContentView(React);
+      const renderers = new BlockRenderers();
+      const CardBody = createContentView(React, { registry: renderers });
       const notes = createNoteViews({
         React,
         controller,
@@ -3158,15 +3567,31 @@ ${kindLabel(card.kind)}`.toLowerCase().includes(query));
           } catch (error) {
             noteSeat("locale.bind", false, error);
           }
+          if (ctx.provide) {
+            try {
+              ctx.provide("cardbenchRenderers", {
+                register(type, version, component) {
+                  if (!Number.isSafeInteger(version) || version < 1) throw new TypeError("Expected a positive block version");
+                  return renderers.register(type, component, version);
+                }
+              });
+            } catch (error) {
+              noteSeat("cardbenchRenderers", false, error);
+            }
+          }
           try {
-            ctx.inject(["uiWorkspace", "workspaces"], (scope) => {
+            ctx.inject(["uiWorkspace", "workspaces", "layout", "sessions"], (scope) => {
               scope.effect(() => {
                 clientServices.uiWorkspace = scope.uiWorkspace;
                 clientServices.workspaces = scope.workspaces;
+                clientServices.layout = scope.layout;
+                clientServices.sessions = scope.sessions;
                 noteSeat("clientServices", true);
                 return () => {
                   clientServices.uiWorkspace = null;
                   clientServices.workspaces = null;
+                  clientServices.layout = null;
+                  clientServices.sessions = null;
                 };
               }, "cardbench: client services");
             });

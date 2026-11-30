@@ -66,7 +66,8 @@ export function createNoteViews({ React, controller, tr, format, CardBody, DragH
     return h('button', {
       type: 'button',
       className,
-      disabled: s.busy || s.discussBusy,
+      disabled: s.busy || s.discussBusy || Boolean(card.pendingDiscussion),
+      title: card.pendingDiscussion ? tr('pendingDiscussion') : undefined,
       onClick: () => void changeNoteStatus(card, action),
     }, label)
   }
@@ -101,7 +102,7 @@ export function createNoteViews({ React, controller, tr, format, CardBody, DragH
         'aria-current': current ? 'true' : undefined,
         onClick: () => { if (!current) openCard(card.id) },
       }, card.title)),
-    card.body ? h(CardBody, { body: card.body, preview: true }) : null,
+    card.body || card.blocks?.length ? h(CardBody, { body: card.body, blocks: card.blocks, preview: true }) : null,
     !compact && h(NoteStatusError, { card }),
     h('div', { className: 'cb-note-foot' },
       h('time', { dateTime: card.updatedAt }, relTime(card.updatedAt)),

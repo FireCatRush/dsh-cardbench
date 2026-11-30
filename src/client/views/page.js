@@ -1,3 +1,5 @@
+import { watchBoard } from '../board-refresh.js'
+
 export function createBoardViews({ React, controller, tr, format, notes, Drawer, IdeaTree, useArrangement, stylesheet, SplitResizer }) {
   const h = React.createElement
   const {
@@ -52,8 +54,9 @@ export function createBoardViews({ React, controller, tr, format, notes, Drawer,
     const searchRef = React.useRef(null)
 
     React.useEffect(() => {
-      if (getSnapshot().phase === 'idle') void load()
-      return controller.leavePage
+      const stop = globalThis.document ? watchBoard(load) : undefined
+      if (!globalThis.document && getSnapshot().phase === 'idle') void load()
+      return () => { stop?.(); controller.leavePage() }
     }, [])
 
     React.useEffect(() => {
@@ -96,7 +99,11 @@ export function createBoardViews({ React, controller, tr, format, notes, Drawer,
     const query = s.query.trim().toLowerCase()
     const matches = query.length === 0
       ? listed
-      : listed.filter((card) => `${card.title}\n${card.body}\n${card.kind}\n${kindLabel(card.kind)}`.toLowerCase().includes(query))
+      : listed.filter((card) => {
+        const fields = [card.title, card.body, card.kind, kindLabel(card.kind)]
+        for (const block of card.blocks ?? []) fields.push(block.type, block.source?.provider, block.source?.label, block.source?.externalId)
+        return fields.join('\n').toLowerCase().includes(query)
+      })
     const arrangement = useArrangement(listed, matches, tree ? 'tree' : s.view)
     const visible = arrangement.orderedCards
     const selected = visible.find((card) => card.id === s.openCardId) || visible[0]
@@ -114,7 +121,7 @@ export function createBoardViews({ React, controller, tr, format, notes, Drawer,
     let body
     if (s.phase === 'error' && s.cards.length === 0) {
       body = h('div', { className: 'cb-empty' }, tr('loadFailed'))
-    } else if (s.phase === 'loading' && s.cards.length === 0) {
+    } else if ((s.phase === 'loading' || s.phase === 'idle') && s.cards.length === 0) {
       body = h('div', { className: 'cb-empty' }, tr('loading'))
     } else if (tree) {
       body = root
@@ -152,6 +159,7 @@ export function createBoardViews({ React, controller, tr, format, notes, Drawer,
           h('span', { className: 'cb-count' }, listed.length === 0
             ? tr('countZero')
             : tr('count').replace('{n}', String(listed.length)))),
+        h('button', { type: 'button', className: 'cb-link', disabled: s.phase === 'loading', onClick: () => void load() }, tr('refreshBoard')),
         h('button', {
           type: 'button',
           className: 'cb-link cb-archive-link',

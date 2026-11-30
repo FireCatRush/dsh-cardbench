@@ -16,7 +16,7 @@ function isTurnHistory(data) {
 }
 
 export function createTransport(tr) {
-  async function api(path, options) {
+  async function request(path, options) {
     let response
     try {
       response = await fetch(path, options)
@@ -26,11 +26,16 @@ export function createTransport(tr) {
       failure.cause = error
       throw failure
     }
+    return response
+  }
+
+  async function decode(response, signal) {
     let data = null
     try {
       data = await response.json()
     } catch (error) {
-      if (options?.signal?.aborted) throw error
+      if (signal?.aborted) throw error
+      if (response.ok) throw new Error(tr('errIncompleteResponse'))
       /* a non-JSON body is reported through the status below */
     }
     if (!response.ok) {
@@ -41,6 +46,20 @@ export function createTransport(tr) {
       throw failure
     }
     return data
+  }
+
+  async function api(path, options) {
+    return decode(await request(path, options), options?.signal)
+  }
+
+  async function readBoard(etag, signal) {
+    const deadline = globalThis.AbortSignal?.timeout(12000)
+    const readSignal = signal && deadline ? AbortSignal.any([signal, deadline]) : (signal || deadline)
+    const response = await request(ROUTES.cards, {
+      cache: 'no-store', headers: etag ? { 'if-none-match': etag } : {}, signal: readSignal,
+    })
+    if (response.status === 304) return { unchanged: true }
+    return { data: await decode(response, readSignal), etag: response.headers?.get('etag') }
   }
 
   function messageOf(error) {
@@ -63,5 +82,5 @@ export function createTransport(tr) {
     return data
   }
 
-  return { api, messageOf, readLatestTurn }
+  return { api, messageOf, readBoard, readLatestTurn }
 }

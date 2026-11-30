@@ -1,3 +1,6 @@
+import { createInsertData } from './insert-data.js'
+import { createDiscussionRecovery } from './discussion-recovery.js'
+
 export function createDetailView({ React, controller, tr, format, CardBody, notes }) {
   const h = React.createElement
   const {
@@ -8,6 +11,8 @@ export function createDetailView({ React, controller, tr, format, CardBody, note
   } = controller
   const { kindLabel, kindColor, relTime } = format
   const { NoteStatusButton, NoteStatusError } = notes
+  const InsertData = createInsertData({ React, tr, controller })
+  const Recovery = createDiscussionRecovery({ React, controller, tr })
 
   function DrawerEditor({ card }) {
     const s = useStore()
@@ -169,14 +174,16 @@ export function createDetailView({ React, controller, tr, format, CardBody, note
           s.drawerEditing && !readOnly
             ? h(DrawerEditor, { card })
             : h(React.Fragment, null,
-              card.body
-                ? h(CardBody, { body: card.body })
+              card.body || card.blocks?.length
+                ? h(CardBody, { body: card.body, blocks: card.blocks })
                 : h('p', { className: 'cb-drawer-text cb-muted' }, tr('noBody')),
               h('div', { className: 'cb-drawer-actions' },
                 h('button', { type: 'button', className: 'cb-btn', onClick: () => controller.openIdeaTree(card.id) }, tr('treeOpen')),
                 !readOnly && h('button', { type: 'button', className: 'cb-btn', onClick: () => beginDrawerEdit(card) }, tr('edit')),
-                h(NoteStatusButton, { card, className: 'cb-btn' }))),
+                h(NoteStatusButton, { card, className: 'cb-btn' })),
+              !readOnly && h(InsertData, { key: card.id, card })),
           h(NoteStatusError, { card }),
+          card.pendingDiscussion && h(Recovery, { key: card.pendingDiscussion.operationId, card }),
           h('section', null,
             h('h3', { className: 'cb-section-title' }, tr('project')),
             card.projectPath
@@ -205,7 +212,7 @@ export function createDetailView({ React, controller, tr, format, CardBody, note
               ? archivedThreads.map((thread) => h(ThreadRow, { key: thread.id, thread, archived: true, readOnly }))
               : null),
           s.drawerError ? h('div', { className: 'cb-drawer-error', role: 'alert' }, s.drawerError) : null),
-        !readOnly && h('footer', { className: 'cb-drawer-foot' },
+        !readOnly && !card.pendingDiscussion && h('footer', { className: 'cb-drawer-foot' },
           s.discussMode === 'fork' && s.forkThreadId !== null
             ? h('div', { className: 'cb-fork-chip' },
               h('span', { className: 'cb-fork-chip-text' }, tr('forkFrom').replace('{title}', (s.threads.find((thread) => thread.id === s.forkThreadId) ?? {}).title ?? '')),

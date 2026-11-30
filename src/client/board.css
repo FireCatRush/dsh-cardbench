@@ -242,6 +242,13 @@
   font: 12px/1.55 ui-monospace, Consolas, monospace;
 }
 .cb-code-preview { max-height: 5.5em; overflow: hidden; }
+.cb-data-block { display: grid; gap: 4px; min-width: 0; margin-block: 6px; }
+.cb-data-block .cb-link { overflow-wrap: anywhere; }
+.cb-data-caption { display: flex; gap: 10px; flex-wrap: wrap; color: var(--dsw-alias-label-secondary); font-size: 12px; overflow-wrap: anywhere; }
+.cb-insert-form, .cb-insert-form label { display: grid; gap: 6px; min-width: 0; }
+.cb-insert-form { margin-block: 10px; }
+.cb-recovery { padding: 10px 12px; border: 1px solid var(--dsw-alias-border-l1); border-radius: 6px; }
+.cb-recovery p { margin-block: 6px; }
 .cb-note-error { white-space: pre-line; overflow-wrap: anywhere; margin: 5px 0; color: var(--dsw-alias-state-error-primary); }
 .cb-note-body {
   margin: 0;
