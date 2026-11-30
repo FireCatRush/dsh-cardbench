@@ -8,9 +8,32 @@ import { normalizeMessage, requireId } from './records.js'
 import { nodeLineage, writableCard } from './tree.js'
 
 const CONTEXT_BODY_LIMIT = 1500
+const CONTEXT_PATH_LIMIT = 1500
 
 function truncate(value, limit) {
-  return value.length <= limit ? value : `${value.slice(0, limit - 1)}…`
+  if (value.length <= limit) return value
+  // slice counts UTF-16 units. Avoid leaving half of a supplementary character.
+  return value.slice(0, limit - 1).replace(/[\uD800-\uDBFF]$/u, '') + '…'
+}
+
+function formatIdeaPath(titles) {
+  const separator = ' → '
+  const fullLength = titles.reduce((sum, title) => sum + title.length, (titles.length - 1) * separator.length)
+  if (fullLength <= CONTEXT_PATH_LIMIT) return titles.join(separator)
+
+  // Card titles are capped at MAX_TITLE. Reserve their space before selecting
+  // a contiguous suffix, always keeping the selected node's name.
+  const prefix = titles[0] + separator + '…' + separator
+  const selected = truncate(titles.at(-1), CONTEXT_PATH_LIMIT - prefix.length)
+  const suffix = [selected]
+  let used = prefix.length + selected.length
+  for (let i = titles.length - 2; i > 0; i--) {
+    const cost = separator.length + titles[i].length
+    if (used + cost > CONTEXT_PATH_LIMIT) break
+    used += cost
+    suffix.push(titles[i])
+  }
+  return prefix + suffix.reverse().join(separator)
 }
 
 /** $DSH_HOME, with the desktop default as a fallback. */
@@ -73,7 +96,7 @@ function buildDiscussionPrompt(card, message, pathTitles) {
     '【白板卡片】',
     `标题：${card.title}`,
     `类型：${card.kind}`,
-    ...(pathTitles ? [`想法路径：${pathTitles.join(' → ')}`] : []),
+    ...(pathTitles ? [`想法路径：${formatIdeaPath(pathTitles)}`] : []),
     body.length > 0 ? '正文：' : '正文：（空）',
     body,
     '',
