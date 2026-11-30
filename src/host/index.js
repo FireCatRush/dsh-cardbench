@@ -17,13 +17,10 @@ export function apply(ctx) {
   let domain
   let openError
   let disposed = false
+  const inFlight = new Set()
   const ready = ctx.storageDomain.open(domainSpec).then((opened) => {
-    if (disposed) {
-      void opened.close()
-      return null
-    }
     domain = opened
-    return createBoard(ctx, opened)
+    return disposed ? null : createBoard(ctx, opened)
   }).catch((error) => {
     openError = error
     try {
@@ -34,19 +31,30 @@ export function apply(ctx) {
     return null
   })
 
-  async function getBoard() {
+  async function withBoard(operation) {
     const board = await ready
-    if (board && !disposed) return board
-    throw new BoardError(503, ERRORS.storage, {
-      message: 'cardbench storage is unavailable; the board is read-only until the data file is repaired',
-      detail: String(openError?.message ?? openError ?? ''),
-    }, 'cardbench storage is unavailable')
+    if (disposed || !board) {
+      throw new BoardError(503, ERRORS.storage, {
+        message: disposed ? 'Cardbench is unloading' : 'Cardbench storage could not be opened',
+        detail: String(openError?.message ?? openError ?? ''),
+      }, 'cardbench storage is unavailable')
+    }
+    const result = Promise.resolve().then(() => operation(board))
+    inFlight.add(result)
+    try {
+      return await result
+    } finally {
+      inFlight.delete(result)
+    }
   }
 
-  registerRoutes(ctx, getBoard)
-  registerAgent(ctx, getBoard)
-  ctx.effect(() => () => {
+  registerRoutes(ctx, withBoard)
+  registerAgent(ctx, withBoard)
+  ctx.effect(() => async () => {
     disposed = true
-    void ready.then(() => { void domain?.close() })
+    await ready
+    // A native operation may still need to save its session binding or archive ownership.
+    await Promise.allSettled(inFlight)
+    await domain?.close()
   }, 'cardbench: domain lifecycle')
 }

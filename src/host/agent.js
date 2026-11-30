@@ -67,26 +67,27 @@ function renderToolResult(_args, value) {
   return [{ type: 'text', text: lines.join('\n') || 'ok' }]
 }
 
+async function executeAction(board, args) {
+  const action = typeof args?.action === 'string' ? args.action : ''
+  switch (action) {
+    case 'list': return { ok: true, action, cards: board.listCards(args) }
+    case 'get': return { ok: true, action, ...board.getCard(args.id) }
+    case 'create': return { ok: true, action, card: await board.createCard(args, 'agent') }
+    case 'update': return { ok: true, action, card: await board.updateCard(args.id, args.ifRev, args) }
+    case 'archive':
+    case 'restore': return { ...await board.changeCardStatus(args.id, args.ifRev, action), action }
+    default: throw new Error(`unknown action: ${action}`)
+  }
+}
+
 /** Register the optional DSH Agent tool over the same board instance as the Fetch API. */
-export function registerAgent(ctx, getBoard) {
+export function registerAgent(ctx, withBoard) {
   const tool = {
     name: 'cardbench',
     description: 'Read and edit Cardbench sticky notes. Archive also archives linked DSH sessions; restore reopens sessions archived by the card. Active sessions can block archival. Retry a pending action with the latest card rev. Update, archive and restore require ifRev.',
     parameters: TOOL_PARAMETERS,
     output: { schema: TOOL_OUTPUT_SCHEMA, render: renderToolResult },
-    async execute(args) {
-      const board = await getBoard()
-      const action = typeof args?.action === 'string' ? args.action : ''
-      switch (action) {
-        case 'list': return { ok: true, action, cards: board.listCards(args) }
-        case 'get': return { ok: true, action, ...board.getCard(args.id) }
-        case 'create': return { ok: true, action, card: await board.createCard(args, 'agent') }
-        case 'update': return { ok: true, action, card: await board.updateCard(args.id, args.ifRev, args) }
-        case 'archive':
-        case 'restore': return { ...await board.changeCardStatus(args.id, args.ifRev, action), action }
-        default: throw new Error(`unknown action: ${action}`)
-      }
-    },
+    execute: (args) => withBoard((board) => executeAction(board, args)),
   }
 
   try {

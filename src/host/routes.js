@@ -59,7 +59,7 @@ async function dispatch(board, request) {
 }
 
 /** Register each admitted Fetch endpoint independently using the shared board service. */
-export function registerRoutes(ctx, getBoard) {
+export function registerRoutes(ctx, withBoard) {
   const routes = [
     { path: ROUTES.cards, method: 'GET', handle: (board) => json(200, { ok: true, ...board.snapshot() }) },
     {
@@ -86,7 +86,7 @@ export function registerRoutes(ctx, getBoard) {
         requestBody: 'buffered',
         async fetch(request) {
           try {
-            return await handle(await getBoard(), request)
+            return await withBoard((board) => handle(board, request))
           } catch (error) {
             return failure(error)
           }

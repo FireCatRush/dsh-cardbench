@@ -44,14 +44,17 @@ export function createBoard(ctx, domain) {
   function updateThread(id, ifRev, patch) {
     const thread = threads.get(id)
     if (!thread) throw new BoardError(404, ERRORS.notFound)
-    return withLock(thread.cardId, () => {
+    return withLock(thread.cardId, async () => {
       if (thread.kind !== 'discussion') writableCard(cards, thread.cardId)
-      return threads.update(id, (current) => {
+      const updated = await threads.update(id, (current) => {
         checkRevision(current, ifRev, 'thread')
         const original = current.kind === 'idea' && patch.title !== undefined && !current.createdTitle
           ? { createdTitle: current.title } : {}
         return { ...current, ...original, ...patch, rev: current.rev + 1 }
       })
+      // Keep the native sidebar in the same revision order as the durable thread.
+      if (patch.title !== undefined && updated.sessionId) await renameNativeSession(ctx, updated.sessionId, updated.title)
+      return updated
     })
   }
 
@@ -172,9 +175,7 @@ export function createBoard(ctx, domain) {
       requireId(id)
       requireIfRev(ifRev)
       const title = normalizeThreadTitle(newTitle)
-      const thread = await updateThread(id, ifRev, { title })
-      if (thread.sessionId) await renameNativeSession(ctx, thread.sessionId, title)
-      return thread
+      return updateThread(id, ifRev, { title })
     },
   }
 }
