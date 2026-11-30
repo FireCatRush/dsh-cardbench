@@ -38,6 +38,8 @@ async function dispatch(board, request) {
   switch (verb) {
     case 'create':
       return json(200, { ok: true, card: await board.createCard(payload, 'human') })
+    case 'createNode':
+      return json(200, { ok: true, thread: await board.createNode(payload) })
     case 'update':
       return json(200, { ok: true, card: await board.updateCard(payload.id, ifRev, payload) })
     case 'archive':

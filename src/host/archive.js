@@ -58,7 +58,7 @@ export async function syncCardStatus(ctx, cards, threads, id, ifRev, action) {
   if (!stored) return { ok: false, error: ERRORS.notFound, message: `Card not found: ${id}` }
   const status = action === 'archive' ? 'archived' : 'active'
   const linked = [...threads.entries()].map(([, thread]) => thread)
-    .filter((thread) => thread.cardId === id)
+    .filter((thread) => thread.cardId === id && thread.sessionId)
   const targets = action === 'archive' ? linked
     : linked.filter((thread) => stored.archiveOwnedSessionIds?.includes(thread.sessionId))
   const card = await cards.update(id, (current) => {

@@ -3,6 +3,7 @@ import { checkRevision, BoardError, invalid } from './errors.js'
 import { editCard, newCard, normalizeThreadTitle, requireId, requireIfRev } from './records.js'
 import { syncCardStatus } from './archive.js'
 import { renameNativeSession, startDiscussion } from './discussions.js'
+import { addIdea, writableCard } from './tree.js'
 
 function byUpdatedAtDesc(a, b) {
   if (a.updatedAt === b.updatedAt) return a.id < b.id ? 1 : -1
@@ -28,22 +29,28 @@ export function createBoard(ctx, domain) {
   const threads = domain.table(DOMAIN.threads)
   const operations = new Map()
 
-  async function withCard(id, operation) {
-    const previous = operations.get(id) ?? Promise.resolve()
+  async function withLock(key, operation) {
+    const previous = operations.get(key) ?? Promise.resolve()
     const running = previous.then(operation, operation)
-    operations.set(id, running)
+    operations.set(key, running)
     try {
       return await running
     } finally {
-      if (operations.get(id) === running) operations.delete(id)
+      if (operations.get(key) === running) operations.delete(key)
     }
   }
 
   function updateThread(id, ifRev, patch) {
-    if (!threads.get(id)) throw new BoardError(404, ERRORS.notFound)
-    return threads.update(id, (current) => {
-      checkRevision(current, ifRev, 'thread')
-      return { ...current, ...patch, rev: current.rev + 1 }
+    const thread = threads.get(id)
+    if (!thread) throw new BoardError(404, ERRORS.notFound)
+    return withLock(thread.cardId, () => {
+      if (thread.kind !== 'discussion') writableCard(cards, thread.cardId)
+      return threads.update(id, (current) => {
+        checkRevision(current, ifRev, 'thread')
+        const original = current.kind === 'idea' && patch.title !== undefined && !current.createdTitle
+          ? { createdTitle: current.title } : {}
+        return { ...current, ...original, ...patch, rev: current.rev + 1 }
+      })
     })
   }
 
@@ -56,8 +63,11 @@ export function createBoard(ctx, domain) {
     /** Compact summaries ordered by update time, optionally including archived cards. */
     listCards({ includeArchived = false, limit } = {}) {
       const counts = new Map()
+      const ideas = new Map()
       for (const [, thread] of threads.entries()) {
-        if (!thread.archivedAt) counts.set(thread.cardId, (counts.get(thread.cardId) ?? 0) + 1)
+        if (thread.archivedAt) continue
+        if (thread.sessionId) counts.set(thread.cardId, (counts.get(thread.cardId) ?? 0) + 1)
+        if (thread.kind === 'idea') ideas.set(thread.cardId, (ideas.get(thread.cardId) ?? 0) + 1)
       }
       const maximum = Number.isInteger(limit) ? Math.max(1, Math.min(200, limit)) : 50
       return rows(cards).filter((card) => includeArchived === true || card.status === 'active')
@@ -71,6 +81,7 @@ export function createBoard(ctx, domain) {
           updatedAt: card.updatedAt,
           projectPath: card.projectPath ?? null,
           discussions: counts.get(card.id) ?? 0,
+          ideaNodes: ideas.get(card.id) ?? 0,
         }))
     },
 
@@ -106,13 +117,22 @@ export function createBoard(ctx, domain) {
       requireId(id)
       requireIfRev(ifRev)
       if (action !== 'archive' && action !== 'restore') invalid('unknown card lifecycle action')
-      return withCard(id, () => syncCardStatus(ctx, cards, threads, id, ifRev, action))
+      return withLock(id, () => syncCardStatus(ctx, cards, threads, id, ifRev, action))
+    },
+
+    /** Append a child below its parent without creating a workspace or session. */
+    createNode(input) {
+      const cardId = requireId(input?.id)
+      const nodeId = requireId(input?.nodeId, 'nodeId is missing or malformed')
+      // Card operations share their lock; independently guard a client-issued
+      // id against concurrent attempts to attach it to two different cards.
+      return withLock(cardId, () => withLock('node:' + nodeId, () => addIdea(cards, threads, cardId, nodeId, input)))
     },
 
     /** Start a native session or fork sourceThreadId, keeping it associated with cardId. */
     discuss(input) {
       const id = requireId(input?.cardId, 'cardId is missing or malformed')
-      return withCard(id, () => startDiscussion(ctx, cards, threads, id, input))
+      return withLock(id, () => startDiscussion(ctx, cards, threads, id, input))
     },
 
     /** Change a single discussion's visibility in the drawer. */
@@ -128,7 +148,7 @@ export function createBoard(ctx, domain) {
       requireIfRev(ifRev)
       const title = normalizeThreadTitle(newTitle)
       const thread = await updateThread(id, ifRev, { title })
-      await renameNativeSession(ctx, thread.sessionId, title)
+      if (thread.sessionId) await renameNativeSession(ctx, thread.sessionId, title)
       return thread
     },
   }

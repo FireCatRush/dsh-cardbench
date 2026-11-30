@@ -5,6 +5,7 @@ import { randomUUID } from 'node:crypto'
 import { ERRORS } from '../shared/protocol.js'
 import { BoardError, invalid } from './errors.js'
 import { normalizeMessage, requireId } from './records.js'
+import { nodeLineage, writableCard } from './tree.js'
 
 const CONTEXT_BODY_LIMIT = 1500
 
@@ -64,7 +65,7 @@ async function ensureProjectDir(card) {
 }
 
 /** Compose the first-message context block for a discussion. */
-function buildDiscussionPrompt(card, message) {
+function buildDiscussionPrompt(card, message, pathTitles) {
   const body = card.body.length > CONTEXT_BODY_LIMIT
     ? `${card.body.slice(0, CONTEXT_BODY_LIMIT)}…`
     : card.body
@@ -72,6 +73,7 @@ function buildDiscussionPrompt(card, message) {
     '【白板卡片】',
     `标题：${card.title}`,
     `类型：${card.kind}`,
+    ...(pathTitles ? [`想法路径：${pathTitles.join(' → ')}`] : []),
     body.length > 0 ? '正文：' : '正文：（空）',
     body,
     '',
@@ -127,12 +129,31 @@ async function forkSession(sessions, source) {
  * the saved thread, session id and card so the client can reopen the conversation.
  */
 export async function startDiscussion(ctx, cards, threads, cardId, input) {
-  const message = normalizeMessage(input.message)
-  const card = cards.get(cardId)
-  if (card === undefined) throw new BoardError(404, ERRORS.notFound)
-  if (card.status !== 'active' || card.pendingAction) {
-    throw new BoardError(400, ERRORS.invalid, { card, message: 'archived cards and cards with a pending archive operation cannot start a discussion' })
+  let card = writableCard(cards, cardId)
+  let node
+  let source
+  let pathTitles
+  if (input.nodeId !== undefined) {
+    if (input.sourceThreadId !== undefined) invalid('nodeId and sourceThreadId are mutually exclusive')
+    const id = requireId(input.nodeId, 'nodeId is malformed')
+    const saved = threads.get(id)
+    if (saved && saved.cardId !== cardId) invalid('idea node belongs to another card')
+    if (saved?.archivedAt) invalid('restore the archived node before starting a discussion')
+    // An existing binding can be opened even if a legacy parent record was lost.
+    if (saved?.sessionId) return { sessionId: saved.sessionId, thread: saved, card }
+    const chain = nodeLineage(threads, card, id)
+    node = chain[0]
+    source = chain.slice(1).find((ancestor) => ancestor.sessionId)
+    pathTitles = chain.map((ancestor) => ancestor.kind === 'root' ? card.title : ancestor.title).reverse()
+  } else if (input.sourceThreadId !== undefined) {
+    requireId(input.sourceThreadId, 'sourceThreadId is malformed')
+    source = threads.get(input.sourceThreadId)
+    if (!source) throw new BoardError(404, ERRORS.notFound)
+    if (source.cardId !== card.id) invalid('sourceThreadId belongs to another card')
+    if (!source.sessionId) invalid('sourceThreadId has no session to fork')
   }
+
+  const message = normalizeMessage(input.message)
   const workspaces = ctx.get('workspaceController')
   const sessions = ctx.get('sessionController')
   if (!workspaces || !sessions) {
@@ -141,57 +162,51 @@ export async function startDiscussion(ctx, cards, threads, cardId, input) {
 
   const dir = await ensureProjectDir(card)
   const workspace = await registerWorkspace(workspaces, card, dir)
-  let source
-  let sessionId
-  if (input.sourceThreadId !== undefined) {
-    requireId(input.sourceThreadId, 'sourceThreadId is malformed')
-    source = threads.get(input.sourceThreadId)
-    if (!source) throw new BoardError(404, ERRORS.notFound)
-    if (source.cardId !== card.id) invalid('sourceThreadId belongs to another card')
-    sessionId = await forkSession(sessions, source)
-  } else {
-    sessionId = (await sessions.create({ workspaceId: workspace.workspaceId }))?.sessionId
-    if (typeof sessionId !== 'string' || !sessionId.length) throw new Error('session creation returned no session id')
+  if (card.projectPath !== dir) {
+    card = await cards.update(cardId, (current) => ({
+      ...current, projectPath: dir, updatedAt: new Date().toISOString(), rev: current.rev + 1,
+    }))
   }
 
-  let promptError = null
+  const sessionId = source ? await forkSession(sessions, source)
+    : (await sessions.create({ workspaceId: workspace.workspaceId }))?.sessionId
+  if (typeof sessionId !== 'string' || !sessionId.length) throw new Error('session creation returned no session id')
+
+  let thread
+  if (node?.kind === 'idea') {
+    // Keep the logical parent even when the native session came from a more distant ancestor.
+    thread = await threads.update(node.id, (current) => ({
+      ...current, sessionId, ...(source ? { parentSessionId: source.sessionId } : {}), rev: current.rev + 1,
+    }))
+  } else {
+    const number = [...threads.entries()].filter(([, row]) => row.cardId === cardId && row.kind === 'discussion').length + 1
+    let title = card.title
+    if (!node) {
+      title = source ? `${truncate(card.title, 30)} · 分叉 ${number}` : `${truncate(card.title, 36)} · 讨论 ${number}`
+    }
+    thread = {
+      id: node ? cardId : randomUUID(),
+      kind: node ? 'root' : 'discussion',
+      cardId, sessionId, title, createdAt: new Date().toISOString(),
+      archivedAt: null, nativeArchivedAt: null, rev: 1,
+      ...(source ? { parentThreadId: source.id, parentSessionId: source.sessionId } : {}),
+    }
+    await threads.put(thread.id, thread)
+  }
+
+  // Persist the binding before the prompt. If DSH accepts the prompt but its
+  // response is lost, reopening this node cannot submit it a second time.
+  const result = { sessionId, thread, card }
+  await renameNativeSession(ctx, sessionId, thread.title)
   try {
     await sessions.prompt({
       requestId: `cardbench-${randomUUID()}`,
       sessionId,
       mode: 'queue',
-      content: [{ type: 'text', text: buildDiscussionPrompt(card, message) }],
+      content: [{ type: 'text', text: buildDiscussionPrompt(card, message, pathTitles) }],
     }, AbortSignal.timeout(30000))
   } catch (error) {
-    promptError = error
-  }
-
-  const number = [...threads.entries()].filter(([, thread]) => thread.cardId === cardId).length + 1
-  const title = source ? `${truncate(card.title, 30)} · 分叉 ${number}` : `${truncate(card.title, 36)} · 讨论 ${number}`
-  await renameNativeSession(ctx, sessionId, title)
-  const now = new Date().toISOString()
-  const thread = {
-    id: randomUUID(),
-    cardId,
-    sessionId,
-    kind: 'discussion',
-    title,
-    createdAt: now,
-    archivedAt: null,
-    nativeArchivedAt: null,
-    ...(source ? { parentThreadId: source.id, parentSessionId: source.sessionId } : {}),
-    rev: 1,
-  }
-  await threads.put(thread.id, thread)
-  let updatedCard = card
-  if (card.projectPath !== dir) {
-    updatedCard = await cards.update(cardId, (current) => ({
-      ...current, projectPath: dir, updatedAt: now, rev: current.rev + 1,
-    }))
-  }
-  const result = { sessionId, thread, card: updatedCard }
-  if (promptError !== null) {
-    throw new BoardError(502, ERRORS.prompt, { ...result, message: String(promptError?.message ?? promptError) })
+    throw new BoardError(502, ERRORS.prompt, { ...result, message: String(error?.message ?? error) })
   }
   return result
 }

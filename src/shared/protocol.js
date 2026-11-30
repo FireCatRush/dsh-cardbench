@@ -12,7 +12,7 @@ export const KINDS = ['idea', 'reminder', 'reference']
 export const STATUSES = ['active', 'archived']
 
 /** Write verbs accepted by `dispatch`. */
-export const VERBS = ['create', 'update', 'archive', 'restore', 'archiveThread', 'restoreThread', 'renameThread']
+export const VERBS = ['create', 'update', 'createNode', 'archive', 'restore', 'archiveThread', 'restoreThread', 'renameThread']
 
 /** Record limits (code points, enforced on both ends). */
 export const MAX_TITLE = 200
@@ -40,8 +40,8 @@ export const DOMAIN = {
   threads: 'threads',
 }
 
-/** Thread (discussion) kinds; `discussion` is the only one in v0.0.2. */
-export const THREAD_KINDS = ['discussion']
+/** Legacy discussions, idea-tree nodes, and explicitly opened card-root sessions. */
+export const THREAD_KINDS = ['discussion', 'idea', 'root']
 
 /** HTTP paths; `connection.fetch.register` requires the full `/api/` prefix (P04). */
 export const ROUTES = {

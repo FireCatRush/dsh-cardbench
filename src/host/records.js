@@ -109,11 +109,24 @@ function validateThread(value) {
   const thread = value
   if (typeof thread.id !== 'string' || !KEY_RE.test(thread.id)) throw new TypeError('thread.id is invalid')
   if (typeof thread.cardId !== 'string' || !KEY_RE.test(thread.cardId)) throw new TypeError('thread.cardId is invalid')
-  if (typeof thread.sessionId !== 'string' || thread.sessionId.length === 0) {
+  const unboundIdea = thread.kind === 'idea' && thread.sessionId === null
+  if (!unboundIdea && (typeof thread.sessionId !== 'string' || thread.sessionId.length === 0)) {
     throw new TypeError('thread.sessionId is invalid')
   }
   if (typeof thread.kind !== 'string' || !THREAD_KIND_SET.has(thread.kind)) {
     throw new TypeError('thread.kind is invalid')
+  }
+  if (thread.kind === 'root' && (thread.id !== thread.cardId || thread.parentThreadId !== undefined ||
+    thread.parentSessionId !== undefined)) {
+    throw new TypeError('invalid card-root session binding')
+  }
+  if (thread.kind === 'idea' && (thread.id === thread.cardId || thread.parentThreadId === undefined ||
+    thread.parentThreadId === thread.id)) {
+    throw new TypeError('invalid idea parent')
+  }
+  if (thread.kind === 'idea' && thread.createdTitle !== undefined &&
+    (typeof thread.createdTitle !== 'string' || !thread.createdTitle.trim())) {
+    throw new TypeError('thread.createdTitle is invalid')
   }
   if (typeof thread.title !== 'string' || thread.title.trim().length === 0) {
     throw new TypeError('thread.title is invalid')
