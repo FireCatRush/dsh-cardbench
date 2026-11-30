@@ -11,10 +11,6 @@ node_modules/
 logs/
 *.tmp
 
-# Research snapshots: large or third-party, regenerate locally (see .dev_content/research/README.md)
-.dev_content/research/dsh-src/
-.dev_content/research/data/market-catalog.json
-
 # Build / test artifacts
 coverage/
 dist/

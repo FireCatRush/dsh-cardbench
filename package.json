@@ -12,8 +12,12 @@
     "./icon": "./src/icon.svg"
   },
   "files": [
-    "src",
-    "README.md"
+    "src/host",
+    "src/shared",
+    "src/client/client.js",
+    "src/locale",
+    "src/cordis.patch.yml",
+    "src/icon.svg"
   ],
   "engines": {
     "node": ">=22",

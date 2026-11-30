@@ -25,7 +25,7 @@ Cardbench 是一个 DSH 插件。可以在白板上整理卡片，在想法树�
 要求 **DSH ≥ 0.2.2-rc.5 且 < 0.3.0**（见 `package.json` 的 `engines.dsh`）。
 
 **方式 A：插件管理页**
-DSH → Plugins → Add plugin → 选择本仓库根目录（清单在根，源码在 `src/`）。
+打开「插件 → 添加插件 → 安装第三方插件」，将本仓库根目录的绝对路径填入「包名或地址」，然后点击安装。
 
 **方式 B：CLI**
 
@@ -33,7 +33,9 @@ DSH → Plugins → Add plugin → 选择本仓库根目录（清单在根，源
 dsh plugin --profile <profile-name> add "<path-to-this-repo>"
 ```
 
-安装后重启 DSH（或新开会话），左栏出现「白板」图标。仓库内附可直接安装的客户端产物。本地目录使用 `link:` 安装。修改客户端源码后运行 `npm run build`，重启实例即可加载。更新 Host 只需重启；修改插件清单后需要重新 `add`。
+安装后按提示启用或重启 DSH，再从左栏打开「白板」。本地目录安装会链接到仓库。修改客户端源码后运行 `npm run build` 并重启测试实例。npm 包包含可读的 Host 源码、共享协议、客户端单文件和插件资源。
+
+卸载时，在「插件」的已安装列表选择 Cardbench，或对安装时的同一 profile 执行 `dsh plugin --profile <profile-name> remove dsh-cardbench`。插件关联的卡片、原生会话和项目文件会保留。若要一并收起原生讨论，可先在白板中归档对应卡片。
 
 ## 使用
 
@@ -78,7 +80,7 @@ dsh plugin --profile <profile-name> add "<path-to-this-repo>"
 
 ## 兼容性
 
-- 宿主：DSH `0.2.2-rc.5`（Windows Desktop 实测）
+- 宿主：DSH `0.2.2-rc.5`（Windows 上的真实 DSH Web 与 Chromium 已验证）
 - 客户端：单文件可读 bundle，运行时只 `require('react')`。esbuild 仅用于开发时打包
 - 只能使用宿主主题 token（`--dsw-alias-*`），不写死颜色
 
@@ -106,7 +108,7 @@ npm ci                                                    # 首次开发安装�
 npm run build                                             # 客户端有改动时重新生成产物
 npm run check                                             # UTF-8/BOM + 语法 + JSON + 文档链接
 node .dev_content/scripts/client-smoke.mjs                # 客户端契约 smoke
-node .dev_content/scripts/verify-v0.mjs <baseUrl> <token>  # 端到端探针
+node .dev_content/turn-history-e2e/verify.mjs             # 隔离 DSH 与 Chromium 端到端检查
 ```
 
 ## 许可

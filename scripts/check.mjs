@@ -3,7 +3,7 @@
  * Repository self-check. Runs in CI via `npm run check`.
  *
  * Checks:
- *  1. every tracked text file is valid UTF-8 and has no BOM (see docs/05 P06/P07/P16)
+ *  1. repository text files outside generated/local directories are valid UTF-8 without BOM
  *  2. every .js/.mjs/.cjs file passes `node --check`
  *  3. every relative Markdown link resolves to an existing file
  *  4. every .json file parses
@@ -17,9 +17,7 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 
 // Directories that are generated, local-only, or vendored third-party source.
 // `.dev_content/` is the local-only development workspace (not committed yet).
-const SKIP_DIRS = new Set(['.git', '.dev_content', 'node_modules', 'coverage', 'dist', 'build', 'dsh-src'])
-// Files that are intentionally not committed / not part of the product.
-const SKIP_FILES = new Set()
+const SKIP_DIRS = new Set(['.git', '.dev_content', 'node_modules', '.pnpm-store', 'coverage', 'dist', 'build', 'dsh-src'])
 
 const SYNTAX_EXTS = new Set(['.js', '.mjs', '.cjs'])
 const errors = []
@@ -32,15 +30,12 @@ function toPosix(p) {
 
 function* walk(dir) {
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    if (entry.name === '.git') continue
     const full = join(dir, entry.name)
-    const rel = toPosix(relative(root, full))
     if (entry.isDirectory()) {
       if (!SKIP_DIRS.has(entry.name)) yield* walk(full)
-      continue
+    } else if (entry.isFile() && entry.name !== '.git') {
+      yield full
     }
-    if (SKIP_FILES.has(rel)) continue
-    yield full
   }
 }
 
