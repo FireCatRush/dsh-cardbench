@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto'
 import { DOMAIN, KINDS, MAX_TITLE, MAX_BODY, MAX_MESSAGE, MAX_THREAD_TITLE, STATUSES, THREAD_KINDS } from '../shared/protocol.js'
 import { invalid } from './errors.js'
+import { validateStoredBlocks } from './blocks.js'
+import { validateDiscussionJournal } from './discussion-journal.js'
 
 const KIND_SET = new Set(KINDS)
 const STATUS_SET = new Set(STATUSES)
@@ -50,6 +52,15 @@ export function requireId(value, message = 'id is missing or malformed') {
   return value
 }
 
+/** New external keys must also fit the per-record JSON filename on Windows. */
+export function requireNewId(value, field) {
+  requireId(value, `${field} is missing or malformed`)
+  if (value.length > 120 || /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/iu.test(value)) {
+    invalid(`${field} is not a supported new record key`)
+  }
+  return value
+}
+
 /** Validate the caller’s optimistic concurrency token. */
 export function requireIfRev(value) {
   if (!Number.isInteger(value) || value < 1) invalid('ifRev is required for this verb')
@@ -66,9 +77,11 @@ function validateCard(value) {
     throw new TypeError('card must be an object')
   }
   const card = value
+  validateDiscussionJournal(card)
   if (typeof card.id !== 'string' || !KEY_RE.test(card.id)) throw new TypeError('card.id is invalid')
   normalizeTitle(card.title)
   normalizeBody(card.body)
+  validateStoredBlocks(card.blocks)
   normalizeKind(card.kind)
   if (typeof card.status !== 'string' || !STATUS_SET.has(card.status)) {
     throw new TypeError('card.status is invalid')
@@ -107,6 +120,7 @@ function validateThread(value) {
     throw new TypeError('thread must be an object')
   }
   const thread = value
+  if (thread.operationId !== undefined) requireNewId(thread.operationId, 'thread.operationId')
   if (typeof thread.id !== 'string' || !KEY_RE.test(thread.id)) throw new TypeError('thread.id is invalid')
   if (typeof thread.cardId !== 'string' || !KEY_RE.test(thread.cardId)) throw new TypeError('thread.cardId is invalid')
   const unboundIdea = thread.kind === 'idea' && thread.sessionId === null

@@ -1,6 +1,6 @@
 import { ERRORS } from '../shared/protocol.js'
 import { BoardError, invalid } from './errors.js'
-import { normalizeThreadTitle, requireId } from './records.js'
+import { normalizeThreadTitle, requireId, requireNewId } from './records.js'
 
 /** Both node creation and first chat need an active card outside an archive transition. */
 export function writableCard(cards, id) {
@@ -58,6 +58,7 @@ export async function addIdea(cards, threads, cardId, nodeId, input) {
       (existing.createdTitle ?? existing.title) === title) return existing
     invalid('node ID already used for another idea')
   }
+  requireNewId(nodeId, 'nodeId')
   const parents = nodeLineage(threads, card, parentId)
   if (parents[0].archivedAt) invalid('restore the archived parent before adding a node')
   const node = {

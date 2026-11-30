@@ -2,9 +2,12 @@ import { DOMAIN, ERRORS, KINDS } from '../shared/protocol.js'
 import { checkRevision, BoardError, invalid } from './errors.js'
 import { editCard, newCard, normalizeThreadTitle, requireId, requireIfRev } from './records.js'
 import { syncCardStatus } from './archive.js'
-import { renameNativeSession, startDiscussion } from './discussions.js'
+import { startDiscussion } from './discussions.js'
+import { renameNativeSession } from './session-start.js'
+import { recoveryRequired } from './discussion-journal.js'
 import { addIdea, writableCard } from './tree.js'
 import { readLatestTurn } from './turn-history.js'
+import { snapshotBlock, writeBlock } from './blocks.js'
 
 function byUpdatedAtDesc(a, b) {
   if (a.updatedAt === b.updatedAt) return a.id < b.id ? 1 : -1
@@ -41,11 +44,22 @@ export function createBoard(ctx, domain) {
     }
   }
 
+  function changeBlock(mode, input) {
+    const id = requireId(input?.id)
+    const ifRev = mode === 'replace' || input.ifRev !== undefined ? requireIfRev(input.ifRev) : undefined
+    const block = snapshotBlock(input.block)
+    return withLock(id, () => writeBlock(cards, id, block, ifRev, mode))
+  }
+
   function updateThread(id, ifRev, patch) {
     const thread = threads.get(id)
     if (!thread) throw new BoardError(404, ERRORS.notFound)
     return withLock(thread.cardId, async () => {
       if (thread.kind !== 'discussion') writableCard(cards, thread.cardId)
+      const card = cards.get(thread.cardId)
+      if (patch.archivedAt && card?.pendingDiscussion?.nodeId === id) {
+        throw recoveryRequired(card, 'Resolve the unfinished discussion before archiving its node.')
+      }
       const updated = await threads.update(id, (current) => {
         checkRevision(current, ifRev, 'thread')
         const original = current.kind === 'idea' && patch.title !== undefined && !current.createdTitle
@@ -128,6 +142,10 @@ export function createBoard(ctx, domain) {
       await cards.put(card.id, card)
       return card
     },
+
+    /** Attach a new snapshot or replace one known block at the card revision the producer read. */
+    insertBlock: (input) => changeBlock('insert', input),
+    replaceBlock: (input) => changeBlock('replace', input),
 
     /** Apply the supplied title, body and kind fields to the revision the caller read. */
     updateCard(id, ifRev, patch) {

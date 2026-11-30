@@ -1,5 +1,6 @@
 import { ERRORS } from '../shared/protocol.js'
 import { checkRevision } from './errors.js'
+import { publicCard } from './discussion-journal.js'
 
 // Write the intent before calling the host. After an interrupted write the
 // next request can reconcile the session against DSH's durable archive set.
@@ -56,6 +57,9 @@ async function syncCardSession(ctx, cards, cardId, action, sessionId) {
 export async function syncCardStatus(ctx, cards, threads, id, ifRev, action) {
   const stored = cards.get(id)
   if (!stored) return { ok: false, error: ERRORS.notFound, message: `Card not found: ${id}` }
+  if (stored.pendingDiscussion) {
+    return { ok: false, error: ERRORS.discussionRecovery, card: publicCard(stored), message: 'Resolve the unfinished discussion before archiving this card.' }
+  }
   const status = action === 'archive' ? 'archived' : 'active'
   const linked = [...threads.entries()].map(([, thread]) => thread)
     .filter((thread) => thread.cardId === id && thread.sessionId)

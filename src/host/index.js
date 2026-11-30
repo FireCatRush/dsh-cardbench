@@ -2,6 +2,7 @@
 import { ERRORS } from '../shared/protocol.js'
 import { registerAgent } from './agent.js'
 import { createBoard } from './board.js'
+import { registerBlockService } from './blocks.js'
 import { BoardError } from './errors.js'
 import { domainSpec } from './records.js'
 import { registerRoutes } from './routes.js'
@@ -57,4 +58,5 @@ export function apply(ctx) {
     await Promise.allSettled(inFlight)
     await domain?.close()
   }, 'cardbench: domain lifecycle')
+  registerBlockService(ctx, withBoard)
 }

@@ -7,11 +7,14 @@
  *  2. every .js/.mjs/.cjs file passes `node --check`
  *  3. every relative Markdown link resolves to an existing file
  *  4. every .json file parses
+ *  5. external producers can safely attach and refresh a block on an older card
  */
 import { readdirSync, readFileSync, existsSync } from 'node:fs'
 import { extname, join, dirname, resolve, relative, sep } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
+import assert from 'node:assert/strict'
+import { createBoard } from '../src/host/board.js'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -117,3 +120,35 @@ if (errors.length > 0) {
 }
 
 console.log('OK: UTF-8/no-BOM, syntax, JSON and Markdown links are clean')
+
+// Keep this producer contract runnable from a fresh checkout, without a DSH profile.
+async function checkProducerContract() {
+  const tables = new Map()
+  const board = createBoard({}, { table(name) {
+    if (!tables.has(name)) tables.set(name, new Map())
+    const rows = tables.get(name)
+    return {
+      get: id => rows.get(id),
+      put: (id, value) => rows.set(id, value),
+      update(id, transform) {
+        const value = transform(rows.get(id))
+        rows.set(id, value)
+        return value
+      },
+    }
+  } })
+  const { id, rev } = await board.createCard({ title: 'Legacy card', body: 'Old text', kind: 'reference' }, 'human')
+  const block = { id: 'sample', type: 'example.reading', version: 2, data: { value: 7 } }
+  const first = await board.insertBlock({ id, block, ifRev: rev })
+  assert.equal(first.card.body, 'Old text')
+  assert.equal(first.inserted, true)
+  const replay = await board.insertBlock({ id, block, ifRev: rev })
+  assert.equal(replay.inserted, false)
+  assert.equal(replay.card.rev, first.card.rev)
+  const changed = { ...block, data: { value: 8 } }
+  await assert.rejects(() => board.replaceBlock({ id, block: changed, ifRev: rev }), { code: 'stale_revision' })
+  const replacement = await board.replaceBlock({ id, block: changed, ifRev: first.card.rev })
+  assert.deepEqual(replacement.card.blocks, [changed])
+}
+await checkProducerContract()
+console.log('OK: external block insertion, replay and revision-checked replacement')

@@ -1,13 +1,16 @@
-import { ERRORS, ROUTES } from '../shared/protocol.js'
+import { randomUUID } from 'node:crypto'
+import { DOMAIN, ERRORS, ROUTES } from '../shared/protocol.js'
 import { BoardError, invalid } from './errors.js'
+import { publicBoardResult } from './discussion-journal.js'
 
-function json(status, body) {
-  return new Response(JSON.stringify(body), {
+function json(status, body, headers) {
+  return new Response(JSON.stringify(publicBoardResult(body)), {
     status,
     headers: {
       'content-type': 'application/json; charset=utf-8',
       'cache-control': 'no-store',
       'x-content-type-options': 'nosniff',
+      ...headers,
     },
   })
 }
@@ -40,6 +43,9 @@ async function dispatch(board, request) {
       return json(200, { ok: true, card: await board.createCard(payload, 'human') })
     case 'createNode':
       return json(200, { ok: true, thread: await board.createNode(payload) })
+    case 'insertBlock':
+    case 'replaceBlock':
+      return json(200, { ok: true, ...await board[verb]({ id: payload.id, block: payload.block, ifRev }) })
     case 'update':
       return json(200, { ok: true, card: await board.updateCard(payload.id, ifRev, payload) })
     case 'archive':
@@ -60,8 +66,18 @@ async function dispatch(board, request) {
 
 /** Register each admitted Fetch endpoint independently using the shared board service. */
 export function registerRoutes(ctx, withBoard) {
+  const instanceId = randomUUID()
+  let revision = 0
+  ctx.on?.('domain/changed', change => { if (change.domain === DOMAIN.name) revision++ })
+  function readCards(board, request) {
+    const etag = '"' + instanceId + '.' + revision + '"'
+    if (ctx.on && request.headers.get('if-none-match') === etag) {
+      return new Response(null, { status: 304, headers: { etag, 'cache-control': 'no-store' } })
+    }
+    return json(200, { ok: true, ...board.snapshot() }, ctx.on ? { etag } : {})
+  }
   const routes = [
-    { path: ROUTES.cards, method: 'GET', handle: (board) => json(200, { ok: true, ...board.snapshot() }) },
+    { path: ROUTES.cards, method: 'GET', handle: readCards },
     {
       path: ROUTES.latestTurn,
       method: 'GET',

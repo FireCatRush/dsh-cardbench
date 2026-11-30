@@ -5,8 +5,10 @@ import { randomUUID } from 'node:crypto'
 import { ERRORS } from '../shared/protocol.js'
 import { truncate } from '../shared/text.js'
 import { BoardError, invalid } from './errors.js'
-import { normalizeMessage, requireId } from './records.js'
+import { normalizeMessage, requireId, requireNewId } from './records.js'
 import { nodeLineage, writableCard } from './tree.js'
+import { recoveryRequired, saveDiscussion } from './discussion-journal.js'
+import { advanceDiscussion, checkProposedId } from './session-start.js'
 
 const CONTEXT_BODY_LIMIT = 1500
 const CONTEXT_PATH_LIMIT = 1500
@@ -99,21 +101,6 @@ function buildDiscussionPrompt(card, message, pathTitles) {
   ].join('\n')
 }
 
-/** Update the sidebar title when the optional native controller is available. */
-export async function renameNativeSession(ctx, sessionId, title) {
-  const sessions = ctx.get('sessionController')
-  if (!sessions) return
-  try {
-    await sessions.rename({ sessionId, title })
-  } catch (error) {
-    try {
-      ctx.logger.warn(`cardbench: session rename failed: ${String(error?.message ?? error)}`)
-    } catch {
-      /* logging only */
-    }
-  }
-}
-
 async function registerWorkspace(controller, card, dir) {
   const created = await controller.create({ path: dir })
   if (!created.created) return created.workspace
@@ -126,26 +113,39 @@ async function registerWorkspace(controller, card, dir) {
   }
 }
 
-async function forkSession(sessions, source) {
-  let child
+async function runStart(ctx, cards, threads, card, action) {
   try {
-    child = await sessions.fork({ sessionId: source.sessionId })
+    return await advanceDiscussion(ctx, cards, threads, card, action)
   } catch (error) {
-    throw new BoardError(502, 'fork_failed', { message: `could not fork the discussion: ${String(error?.message ?? error)}` })
+    if (error instanceof BoardError) throw error
+    const latest = cards.get(card.id)
+    if (latest.pendingDiscussion) throw recoveryRequired(latest, 'The start could not finish. Its saved progress is available for recovery.')
+    throw error
   }
-  if (typeof child?.sessionId !== 'string' || !child.sessionId.length) {
-    throw new BoardError(502, 'fork_failed', { message: 'fork returned no session id' })
-  }
-  return child.sessionId
 }
 
-/**
- * Create a discussion, optionally forking a thread on the same card.
- * Call under the per-card queue. If prompt submission fails, the error carries
- * the saved thread, session id and card so the client can reopen the conversation.
- */
+/** Start or open a node/standalone discussion. Recovery only advances a matching durable operation. */
 export async function startDiscussion(ctx, cards, threads, cardId, input) {
   let card = writableCard(cards, cardId)
+  const operationId = input.operationId === undefined ? undefined : requireNewId(input.operationId, 'operationId')
+  const completed = operationId && [...threads.entries()].find(([, row]) =>
+    row.cardId === cardId && row.operationId === operationId)?.[1]
+  if (input.recovery !== undefined) {
+    if (!['resume', 'dismiss'].includes(input.recovery) || !operationId ||
+      input.message !== undefined || input.nodeId !== undefined || input.sourceThreadId !== undefined) invalid('invalid recovery command')
+    if (card.pendingDiscussion?.operationId === operationId) return runStart(ctx, cards, threads, card, input.recovery)
+    if (completed) return { card, thread: completed, sessionId: completed.sessionId }
+    if (card.dismissedDiscussionIds?.includes(operationId) && input.recovery === 'dismiss') return { card }
+    throw recoveryRequired(card, 'This start is no longer pending. Refresh the card.')
+  }
+  if (operationId && card.dismissedDiscussionIds?.includes(operationId)) invalid('this start was dismissed; use a new operationId')
+  if (completed) {
+    const sameTarget = input.nodeId === undefined
+      ? completed.kind === 'discussion' && completed.parentThreadId === input.sourceThreadId
+      : completed.id === input.nodeId && input.sourceThreadId === undefined
+    if (!sameTarget) invalid('operationId belongs to another discussion')
+    return { card, thread: completed, sessionId: completed.sessionId }
+  }
   let node
   let source
   let pathTitles
@@ -169,10 +169,14 @@ export async function startDiscussion(ctx, cards, threads, cardId, input) {
     if (!source.sessionId) invalid('sourceThreadId has no session to fork')
   }
 
+  if (card.pendingDiscussion) throw recoveryRequired(card, 'Resolve the unfinished discussion before starting another.')
   const message = normalizeMessage(input.message)
   const workspaces = ctx.get('workspaceController')
   const sessions = ctx.get('sessionController')
-  if (!workspaces || !sessions) {
+  const store = ctx.get('sessions')
+  if (typeof workspaces?.create !== 'function' || typeof sessions?.[source ? 'fork' : 'create'] !== 'function' ||
+    typeof sessions.prompt !== 'function' || typeof store?.get !== 'function' || typeof store.flush !== 'function' ||
+    !ctx.get('sessionPersistence')) {
     throw new BoardError(503, ERRORS.discuss, { message: 'the harness workspace/session services are not available' })
   }
 
@@ -184,45 +188,20 @@ export async function startDiscussion(ctx, cards, threads, cardId, input) {
     }))
   }
 
-  const sessionId = source ? await forkSession(sessions, source)
-    : (await sessions.create({ workspaceId: workspace.workspaceId }))?.sessionId
-  if (typeof sessionId !== 'string' || !sessionId.length) throw new Error('session creation returned no session id')
-
-  let thread
-  if (node?.kind === 'idea') {
-    // Keep the logical parent even when the native session came from a more distant ancestor.
-    thread = await threads.update(node.id, (current) => ({
-      ...current, sessionId, ...(source ? { parentSessionId: source.sessionId } : {}), rev: current.rev + 1,
-    }))
-  } else {
+  let title = node?.kind === 'idea' ? node.title : card.title
+  if (!node) {
     const number = [...threads.entries()].filter(([, row]) => row.cardId === cardId && row.kind === 'discussion').length + 1
-    let title = card.title
-    if (!node) {
-      title = source ? `${truncate(card.title, 30)} · 分叉 ${number}` : `${truncate(card.title, 36)} · 讨论 ${number}`
-    }
-    thread = {
-      id: node ? cardId : randomUUID(),
-      kind: node ? 'root' : 'discussion',
-      cardId, sessionId, title, createdAt: new Date().toISOString(),
-      archivedAt: null, nativeArchivedAt: null, rev: 1,
-      ...(source ? { parentThreadId: source.id, parentSessionId: source.sessionId } : {}),
-    }
-    await threads.put(thread.id, thread)
+    title = source ? `${truncate(card.title, 30)} · 分叉 ${number}` : `${truncate(card.title, 36)} · 讨论 ${number}`
   }
-
-  // Persist the binding before the prompt. If DSH accepts the prompt but its
-  // response is lost, reopening this node cannot submit it a second time.
-  const result = { sessionId, thread, card }
-  await renameNativeSession(ctx, sessionId, thread.title)
-  try {
-    await sessions.prompt({
-      requestId: `cardbench-${randomUUID()}`,
-      sessionId,
-      mode: 'queue',
-      content: [{ type: 'text', text: buildDiscussionPrompt(card, message, pathTitles) }],
-    }, AbortSignal.timeout(30000))
-  } catch (error) {
-    throw new BoardError(502, ERRORS.prompt, { ...result, message: String(error?.message ?? error) })
+  const start = {
+    operationId: operationId ?? randomUUID(), nodeId: node?.id ?? randomUUID(),
+    kind: node?.kind ?? 'discussion', phase: 'allocating', mode: source ? 'fork' : 'create',
+    workspaceId: workspace.workspaceId, title, prompt: buildDiscussionPrompt(card, message, pathTitles),
+    requestId: `cardbench-${randomUUID()}`,
+    ...(source ? { parentSessionId: source.sessionId } : { requestedSessionId: `session-${randomUUID()}` }),
+    ...(!node && source ? { parentThreadId: source.id } : {}),
   }
-  return result
+  if (start.mode === 'create') start.exactIdChecked = await checkProposedId(sessions, start.requestedSessionId)
+  card = await saveDiscussion(cards, cardId, start)
+  return runStart(ctx, cards, threads, card, 'start')
 }
