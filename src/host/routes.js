@@ -62,6 +62,15 @@ async function dispatch(board, request) {
 export function registerRoutes(ctx, getBoard) {
   const routes = [
     { path: ROUTES.cards, method: 'GET', handle: (board) => json(200, { ok: true, ...board.snapshot() }) },
+    {
+      path: ROUTES.latestTurn,
+      method: 'GET',
+      async handle(board, request) {
+        const query = new URL(request.url).searchParams
+        const result = await board.latestTurn(query.get('cardId'), query.get('nodeId'), request.signal)
+        return json(200, { ok: true, ...result })
+      },
+    },
     { path: ROUTES.dispatch, method: 'POST', handle: dispatch },
     {
       path: ROUTES.discuss,

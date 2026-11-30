@@ -29,6 +29,8 @@ export const ERRORS = {
   discuss: 'discuss_unavailable',
   sessionSync: 'session_sync_failed',
   prompt: 'prompt_failed',
+  history: 'history_unavailable',
+  sessionMissing: 'session_missing',
   internal: 'internal',
 }
 
@@ -48,4 +50,5 @@ export const ROUTES = {
   cards: '/api/cardbench/cards',
   dispatch: '/api/cardbench/dispatch',
   discuss: '/api/cardbench/discuss',
+  latestTurn: '/api/cardbench/latest-turn',
 }

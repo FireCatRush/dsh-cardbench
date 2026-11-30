@@ -4,6 +4,7 @@ import { editCard, newCard, normalizeThreadTitle, requireId, requireIfRev } from
 import { syncCardStatus } from './archive.js'
 import { renameNativeSession, startDiscussion } from './discussions.js'
 import { addIdea, writableCard } from './tree.js'
+import { readLatestTurn } from './turn-history.js'
 
 function byUpdatedAtDesc(a, b) {
   if (a.updatedAt === b.updatedAt) return a.id < b.id ? 1 : -1
@@ -91,6 +92,30 @@ export function createBoard(ctx, domain) {
       const card = cards.get(id)
       if (!card) throw new BoardError(404, ERRORS.notFound, {}, `card not found: ${id}`)
       return { card, threads: rows(threads).filter((thread) => thread.cardId === id).sort(byCreatedAtDesc) }
+    },
+
+    /** Read the bound session at one point in time, including archived nodes. */
+    async latestTurn(cardId, nodeId, signal) {
+      requireId(cardId, 'cardId is missing or malformed')
+      requireId(nodeId, 'nodeId is missing or malformed')
+      const thread = threads.get(nodeId)
+      const belongsToCard = thread ? thread.cardId === cardId : nodeId === cardId
+      if (!cards.get(cardId) || !belongsToCard) {
+        throw new BoardError(404, ERRORS.notFound, { message: 'idea node not found on this card' })
+      }
+      if (!thread?.sessionId) return { state: 'unbound', cursor: null, sessionId: null }
+      const deadline = AbortSignal.timeout(20000)
+      const readSignal = signal ? AbortSignal.any([signal, deadline]) : deadline
+      try {
+        const result = await readLatestTurn(ctx.get('sessionController'), thread.sessionId, readSignal)
+        return { ...result, sessionId: thread.sessionId }
+      } catch (error) {
+        if (error instanceof BoardError) throw error
+        if (error?.code === 'session/not-found') {
+          throw new BoardError(404, ERRORS.sessionMissing, { message: 'the linked DSH session could not be found' })
+        }
+        throw new BoardError(deadline.aborted ? 504 : 503, ERRORS.history, { message: 'could not read the linked DSH session history' })
+      }
     },
 
     /** Create one note with an explicit 'human' or 'agent' source. */
