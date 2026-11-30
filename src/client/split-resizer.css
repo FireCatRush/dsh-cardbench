@@ -1,0 +1,28 @@
+.cb-split-resizer { display: none; }
+@container cardbench (width > 660px) {
+  .cb-split {
+    grid-template-columns: minmax(0, var(--cb-primary-width, 65%)) 12px minmax(0, 1fr);
+    grid-template-areas: "detail resizer rail";
+    column-gap: 0;
+  }
+  .cb-split-resizer {
+    grid-area: resizer;
+    display: grid;
+    place-items: center;
+    cursor: col-resize;
+    touch-action: none;
+    user-select: none;
+    outline-offset: -2px;
+  }
+  .cb-split-resizer::after {
+    content: "";
+    width: 3px;
+    height: 32px;
+    border-radius: 3px;
+    background: var(--dsw-alias-border-l1);
+  }
+  .cb-split-resizer:is(:hover, :focus-visible, [data-dragging])::after {
+    background: var(--dsw-alias-brand-primary);
+  }
+  .cb-split-resizer:focus-visible { outline: 2px solid var(--dsw-alias-border-selected); }
+}

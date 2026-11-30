@@ -1,11 +1,8 @@
 /**
  * Two-half protocol constants for the v0 whiteboard.
  *
- * Host imports this file. The client bundle deliberately does NOT import it:
- * a browser bundle may only require baseline modules such as `react`, so its
- * copy of these literals lives at the top of `client/client.js`. Keep both in
- * sync — the list endpoint also returns `kinds`, which the UI prefers, so a
- * new kind only needs a Host-side change plus a client color fallback.
+ * The Host imports these constants directly. The client build inlines the
+ * parts used by the board so the DSH browser loader only needs React.
  */
 
 /** Sticky-note kinds. `kind` is the extension point for later note types. */

@@ -1,0 +1,125 @@
+import { createBoardArrangement } from './arrangement.js'
+import { createBoardController } from './controller.js'
+import { createContentView } from './content.js'
+import { createFormatters } from './format.js'
+import { createNoteViews } from './views/notes.js'
+import { createDetailView } from './views/detail.js'
+import { createBoardViews } from './views/page.js'
+import { createSplitResizer } from './split-resizer.js'
+import { labels } from './labels.js'
+import boardStyles from './board.css'
+import resizerStyles from './split-resizer.css'
+
+window.__ModuleLoader__.load({
+  id: 'dsh-cardbench',
+  factory(require) {
+    const React = require('react')
+    const NS = 'cardbench'
+    const PANEL_ID = 'cardbench'
+    const clientServices = { uiWorkspace: null, workspaces: null }
+    /** Set by `apply`; falls back to the key so a missing dictionary never throws. */
+    let translate = (key) => key
+    function tr(key) {
+      try {
+        const value = translate(key)
+        return typeof value === 'string' ? value : key
+      } catch {
+        return key
+      }
+    }
+
+    const controller = createBoardController(React, tr, clientServices)
+    const format = createFormatters(tr)
+    const { DragHandle, useArrangement } = createBoardArrangement({ React, storageKey: 'dsh-cardbench.order.v1' })
+    const CardBody = createContentView(React)
+    const notes = createNoteViews({
+      React, controller, tr, format, CardBody, DragHandle,
+    })
+    const Drawer = createDetailView({
+      React, controller, tr, format, CardBody, notes,
+    })
+    const SplitResizer = createSplitResizer(React)
+    const stylesheet = boardStyles + '\n' + resizerStyles
+    const { WhiteboardPage, SidebarIcon } = createBoardViews({
+      React, controller, tr, format, notes, Drawer, useArrangement, stylesheet, SplitResizer,
+    })
+
+    return {
+      inject: ['slots', 'locale'],
+      apply(ctx) {
+        globalThis.__CARD_BENCH__ = { phase: 'apply', at: new Date().toISOString(), seats: {} }
+
+        function noteSeat(seat, ok, detail) {
+          globalThis.__CARD_BENCH__.seats[seat] = ok ? 'ok' : String(detail ?? 'failed')
+          if (!ok) console.error(`[cardbench] seat failed: ${seat}`, detail)
+        }
+
+        try {
+          ctx.effect(() => ctx.locale.register(NS, labels), 'cardbench: dictionaries')
+          noteSeat('locale', true)
+        } catch (error) {
+          noteSeat('locale', false, error)
+        }
+
+        try {
+          translate = ctx.locale.bind(NS)
+        } catch (error) {
+          noteSeat('locale.bind', false, error)
+        }
+
+        // Optional navigation services used by the discussion drawer.
+        try {
+          ctx.inject(['uiWorkspace', 'workspaces'], (scope) => {
+            scope.effect(() => {
+              clientServices.uiWorkspace = scope.uiWorkspace
+              clientServices.workspaces = scope.workspaces
+              noteSeat('clientServices', true)
+              return () => {
+                clientServices.uiWorkspace = null
+                clientServices.workspaces = null
+              }
+            }, 'cardbench: client services')
+          })
+        } catch (error) {
+          noteSeat('clientServices', false, `inject: ${String(error?.message ?? error)}`)
+        }
+
+        // Full page: keyed `main` slot. `key` must equal the panellist `id`.
+        try {
+          ctx.slots.inject('main', () => {
+            try {
+              const dispose = ctx.slots.register({ name: 'main', key: PANEL_ID, locale: NS }, WhiteboardPage)
+              noteSeat('main', true)
+              return dispose
+            } catch (error) {
+              noteSeat('main', false, error)
+            }
+          })
+        } catch (error) {
+          noteSeat('main', false, `inject: ${String(error?.message ?? error)}`)
+        }
+
+        // Left rail: list slot whose `id` addresses the `main` key; icon only.
+        try {
+          ctx.slots.inject('sidebar.panellist', () => {
+            try {
+              const dispose = ctx.slots.register({
+                name: 'sidebar.panellist',
+                id: PANEL_ID,
+                order: 30,
+                label: () => tr('panel'),
+                locale: NS,
+              }, SidebarIcon)
+              noteSeat('sidebar.panellist', true)
+              return dispose
+            } catch (error) {
+              noteSeat('sidebar.panellist', false, error)
+            }
+          })
+        } catch (error) {
+          noteSeat('sidebar.panellist', false, `inject: ${String(error?.message ?? error)}`)
+        }
+      },
+    }
+  },
+})

@@ -2,13 +2,14 @@
 
 > 一块挂在 DeepSeek Harness 里的便签白板：想到什么随手贴一张，扫一眼知道板上有什么，没用了撕掉。
 
-Cardbench 是一个 DSH 插件（Host + Client 两半，不另起服务）。当前版本只做一件事：**把「贴一张便签」做到顺手、可靠**。
+Cardbench 是一个 DSH 插件。你可以在网格里整理想法，也可以并排打开卡片列表和讨论详情，从卡片继续原来的 Agent 会话。
 
 ## 功能
 
 - **贴**：底部常驻输入框，`Enter` 贴上，`Shift+Enter` 换行；首行是标题，余下是正文
-- **看**：等宽网格，便签显示标题、正文、类型色条、相对时间；最近动过的在前
-- **开**：点便签打开右侧抽屉：正文、项目信息、讨论列表
+- **看**：网格显示卡片预览。切到「并排」后，主窗显示当前卡片的正文、项目和讨论，侧列用来切换卡片。窄屏将侧列收成横向卡片带
+- **排**：拖动卡片手柄调整顺序，或聚焦手柄后用方向键移动。默认按最近更新排列。布局、分隔条宽度和手动顺序由当前浏览器保存
+- **贴代码**：正文支持用三个反引号围住的代码块，保留缩进和换行。网格显示预览，详情可查看完整代码
 - **聊**：第一次讨论会把便签**升级成项目**（独立文件夹 + DSH 工作区 + 会话）；之后每条讨论都是一个原生会话，首条消息自动带卡片上下文
 - **管讨论**：从某条讨论分叉（继承上下文）、重命名，或在卡片抽屉里单独归档讨论
 - **归档箱**：撕掉卡片会将它的关联会话一并归档到 DSH。恢复卡片时，只恢复随它归档的原生会话，保留讨论在抽屉里的单独归档状态
@@ -30,7 +31,7 @@ DSH → Plugins → Add plugin → 选择本仓库根目录（清单在根，源
 dsh plugin --profile <profile-name> add "<path-to-this-repo>"
 ```
 
-安装后重启 DSH（或新开会话），左栏出现「白板」图标。本地目录是 `link:` 安装，**改源码后重启实例即生效**，不用重装；只有改 `package.json` 的 manifest 字段才需要重新 `add`。
+安装后重启 DSH（或新开会话），左栏出现「白板」图标。仓库内附可直接安装的客户端产物。本地目录使用 `link:` 安装。修改客户端源码后运行 `npm run build`，重启实例即可加载。更新 Host 只需重启；修改插件清单后需要重新 `add`。
 
 ## 使用
 
@@ -38,7 +39,9 @@ dsh plugin --profile <profile-name> add "<path-to-this-repo>"
 |---|---|
 | 贴一张 | `N` 或点输入框，`Enter` 贴上 |
 | 换行 | `Shift+Enter` |
-| 打开卡片 | 点便签 → 右侧抽屉（板上仍可见） |
+| 打开卡片 | 网格中点便签打开抽屉；并排视图中点侧列卡片切换主窗 |
+| 调整卡片顺序 | 拖动手柄，Esc 取消；聚焦手柄后用方向键移动一项，Home / End 移到首尾。搜索时只调整命中的卡片 |
+| 调整并排宽度 | 拖动两窗中间的分隔条，或聚焦分隔条后用左右键调整；双击恢复默认比例 |
 | 编辑 | 抽屉里点「编辑」；保存 `Ctrl/Cmd+Enter`，取消 `Esc` |
 | 开始讨论 | 抽屉底部输入第一句 → `Enter`；首次会把便签升级成项目 |
 | 分叉 / 重命名 / 归档讨论 | 讨论行右侧按钮；分叉时底部出现「从「…」分叉」 |
@@ -60,8 +63,8 @@ dsh plugin --profile <profile-name> add "<path-to-this-repo>"
 
 ## 限制（v0 故意不做）
 
-- 无任务/定时/执行、无状态列与拖拽排布、无右栏伴生视图、无追问树、无多板
-- 正文是纯文本（不渲染 Markdown）、无图片/附件、无多人协作
+- 无任务/定时/执行、无状态列、无右栏伴生视图、无追问树、无多板
+- 正文支持文本与围栏代码块；尚无图片/附件、多人协作
 - 无多窗口实时同步（第二个窗口需刷新）、无系统级桌面通知
 - **没有删除**：讨论和卡片只有归档/恢复；项目只注册不解除
 - Agent 工具只覆盖卡片读写，还不能由 Agent 发起讨论或建项目
@@ -69,7 +72,7 @@ dsh plugin --profile <profile-name> add "<path-to-this-repo>"
 ## 兼容性
 
 - 宿主：DSH `0.2.2-rc.5`（Windows Desktop 实测）
-- 客户端：单文件可读 bundle，只 `require('react')`；无构建链、无第三方 UI 库
+- 客户端：单文件可读 bundle，运行时只 `require('react')`。esbuild 仅用于开发时打包
 - 只能使用宿主主题 token（`--dsw-alias-*`），不写死颜色
 
 ## 开发
@@ -78,8 +81,11 @@ dsh plugin --profile <profile-name> add "<path-to-this-repo>"
 
 | 路径 | 内容 |
 |---|---|
-| `src/host/index.js` | Host 半：domain、校验、`dispatch`、两条 `/api` 路由 |
-| `src/client/client.js` | Client 半：整页白板 + 左栏图标（单文件，只 `require('react')`） |
+| `src/host/board.js` | `createBoard(ctx, domain)` 提供卡片与讨论操作。HTTP 与 Agent 共用此接口；记录校验、讨论、归档各有独立模块 |
+| `src/client/entry.js`、`controller.js`、`views/` | 组装插件、保存面板状态、渲染卡片列表和详情 |
+| `src/client/content.js` | `readNoteBlocks` 把正文转成内容块。可向 `createContentView` 提供解析器和 `BlockRenderers` 注册表扩展内容展示 |
+| `src/client/board-order.js`、`card-drag.js`、`split-resizer.js` | 排序规则、指针手势与可调分栏 |
+| `src/client/client.js` | 交付给 DSH 加载的单文件产物，由 `npm run build` 生成 |
 | `src/shared/protocol.js` | 类型 / 动作 / 错误码 / 路径常量 |
 | `src/locale/{zh,en}.json` | 插件页标题与描述 |
 | `src/cordis.patch.yml` · `src/icon.svg` | 插件行与图标 |
@@ -89,6 +95,8 @@ dsh plugin --profile <profile-name> add "<path-to-this-repo>"
 研究、需求、ADR、开发日志、踩坑、验证脚本和隔离实例都在本地 `.dev_content/`，**当前不入库**（还在 MVP 验证阶段，等有正式测试再决定怎么纳入）。
 
 ```powershell
+npm ci                                                    # 首次开发安装锁定的构建工具
+npm run build                                             # 客户端有改动时重新生成产物
 npm run check                                             # UTF-8/BOM + 语法 + JSON + 文档链接
 node .dev_content/scripts/client-smoke.mjs                # 客户端契约 smoke
 node .dev_content/scripts/verify-v0.mjs <baseUrl> <token>  # 端到端探针
