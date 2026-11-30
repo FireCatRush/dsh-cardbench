@@ -8,20 +8,6 @@ const endReasons = new Map([
   ['forked', 'turnForked'],
 ])
 
-function isRecord(record) {
-  return Number.isSafeInteger(record?.seq) && typeof record.text === 'string'
-}
-
-function isHistory(data) {
-  if (data?.state === 'unbound') return true
-  if (!Number.isSafeInteger(data?.cursor) || data.cursor < -1) return false
-  if (data.state === 'empty') return true
-  const turn = data?.turn
-  return data?.state === 'turn' && Number.isSafeInteger(turn?.number) && Number.isSafeInteger(turn.startSeq)
-    && Array.isArray(turn.questions) && turn.questions.every(isRecord) && (turn.answer === null || isRecord(turn.answer))
-    && (turn.endReason === null || typeof turn.endReason === 'string')
-}
-
 export function createTurnHistoryView({ React, tr, controller }) {
   const h = React.createElement
 
@@ -88,7 +74,7 @@ export function createTurnHistoryView({ React, tr, controller }) {
       try {
         const data = await controller.readLatestTurn(cardId, nodeId, request.signal)
         if (request.signal.aborted) return
-        setView(isHistory(data) ? { phase: 'ready', data } : { phase: 'error', message: tr('turnInvalid') })
+        setView({ phase: 'ready', data })
       } catch (error) {
         if (!request.signal.aborted) setView({ phase: 'error', message: readError(error) })
       }

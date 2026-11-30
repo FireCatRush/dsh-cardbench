@@ -1,3 +1,5 @@
+const boardScopes = ['active', 'archived']
+
 /**
  * Browser-local presentation order. The host continues to own card records.
  * Keep the active board and archive independent, including during a search.
@@ -6,6 +8,7 @@ export class BoardOrder {
   #storage
   #key
   #orders = { active: [], archived: [] }
+  #lastStored = { active: null, archived: null }
   #listeners = new Set()
   #revision = 0
   #events
@@ -14,22 +17,28 @@ export class BoardOrder {
     this.#storage = storage
     this.#key = key
     this.#events = events
-    for (const scope of ['active', 'archived']) this.#read(scope)
+    this.#syncFromStorage(boardScopes)
   }
 
-  #read(scope) {
-    try {
-      const stored = JSON.parse(this.#storage?.getItem(this.#key + '.' + scope) ?? 'null')
-      this.#orders[scope] = Array.isArray(stored) ? [...new Set(stored.filter(id => typeof id === 'string'))] : []
-    } catch { /* A blocked or old browser preference starts with the host order. */ }
+  #syncFromStorage(scopes) {
+    let changed = false
+    for (const scope of scopes) {
+      try {
+        const raw = this.#storage?.getItem(this.#key + '.' + scope) ?? null
+        if (raw === this.#lastStored[scope]) continue
+        const ids = JSON.parse(raw ?? 'null')
+        this.#orders[scope] = Array.isArray(ids) ? [...new Set(ids.filter(id => typeof id === 'string'))] : []
+        this.#lastStored[scope] = raw
+        changed = true
+      } catch { /* Keep the in-memory order if the preference is unreadable. */ }
+    }
+    if (changed) this.#notify()
   }
 
   #refresh = event => {
     if (event.storageArea !== this.#storage) return
-    const changed = ['active', 'archived'].filter(scope => !event.key || event.key === this.#key + '.' + scope)
-    if (!changed.length) return
-    for (const scope of changed) this.#read(scope)
-    this.#notify()
+    const scopes = boardScopes.filter(scope => !event.key || event.key === this.#key + '.' + scope)
+    this.#syncFromStorage(scopes)
   }
 
   #notify() {
@@ -39,7 +48,11 @@ export class BoardOrder {
 
   getSnapshot = () => this.#revision
   subscribe = listener => {
-    if (!this.#listeners.size) this.#events?.addEventListener('storage', this.#refresh)
+    if (!this.#listeners.size) {
+      this.#events?.addEventListener('storage', this.#refresh)
+      // Other windows may have reordered cards while this panel was closed.
+      this.#syncFromStorage(boardScopes)
+    }
     this.#listeners.add(listener)
     return () => {
       this.#listeners.delete(listener)
@@ -59,18 +72,22 @@ export class BoardOrder {
 
   /** Move to a visible slot. Hidden search results keep their slots. */
   move(cards, visibleIds, id, targetId) {
-    const from = visibleIds.indexOf(id)
-    const to = visibleIds.indexOf(targetId)
-    if (from < 0 || to < 0 || from === to || !cards.length) return false
+    const sourceIndex = visibleIds.indexOf(id)
+    const targetIndex = visibleIds.indexOf(targetId)
+    if (sourceIndex < 0 || targetIndex < 0 || sourceIndex === targetIndex || !cards.length) return false
     const reordered = [...visibleIds]
-    reordered.splice(from, 1)
-    reordered.splice(to, 0, id)
+    reordered.splice(sourceIndex, 1)
+    reordered.splice(targetIndex, 0, id)
     const visible = new Set(visibleIds)
-    let next = 0
+    let nextVisible = 0
     const scope = cards[0].status
-    this.#orders[scope] = this.arrange(cards).map(card => visible.has(card.id) ? reordered[next++] : card.id)
+    this.#orders[scope] = this.arrange(cards).map(card => visible.has(card.id) ? reordered[nextVisible++] : card.id)
     try {
-      this.#storage?.setItem(this.#key + '.' + scope, JSON.stringify(this.#orders[scope]))
+      if (this.#storage) {
+        const raw = JSON.stringify(this.#orders[scope])
+        this.#storage.setItem(this.#key + '.' + scope, raw)
+        this.#lastStored[scope] = raw
+      }
     } catch { /* Keep in-memory ordering. */ }
     this.#notify()
     return true

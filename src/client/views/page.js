@@ -53,6 +53,7 @@ export function createBoardViews({ React, controller, tr, format, notes, Drawer,
 
     React.useEffect(() => {
       if (getSnapshot().phase === 'idle') void load()
+      return controller.leavePage
     }, [])
 
     React.useEffect(() => {

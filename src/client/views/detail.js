@@ -93,7 +93,7 @@ export function createDetailView({ React, controller, tr, format, CardBody, note
             }
           },
         }),
-        h('button', { type: 'button', className: 'cb-icon-btn', onClick: () => void saveRename(thread) }, tr('save')),
+        h('button', { type: 'button', className: 'cb-icon-btn', disabled: s.busy, onClick: () => void saveRename(thread) }, tr('save')),
         h('button', { type: 'button', className: 'cb-icon-btn', onClick: cancelRename }, tr('cancel')),
       )
     }

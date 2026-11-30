@@ -1,3 +1,20 @@
+import { ROUTES } from '../shared/protocol.js'
+
+function isTextRecord(record) {
+  return Number.isSafeInteger(record?.seq) && typeof record.text === 'string'
+}
+
+function isTurnHistory(data) {
+  if (data?.ok !== true) return false
+  if (data.state === 'unbound') return true
+  if (!Number.isSafeInteger(data.cursor) || data.cursor < -1) return false
+  if (data.state === 'empty') return true
+  const turn = data.turn
+  return data.state === 'turn' && Number.isSafeInteger(turn?.number) && Number.isSafeInteger(turn.startSeq)
+    && Array.isArray(turn.questions) && turn.questions.every(isTextRecord) && (turn.answer === null || isTextRecord(turn.answer))
+    && (turn.endReason === null || typeof turn.endReason === 'string')
+}
+
 export function createTransport(tr) {
   async function api(path, options) {
     let response
@@ -35,5 +52,16 @@ export function createTransport(tr) {
     return error?.message || tr('errGeneric')
   }
 
-  return { api, messageOf }
+  async function readLatestTurn(cardId, nodeId, signal) {
+    const query = new URLSearchParams({ cardId, nodeId })
+    const data = await api(ROUTES.latestTurn + '?' + query, { cache: 'no-store', signal })
+    if (!isTurnHistory(data)) {
+      const error = new Error(tr('turnInvalid'))
+      error.code = 'history_invalid'
+      throw error
+    }
+    return data
+  }
+
+  return { api, messageOf, readLatestTurn }
 }

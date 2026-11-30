@@ -1,9 +1,11 @@
 (() => {
   // src/client/board-order.js
+  var boardScopes = ["active", "archived"];
   var BoardOrder = class {
     #storage;
     #key;
     #orders = { active: [], archived: [] };
+    #lastStored = { active: null, archived: null };
     #listeners = /* @__PURE__ */ new Set();
     #revision = 0;
     #events;
@@ -11,21 +13,27 @@
       this.#storage = storage;
       this.#key = key;
       this.#events = events;
-      for (const scope of ["active", "archived"]) this.#read(scope);
+      this.#syncFromStorage(boardScopes);
     }
-    #read(scope) {
-      try {
-        const stored = JSON.parse(this.#storage?.getItem(this.#key + "." + scope) ?? "null");
-        this.#orders[scope] = Array.isArray(stored) ? [...new Set(stored.filter((id) => typeof id === "string"))] : [];
-      } catch {
+    #syncFromStorage(scopes) {
+      let changed = false;
+      for (const scope of scopes) {
+        try {
+          const raw = this.#storage?.getItem(this.#key + "." + scope) ?? null;
+          if (raw === this.#lastStored[scope]) continue;
+          const ids = JSON.parse(raw ?? "null");
+          this.#orders[scope] = Array.isArray(ids) ? [...new Set(ids.filter((id) => typeof id === "string"))] : [];
+          this.#lastStored[scope] = raw;
+          changed = true;
+        } catch {
+        }
       }
+      if (changed) this.#notify();
     }
     #refresh = (event) => {
       if (event.storageArea !== this.#storage) return;
-      const changed = ["active", "archived"].filter((scope) => !event.key || event.key === this.#key + "." + scope);
-      if (!changed.length) return;
-      for (const scope of changed) this.#read(scope);
-      this.#notify();
+      const scopes = boardScopes.filter((scope) => !event.key || event.key === this.#key + "." + scope);
+      this.#syncFromStorage(scopes);
     };
     #notify() {
       this.#revision++;
@@ -33,7 +41,10 @@
     }
     getSnapshot = () => this.#revision;
     subscribe = (listener) => {
-      if (!this.#listeners.size) this.#events?.addEventListener("storage", this.#refresh);
+      if (!this.#listeners.size) {
+        this.#events?.addEventListener("storage", this.#refresh);
+        this.#syncFromStorage(boardScopes);
+      }
       this.#listeners.add(listener);
       return () => {
         this.#listeners.delete(listener);
@@ -51,18 +62,22 @@
     }
     /** Move to a visible slot. Hidden search results keep their slots. */
     move(cards, visibleIds, id, targetId) {
-      const from = visibleIds.indexOf(id);
-      const to = visibleIds.indexOf(targetId);
-      if (from < 0 || to < 0 || from === to || !cards.length) return false;
+      const sourceIndex = visibleIds.indexOf(id);
+      const targetIndex = visibleIds.indexOf(targetId);
+      if (sourceIndex < 0 || targetIndex < 0 || sourceIndex === targetIndex || !cards.length) return false;
       const reordered = [...visibleIds];
-      reordered.splice(from, 1);
-      reordered.splice(to, 0, id);
+      reordered.splice(sourceIndex, 1);
+      reordered.splice(targetIndex, 0, id);
       const visible = new Set(visibleIds);
-      let next = 0;
+      let nextVisible = 0;
       const scope = cards[0].status;
-      this.#orders[scope] = this.arrange(cards).map((card) => visible.has(card.id) ? reordered[next++] : card.id);
+      this.#orders[scope] = this.arrange(cards).map((card) => visible.has(card.id) ? reordered[nextVisible++] : card.id);
       try {
-        this.#storage?.setItem(this.#key + "." + scope, JSON.stringify(this.#orders[scope]));
+        if (this.#storage) {
+          const raw = JSON.stringify(this.#orders[scope]);
+          this.#storage.setItem(this.#key + "." + scope, raw);
+          this.#lastStored[scope] = raw;
+        }
       } catch {
       }
       this.#notify();
@@ -257,7 +272,31 @@
     return { useArrangement, DragHandle };
   }
 
+  // src/shared/protocol.js
+  var KINDS = ["idea", "reminder", "reference"];
+  var MAX_TITLE = 200;
+  var MAX_BODY = 4e3;
+  var MAX_MESSAGE = 4e3;
+  var MAX_THREAD_TITLE = 120;
+  var ROUTES = {
+    cards: "/api/cardbench/cards",
+    dispatch: "/api/cardbench/dispatch",
+    discuss: "/api/cardbench/discuss",
+    latestTurn: "/api/cardbench/latest-turn"
+  };
+
   // src/client/transport.js
+  function isTextRecord(record) {
+    return Number.isSafeInteger(record?.seq) && typeof record.text === "string";
+  }
+  function isTurnHistory(data) {
+    if (data?.ok !== true) return false;
+    if (data.state === "unbound") return true;
+    if (!Number.isSafeInteger(data.cursor) || data.cursor < -1) return false;
+    if (data.state === "empty") return true;
+    const turn = data.turn;
+    return data.state === "turn" && Number.isSafeInteger(turn?.number) && Number.isSafeInteger(turn.startSeq) && Array.isArray(turn.questions) && turn.questions.every(isTextRecord) && (turn.answer === null || isTextRecord(turn.answer)) && (turn.endReason === null || typeof turn.endReason === "string");
+  }
   function createTransport(tr) {
     async function api(path, options) {
       let response;
@@ -292,23 +331,42 @@
       if (error?.code === "stale_revision") return tr("errStale");
       return error?.message || tr("errGeneric");
     }
-    return { api, messageOf };
+    async function readLatestTurn(cardId, nodeId, signal) {
+      const query = new URLSearchParams({ cardId, nodeId });
+      const data = await api(ROUTES.latestTurn + "?" + query, { cache: "no-store", signal });
+      if (!isTurnHistory(data)) {
+        const error = new Error(tr("turnInvalid"));
+        error.code = "history_invalid";
+        throw error;
+      }
+      return data;
+    }
+    return { api, messageOf, readLatestTurn };
   }
 
-  // src/shared/protocol.js
-  var KINDS = ["idea", "reminder", "reference"];
-  var MAX_MESSAGE = 4e3;
-  var MAX_THREAD_TITLE = 120;
-  var ROUTES = {
-    cards: "/api/cardbench/cards",
-    dispatch: "/api/cardbench/dispatch",
-    discuss: "/api/cardbench/discuss",
-    latestTurn: "/api/cardbench/latest-turn"
-  };
+  // src/shared/text.js
+  function truncate(value, limit, { ellipsis = true } = {}) {
+    if (limit <= 0) return "";
+    if (value.length <= limit) return value;
+    const suffix = ellipsis ? "…" : "";
+    return value.slice(0, limit - suffix.length).replace(/[\uD800-\uDBFF]$/u, "") + suffix;
+  }
 
   // src/client/controller.js
+  function reconcileRead(records, initial, current) {
+    if (initial === current) return records;
+    const original = new Map(initial.map((record) => [record.id, record]));
+    const result = new Map(records.map((record) => [record.id, record]));
+    for (const record of current) {
+      const fromRead = result.get(record.id);
+      if (record !== original.get(record.id) && (!fromRead || record.rev > fromRead.rev)) {
+        result.set(record.id, record);
+      }
+    }
+    return [...result.values()];
+  }
   function createBoardController(React, tr, clientServices) {
-    const { api, messageOf } = createTransport(tr);
+    const { api, messageOf, readLatestTurn } = createTransport(tr);
     const viewKey = "dsh-cardbench.view.v1";
     function readView() {
       try {
@@ -376,7 +434,16 @@
     function useStore() {
       return React.useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
     }
+    let navigationVersion = 0;
+    function leavePage() {
+      navigationVersion++;
+    }
+    function isCurrentDetail(version, cardId) {
+      const currentCard = state.section === "tree" ? state.treeCardId : state.openCardId;
+      return version === navigationVersion && currentCard === cardId;
+    }
     function navigate(patch) {
+      navigationVersion++;
       set({ drawerError: null, ...patch });
       const { section, boardStatus, treeCardId } = state;
       try {
@@ -417,23 +484,31 @@
       if (findCard(card.id)?.rev > card.rev) return;
       set({ cards: sortCards([card, ...state.cards.filter((item) => item.id !== card.id)]) });
     }
+    let latestRead = 0;
     async function load() {
+      const request = ++latestRead;
+      const initial = state;
       set({ phase: "loading", error: null });
       try {
         const data = await api(ROUTES.cards, { cache: "no-store" });
+        if (request !== latestRead) return;
+        if (!Array.isArray(data?.cards) || data.threads !== void 0 && !Array.isArray(data.threads)) {
+          throw new Error(tr("errBoardFormat"));
+        }
         set({
           phase: "ready",
-          cards: sortCards(Array.isArray(data?.cards) ? data.cards : []),
-          threads: Array.isArray(data?.threads) ? data.threads : [],
-          kinds: Array.isArray(data?.kinds) && data.kinds.length > 0 ? data.kinds : KINDS.slice(),
-          error: null
+          cards: sortCards(reconcileRead(data.cards, initial.cards, state.cards)),
+          threads: reconcileRead(data.threads ?? [], initial.threads, state.threads),
+          kinds: Array.isArray(data?.kinds) && data.kinds.length > 0 ? data.kinds : KINDS.slice()
         });
       } catch (error) {
-        set({ phase: "error", error: messageOf(error) });
+        if (request === latestRead) set({ phase: "error", error: messageOf(error) });
       }
     }
+    let pendingWrites = 0;
     async function send(verb, payload, ifRev) {
-      set({ busy: true });
+      pendingWrites++;
+      if (pendingWrites === 1) set({ busy: true });
       try {
         const body = { verb, payload };
         if (ifRev !== void 0) body.ifRev = ifRev;
@@ -443,13 +518,14 @@
           body: JSON.stringify(body)
         });
       } finally {
-        set({ busy: false });
+        pendingWrites--;
+        if (pendingWrites === 0) set({ busy: false });
       }
     }
     function splitNote(text) {
       const lines = String(text ?? "").replace(/\r\n/g, "\n").split("\n");
-      const title = (lines.shift() ?? "").trim().slice(0, 200);
-      const body = lines.join("\n").replace(/^\n+/, "").slice(0, 4e3);
+      const title = truncate((lines.shift() ?? "").trim(), MAX_TITLE, { ellipsis: false });
+      const body = truncate(lines.join("\n").replace(/^\n+/, ""), MAX_BODY, { ellipsis: false });
       return { title, body };
     }
     const elements = { composer: null, board: null };
@@ -460,12 +536,18 @@
       }
     }
     async function createNote() {
-      const { title, body } = splitNote(state.composer);
-      if (title.length === 0) return;
+      const draft = state.composer;
+      const kind = state.composerKind;
+      const version = navigationVersion;
+      const focus = globalThis.document?.activeElement;
+      const { title, body } = splitNote(draft);
+      if (title.length === 0 || state.busy) return;
       try {
-        const data = await send("create", { title, body, kind: state.composerKind });
+        const data = await send("create", { title, body, kind });
         upsert(data.card);
+        if (state.composer !== draft || state.composerKind !== kind) return;
         set({ composer: "", error: null });
+        if (version !== navigationVersion || focus !== globalThis.document?.activeElement) return;
         try {
           if (elements.board) elements.board.scrollTop = 0;
         } catch {
@@ -506,6 +588,7 @@
       return sessionsByCard.get(cardId) ?? emptyThreads;
     }
     function openCard(cardId) {
+      navigationVersion++;
       set({
         openCardId: cardId,
         drawerEditing: false,
@@ -520,6 +603,7 @@
       });
     }
     function closeDrawer() {
+      navigationVersion++;
       set({ openCardId: null, drawerEditing: false, drawerDraft: "", drawerError: null });
     }
     function beginDrawerEdit(card) {
@@ -535,15 +619,20 @@ ${card.body}` : card.title,
       set({ drawerEditing: false, drawerDraft: "", drawerError: null });
     }
     async function saveDrawerEdit(card) {
-      const { title, body } = splitNote(state.drawerDraft);
-      if (title.length === 0) return;
+      const draft = state.drawerDraft;
+      const kind = state.drawerKind;
+      const version = navigationVersion;
+      const { title, body } = splitNote(draft);
+      if (title.length === 0 || state.busy) return;
       try {
-        const data = await send("update", { id: card.id, title, body, kind: state.drawerKind }, card.rev);
+        const data = await send("update", { id: card.id, title, body, kind }, card.rev);
         upsert(data.card);
-        if (state.openCardId === card.id) set({ drawerEditing: false, drawerDraft: "", drawerError: null });
+        if (isCurrentDetail(version, card.id) && state.drawerDraft === draft && state.drawerKind === kind) {
+          set({ drawerEditing: false, drawerDraft: "", drawerError: null });
+        }
       } catch (error) {
         if (error?.code === "stale_revision" && error.data?.card) upsert(error.data.card);
-        if (state.openCardId === card.id) set({ drawerError: messageOf(error) });
+        if (isCurrentDetail(version, card.id) && state.drawerEditing) set({ drawerError: messageOf(error) });
       }
     }
     function setThread(thread) {
@@ -558,16 +647,6 @@ ${card.body}` : card.title,
     function applyBinding(data) {
       if (data?.card) upsert(data.card);
       if (data?.thread) setThread(data.thread);
-    }
-    async function readLatestTurn(cardId, nodeId, signal) {
-      const query = new URLSearchParams({ cardId, nodeId });
-      const result = await api(ROUTES.latestTurn + "?" + query, { cache: "no-store", signal });
-      if (!result?.ok || !["turn", "empty", "unbound"].includes(result.state)) {
-        const error = new Error(tr("errGeneric"));
-        error.code = "history_invalid";
-        throw error;
-      }
-      return result;
     }
     async function chatWithNode(cardId, nodeId, message, isCurrent = () => true) {
       let data;
@@ -589,23 +668,22 @@ ${card.body}` : card.title,
       }
       return data;
     }
-    async function archiveThread(thread) {
-      try {
-        const data = await send("archiveThread", { id: thread.id }, thread.rev);
-        setThread(data.thread);
-        showToast(tr("toastThreadArchived"), tr("undo"), () => restoreThread(data.thread));
-      } catch (error) {
-        if (error?.code === "stale_revision" && error.data?.thread) setThread(error.data.thread);
-        set({ drawerError: messageOf(error) });
-      }
+    function reportThreadError(error, thread, version) {
+      if (error?.code === "stale_revision" && error.data?.thread) setThread(error.data.thread);
+      if (isCurrentDetail(version, thread.cardId)) set({ drawerError: messageOf(error) });
+      else showToast(messageOf(error), null, null);
     }
-    async function restoreThread(thread) {
+    async function changeThreadStatus(thread, verb) {
+      const version = navigationVersion;
+      if (isCurrentDetail(version, thread.cardId) && state.drawerError) set({ drawerError: null });
       try {
-        const data = await send("restoreThread", { id: thread.id }, thread.rev);
+        const data = await send(verb, { id: thread.id }, thread.rev);
         setThread(data.thread);
+        if (verb === "archiveThread") {
+          showToast(tr("toastThreadArchived"), tr("undo"), () => changeThreadStatus(data.thread, "restoreThread"));
+        }
       } catch (error) {
-        if (error?.code === "stale_revision" && error.data?.thread) setThread(error.data.thread);
-        set({ drawerError: messageOf(error) });
+        reportThreadError(error, thread, version);
       }
     }
     function startFork(thread) {
@@ -621,15 +699,18 @@ ${card.body}` : card.title,
       set({ renamingThreadId: null, renameDraft: "" });
     }
     async function saveRename(thread) {
-      const title = state.renameDraft.trim();
-      if (title.length === 0) return;
+      const draft = state.renameDraft;
+      const title = draft.trim();
+      const version = navigationVersion;
+      if (title.length === 0 || state.busy || state.renamingThreadId !== thread.id) return;
       try {
         const data = await send("renameThread", { id: thread.id, title }, thread.rev);
         setThread(data.thread);
-        set({ renamingThreadId: null, renameDraft: "" });
+        if (isCurrentDetail(version, thread.cardId) && state.renamingThreadId === thread.id && state.renameDraft === draft) {
+          cancelRename();
+        }
       } catch (error) {
-        if (error?.code === "stale_revision" && error.data?.thread) setThread(error.data.thread);
-        set({ drawerError: messageOf(error) });
+        reportThreadError(error, thread, version);
       }
     }
     function openSession(sessionId) {
@@ -647,6 +728,7 @@ ${card.body}` : card.title,
       }
     }
     async function openProject(card) {
+      const version = navigationVersion;
       const workspaces = clientServices.workspaces;
       const ui = clientServices.uiWorkspace;
       if (!workspaces || !ui) {
@@ -656,27 +738,30 @@ ${card.body}` : card.title,
       if (!card.projectPath) return;
       try {
         const view = await workspaces.create({ path: card.projectPath });
-        ui.openWorkspace(view.workspaceId);
+        if (isCurrentDetail(version, card.id)) ui.openWorkspace(view.workspaceId);
       } catch (error) {
-        set({ drawerError: String(error?.message ?? error) });
+        if (isCurrentDetail(version, card.id)) set({ drawerError: String(error?.message ?? error) });
       }
     }
     async function submitDiscussion() {
       const card = findCard(state.openCardId);
-      const message = state.discussDraft.trim();
+      const draft = state.discussDraft;
+      const message = draft.trim();
+      const version = navigationVersion;
+      const sourceThreadId = state.forkThreadId;
       if (!card || card.status !== "active" || card.pendingAction || message.length === 0 || state.discussBusy) return;
-      const forking = state.discussMode === "fork" && state.forkThreadId !== null;
+      const forking = state.discussMode === "fork" && sourceThreadId !== null;
       set({ discussBusy: true, drawerError: null });
       try {
         const payload = { cardId: card.id, message };
-        if (forking) payload.sourceThreadId = state.forkThreadId;
+        if (forking) payload.sourceThreadId = sourceThreadId;
         const data = await api(ROUTES.discuss, {
           method: "POST",
           headers: { "content-type": "application/json" },
           body: JSON.stringify(payload)
         });
         applyBinding(data);
-        if (state.openCardId === card.id) {
+        if (isCurrentDetail(version, card.id) && state.discussDraft === draft && state.forkThreadId === sourceThreadId) {
           set({ discussDraft: "", discussMode: "new", forkThreadId: null });
           openSession(data.sessionId);
         } else {
@@ -684,7 +769,7 @@ ${card.body}` : card.title,
         }
       } catch (error) {
         applyBinding(error.data);
-        if (state.openCardId === card.id) set({ drawerError: messageOf(error) });
+        if (isCurrentDetail(version, card.id)) set({ drawerError: messageOf(error) });
         else showToast(messageOf(error), null, null);
         if (error?.data?.sessionId) {
           const sessionId = error.data.sessionId;
@@ -698,13 +783,14 @@ ${card.body}` : card.title,
     }
     async function changeNoteStatus(card, action) {
       if (state.busy || state.discussBusy) return;
+      const version = navigationVersion;
       const noteErrors = { ...state.noteErrors };
       delete noteErrors[card.id];
       set({ noteErrors });
       try {
         const data = await send(action, { id: card.id }, card.rev);
         upsert(data.card);
-        if (state.openCardId === card.id) closeDrawer();
+        if (state.openCardId === card.id && state.boardStatus !== findCard(card.id).status) closeDrawer();
         if (action === "archive") {
           showToast(tr("toastArchived"), tr("undo"), () => changeNoteStatus(data.card, "restore"));
         } else {
@@ -719,10 +805,7 @@ ${card.body}` : card.title,
           return `${thread.title || thread.sessionId} — ${reason}`;
         }).join("\n");
         const message = error?.code === "session_sync_failed" ? [tr("syncFailed"), detail || messageOf(error)].join("\n") : messageOf(error);
-        if (state.boardStatus !== current.status) {
-          closeDrawer();
-          changeBoardStatus(current.status);
-        }
+        if (version === navigationVersion && state.boardStatus !== current.status) changeBoardStatus(current.status);
         set({ noteErrors: { ...state.noteErrors, [card.id]: message } });
       }
     }
@@ -731,6 +814,7 @@ ${card.body}` : card.title,
       changeBoardStatus,
       showBoard,
       openIdeaTree,
+      leavePage,
       createIdeaNode,
       chatWithNode,
       readLatestTurn,
@@ -748,8 +832,8 @@ ${card.body}` : card.title,
       beginDrawerEdit,
       cancelDrawerEdit,
       saveDrawerEdit,
-      archiveThread,
-      restoreThread,
+      archiveThread: (thread) => changeThreadStatus(thread, "archiveThread"),
+      restoreThread: (thread) => changeThreadStatus(thread, "restoreThread"),
       startFork,
       cancelFork,
       startRename,
@@ -771,27 +855,29 @@ ${card.body}` : card.title,
     register(type, component) {
       if (typeof type !== "string" || !type || typeof component !== "function") throw new TypeError("Expected a block type and component");
       if (this.#components.has(type)) throw new Error("Block renderer already registered: " + type);
-      this.#components.set(type, component);
+      const registration = { component };
+      this.#components.set(type, registration);
       return () => {
-        if (this.#components.get(type) === component) this.#components.delete(type);
+        if (this.#components.get(type) === registration) this.#components.delete(type);
       };
     }
     get(type) {
-      return this.#components.get(type);
+      return this.#components.get(type)?.component;
     }
   };
   function readNoteBlocks(body) {
     const blocks = [];
-    const fences = /^```([\w.+#-]*)[^\S\r\n]*\r?\n([\s\S]*?)^```[^\S\r\n]*(?=\r?$)/gm;
-    let start = 0;
+    const fences = /^```(?<language>[\w.+#-]*)[^\S\r\n]*\r?\n(?<code>[\s\S]*?)^```[^\S\r\n]*(?=\r?$)/gm;
+    let textStart = 0;
     for (const match of body.matchAll(fences)) {
-      if (match.index > start) blocks.push({ type: "text", text: body.slice(start, match.index) });
-      blocks.push({ type: "code", language: match[1], text: match[2].replace(/\r?\n$/, "") });
-      start = match.index + match[0].length;
-      if (body.slice(start, start + 2) === "\r\n") start += 2;
-      else if (body[start] === "\n") start++;
+      if (match.index > textStart) blocks.push({ type: "text", text: body.slice(textStart, match.index) });
+      const { language, code } = match.groups;
+      blocks.push({ type: "code", language, text: code.replace(/\r?\n$/, "") });
+      textStart = match.index + match[0].length;
+      if (body.startsWith("\r\n", textStart)) textStart += 2;
+      else if (body[textStart] === "\n") textStart++;
     }
-    if (start < body.length) blocks.push({ type: "text", text: body.slice(start) });
+    if (textStart < body.length) blocks.push({ type: "text", text: body.slice(textStart) });
     return blocks;
   }
   function createContentView(React, { read = readNoteBlocks, registry = new BlockRenderers() } = {}) {
@@ -1094,7 +1180,7 @@ ${card.body}` : card.title,
               }
             }
           }),
-          h("button", { type: "button", className: "cb-icon-btn", onClick: () => void saveRename(thread) }, tr("save")),
+          h("button", { type: "button", className: "cb-icon-btn", disabled: s.busy, onClick: () => void saveRename(thread) }, tr("save")),
           h("button", { type: "button", className: "cb-icon-btn", onClick: cancelRename }, tr("cancel"))
         );
       }
@@ -1347,6 +1433,7 @@ ${card.body}` : card.title,
       const searchRef = React.useRef(null);
       React.useEffect(() => {
         if (getSnapshot().phase === "idle") void load();
+        return controller.leavePage;
       }, []);
       React.useEffect(() => {
         function onKeyDown(event) {
@@ -1561,16 +1648,6 @@ ${kindLabel(card.kind)}`.toLowerCase().includes(query));
     ["max-tokens", "turnMaxTokens"],
     ["forked", "turnForked"]
   ]);
-  function isRecord(record) {
-    return Number.isSafeInteger(record?.seq) && typeof record.text === "string";
-  }
-  function isHistory(data) {
-    if (data?.state === "unbound") return true;
-    if (!Number.isSafeInteger(data?.cursor) || data.cursor < -1) return false;
-    if (data.state === "empty") return true;
-    const turn = data?.turn;
-    return data?.state === "turn" && Number.isSafeInteger(turn?.number) && Number.isSafeInteger(turn.startSeq) && Array.isArray(turn.questions) && turn.questions.every(isRecord) && (turn.answer === null || isRecord(turn.answer)) && (turn.endReason === null || typeof turn.endReason === "string");
-  }
   function createTurnHistoryView({ React, tr, controller }) {
     const h = React.createElement;
     function endStatus(reason) {
@@ -1643,7 +1720,7 @@ ${kindLabel(card.kind)}`.toLowerCase().includes(query));
         try {
           const data = await controller.readLatestTurn(cardId, nodeId, request.signal);
           if (request.signal.aborted) return;
-          setView(isHistory(data) ? { phase: "ready", data } : { phase: "error", message: tr("turnInvalid") });
+          setView({ phase: "ready", data });
         } catch (error) {
           if (!request.signal.aborted) setView({ phase: "error", message: readError(error) });
         }
@@ -2275,6 +2352,7 @@ ${kindLabel(card.kind)}`.toLowerCase().includes(query));
       errStorage: "白板存储不可用：数据文件可能损坏，已停止写入",
       errStale: "这张便签刚被别处改过，已换成最新版本，请再操作一次",
       errGeneric: "操作失败",
+      errBoardFormat: "收到的白板数据不完整，请重试。",
       justNow: "刚刚",
       minutesAgo: "{n} 分钟前",
       hoursAgo: "{n} 小时前",
@@ -2410,6 +2488,7 @@ ${kindLabel(card.kind)}`.toLowerCase().includes(query));
       errStorage: "Board storage is unavailable; writes are stopped until the data file is repaired",
       errStale: "This note changed elsewhere; the latest version is shown, try again",
       errGeneric: "Action failed",
+      errBoardFormat: "The board data was incomplete. Please retry.",
       justNow: "just now",
       minutesAgo: "{n} min ago",
       hoursAgo: "{n} h ago",

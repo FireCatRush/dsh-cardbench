@@ -3,18 +3,13 @@ import os from 'node:os'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { ERRORS } from '../shared/protocol.js'
+import { truncate } from '../shared/text.js'
 import { BoardError, invalid } from './errors.js'
 import { normalizeMessage, requireId } from './records.js'
 import { nodeLineage, writableCard } from './tree.js'
 
 const CONTEXT_BODY_LIMIT = 1500
 const CONTEXT_PATH_LIMIT = 1500
-
-function truncate(value, limit) {
-  if (value.length <= limit) return value
-  // slice counts UTF-16 units. Avoid leaving half of a supplementary character.
-  return value.slice(0, limit - 1).replace(/[\uD800-\uDBFF]$/u, '') + '…'
-}
 
 function formatIdeaPath(titles) {
   const separator = ' → '
@@ -89,9 +84,7 @@ async function ensureProjectDir(card) {
 
 /** Compose the first-message context block for a discussion. */
 function buildDiscussionPrompt(card, message, pathTitles) {
-  const body = card.body.length > CONTEXT_BODY_LIMIT
-    ? `${card.body.slice(0, CONTEXT_BODY_LIMIT)}…`
-    : card.body
+  const body = truncate(card.body, CONTEXT_BODY_LIMIT)
   return [
     '【白板卡片】',
     `标题：${card.title}`,

@@ -1,10 +1,25 @@
 import { createTransport } from './transport.js'
-import { KINDS as KIND_ORDER, ROUTES as API } from '../shared/protocol.js'
+import { KINDS as KIND_ORDER, MAX_BODY, MAX_TITLE, ROUTES as API } from '../shared/protocol.js'
+import { truncate } from '../shared/text.js'
+
+/** Keep local writes confirmed after a board read began, unless the read has a newer revision. */
+function reconcileRead(records, initial, current) {
+  if (initial === current) return records
+  const original = new Map(initial.map(record => [record.id, record]))
+  const result = new Map(records.map(record => [record.id, record]))
+  for (const record of current) {
+    const fromRead = result.get(record.id)
+    if (record !== original.get(record.id) && (!fromRead || record.rev > fromRead.rev)) {
+      result.set(record.id, record)
+    }
+  }
+  return [...result.values()]
+}
 
 /** Own the panel state and transport for one loaded DSH client. */
 export function createBoardController(React, tr, clientServices) {
 
-  const { api, messageOf } = createTransport(tr)
+  const { api, messageOf, readLatestTurn } = createTransport(tr)
 
   // ---------------------------------------------------------------- store
   const viewKey = 'dsh-cardbench.view.v1'
@@ -81,7 +96,19 @@ export function createBoardController(React, tr, clientServices) {
     return React.useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
   }
 
+  let navigationVersion = 0
+  // The host unmounts the panel on navigation but keeps this controller and its drafts.
+  function leavePage() {
+    navigationVersion++
+  }
+
+  function isCurrentDetail(version, cardId) {
+    const currentCard = state.section === 'tree' ? state.treeCardId : state.openCardId
+    return version === navigationVersion && currentCard === cardId
+  }
+
   function navigate(patch) {
+    navigationVersion++
     set({ drawerError: null, ...patch })
     const { section, boardStatus, treeCardId } = state
     try {
@@ -130,24 +157,32 @@ export function createBoardController(React, tr, clientServices) {
     set({ cards: sortCards([card, ...state.cards.filter((item) => item.id !== card.id)]) })
   }
 
+  let latestRead = 0
   async function load() {
+    const request = ++latestRead
+    const initial = state
     set({ phase: 'loading', error: null })
     try {
       const data = await api(API.cards, { cache: 'no-store' })
+      if (request !== latestRead) return
+      if (!Array.isArray(data?.cards) || (data.threads !== undefined && !Array.isArray(data.threads))) {
+        throw new Error(tr('errBoardFormat'))
+      }
       set({
         phase: 'ready',
-        cards: sortCards(Array.isArray(data?.cards) ? data.cards : []),
-        threads: Array.isArray(data?.threads) ? data.threads : [],
+        cards: sortCards(reconcileRead(data.cards, initial.cards, state.cards)),
+        threads: reconcileRead(data.threads ?? [], initial.threads, state.threads),
         kinds: Array.isArray(data?.kinds) && data.kinds.length > 0 ? data.kinds : KIND_ORDER.slice(),
-        error: null,
       })
     } catch (error) {
-      set({ phase: 'error', error: messageOf(error) })
+      if (request === latestRead) set({ phase: 'error', error: messageOf(error) })
     }
   }
 
+  let pendingWrites = 0
   async function send(verb, payload, ifRev) {
-    set({ busy: true })
+    pendingWrites++
+    if (pendingWrites === 1) set({ busy: true })
     try {
       const body = { verb, payload }
       if (ifRev !== undefined) body.ifRev = ifRev
@@ -157,7 +192,8 @@ export function createBoardController(React, tr, clientServices) {
         body: JSON.stringify(body),
       })
     } finally {
-      set({ busy: false })
+      pendingWrites--
+      if (pendingWrites === 0) set({ busy: false })
     }
   }
 
@@ -165,8 +201,8 @@ export function createBoardController(React, tr, clientServices) {
   /** First line is the title; the rest is the body — one box, one gesture. */
   function splitNote(text) {
     const lines = String(text ?? '').replace(/\r\n/g, '\n').split('\n')
-    const title = (lines.shift() ?? '').trim().slice(0, 200)
-    const body = lines.join('\n').replace(/^\n+/, '').slice(0, 4000)
+    const title = truncate((lines.shift() ?? '').trim(), MAX_TITLE, { ellipsis: false })
+    const body = truncate(lines.join('\n').replace(/^\n+/, ''), MAX_BODY, { ellipsis: false })
     return { title, body }
   }
 
@@ -180,12 +216,18 @@ export function createBoardController(React, tr, clientServices) {
   }
 
   async function createNote() {
-    const { title, body } = splitNote(state.composer)
-    if (title.length === 0) return
+    const draft = state.composer
+    const kind = state.composerKind
+    const version = navigationVersion
+    const focus = globalThis.document?.activeElement
+    const { title, body } = splitNote(draft)
+    if (title.length === 0 || state.busy) return
     try {
-      const data = await send('create', { title, body, kind: state.composerKind })
+      const data = await send('create', { title, body, kind })
       upsert(data.card)
+      if (state.composer !== draft || state.composerKind !== kind) return
       set({ composer: '', error: null })
+      if (version !== navigationVersion || focus !== globalThis.document?.activeElement) return
       try {
         if (elements.board) elements.board.scrollTop = 0
       } catch {
@@ -231,6 +273,7 @@ export function createBoardController(React, tr, clientServices) {
   }
 
   function openCard(cardId) {
+    navigationVersion++
     set({
       openCardId: cardId,
       drawerEditing: false,
@@ -246,6 +289,7 @@ export function createBoardController(React, tr, clientServices) {
   }
 
   function closeDrawer() {
+    navigationVersion++
     set({ openCardId: null, drawerEditing: false, drawerDraft: '', drawerError: null })
   }
 
@@ -263,15 +307,20 @@ export function createBoardController(React, tr, clientServices) {
   }
 
   async function saveDrawerEdit(card) {
-    const { title, body } = splitNote(state.drawerDraft)
-    if (title.length === 0) return
+    const draft = state.drawerDraft
+    const kind = state.drawerKind
+    const version = navigationVersion
+    const { title, body } = splitNote(draft)
+    if (title.length === 0 || state.busy) return
     try {
-      const data = await send('update', { id: card.id, title, body, kind: state.drawerKind }, card.rev)
+      const data = await send('update', { id: card.id, title, body, kind }, card.rev)
       upsert(data.card)
-      if (state.openCardId === card.id) set({ drawerEditing: false, drawerDraft: '', drawerError: null })
+      if (isCurrentDetail(version, card.id) && state.drawerDraft === draft && state.drawerKind === kind) {
+        set({ drawerEditing: false, drawerDraft: '', drawerError: null })
+      }
     } catch (error) {
       if (error?.code === 'stale_revision' && error.data?.card) upsert(error.data.card)
-      if (state.openCardId === card.id) set({ drawerError: messageOf(error) })
+      if (isCurrentDetail(version, card.id) && state.drawerEditing) set({ drawerError: messageOf(error) })
     }
   }
 
@@ -289,17 +338,6 @@ export function createBoardController(React, tr, clientServices) {
   function applyBinding(data) {
     if (data?.card) upsert(data.card)
     if (data?.thread) setThread(data.thread)
-  }
-
-  async function readLatestTurn(cardId, nodeId, signal) {
-    const query = new URLSearchParams({ cardId, nodeId })
-    const result = await api(API.latestTurn + '?' + query, { cache: 'no-store', signal })
-    if (!result?.ok || !['turn', 'empty', 'unbound'].includes(result.state)) {
-      const error = new Error(tr('errGeneric'))
-      error.code = 'history_invalid'
-      throw error
-    }
-    return result
   }
 
   async function chatWithNode(cardId, nodeId, message, isCurrent = () => true) {
@@ -324,24 +362,23 @@ export function createBoardController(React, tr, clientServices) {
     return data
   }
 
-  async function archiveThread(thread) {
-    try {
-      const data = await send('archiveThread', { id: thread.id }, thread.rev)
-      setThread(data.thread)
-      showToast(tr('toastThreadArchived'), tr('undo'), () => restoreThread(data.thread))
-    } catch (error) {
-      if (error?.code === 'stale_revision' && error.data?.thread) setThread(error.data.thread)
-      set({ drawerError: messageOf(error) })
-    }
+  function reportThreadError(error, thread, version) {
+    if (error?.code === 'stale_revision' && error.data?.thread) setThread(error.data.thread)
+    if (isCurrentDetail(version, thread.cardId)) set({ drawerError: messageOf(error) })
+    else showToast(messageOf(error), null, null)
   }
 
-  async function restoreThread(thread) {
+  async function changeThreadStatus(thread, verb) {
+    const version = navigationVersion
+    if (isCurrentDetail(version, thread.cardId) && state.drawerError) set({ drawerError: null })
     try {
-      const data = await send('restoreThread', { id: thread.id }, thread.rev)
+      const data = await send(verb, { id: thread.id }, thread.rev)
       setThread(data.thread)
+      if (verb === 'archiveThread') {
+        showToast(tr('toastThreadArchived'), tr('undo'), () => changeThreadStatus(data.thread, 'restoreThread'))
+      }
     } catch (error) {
-      if (error?.code === 'stale_revision' && error.data?.thread) setThread(error.data.thread)
-      set({ drawerError: messageOf(error) })
+      reportThreadError(error, thread, version)
     }
   }
 
@@ -362,15 +399,18 @@ export function createBoardController(React, tr, clientServices) {
   }
 
   async function saveRename(thread) {
-    const title = state.renameDraft.trim()
-    if (title.length === 0) return
+    const draft = state.renameDraft
+    const title = draft.trim()
+    const version = navigationVersion
+    if (title.length === 0 || state.busy || state.renamingThreadId !== thread.id) return
     try {
       const data = await send('renameThread', { id: thread.id, title }, thread.rev)
       setThread(data.thread)
-      set({ renamingThreadId: null, renameDraft: '' })
+      if (isCurrentDetail(version, thread.cardId) && state.renamingThreadId === thread.id && state.renameDraft === draft) {
+        cancelRename()
+      }
     } catch (error) {
-      if (error?.code === 'stale_revision' && error.data?.thread) setThread(error.data.thread)
-      set({ drawerError: messageOf(error) })
+      reportThreadError(error, thread, version)
     }
   }
 
@@ -390,6 +430,7 @@ export function createBoardController(React, tr, clientServices) {
   }
 
   async function openProject(card) {
+    const version = navigationVersion
     const workspaces = clientServices.workspaces
     const ui = clientServices.uiWorkspace
     if (!workspaces || !ui) {
@@ -399,28 +440,31 @@ export function createBoardController(React, tr, clientServices) {
     if (!card.projectPath) return
     try {
       const view = await workspaces.create({ path: card.projectPath })
-      ui.openWorkspace(view.workspaceId)
+      if (isCurrentDetail(version, card.id)) ui.openWorkspace(view.workspaceId)
     } catch (error) {
-      set({ drawerError: String(error?.message ?? error) })
+      if (isCurrentDetail(version, card.id)) set({ drawerError: String(error?.message ?? error) })
     }
   }
 
   async function submitDiscussion() {
     const card = findCard(state.openCardId)
-    const message = state.discussDraft.trim()
+    const draft = state.discussDraft
+    const message = draft.trim()
+    const version = navigationVersion
+    const sourceThreadId = state.forkThreadId
     if (!card || card.status !== 'active' || card.pendingAction || message.length === 0 || state.discussBusy) return
-    const forking = state.discussMode === 'fork' && state.forkThreadId !== null
+    const forking = state.discussMode === 'fork' && sourceThreadId !== null
     set({ discussBusy: true, drawerError: null })
     try {
       const payload = { cardId: card.id, message }
-      if (forking) payload.sourceThreadId = state.forkThreadId
+      if (forking) payload.sourceThreadId = sourceThreadId
       const data = await api(API.discuss, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(payload),
       })
       applyBinding(data)
-      if (state.openCardId === card.id) {
+      if (isCurrentDetail(version, card.id) && state.discussDraft === draft && state.forkThreadId === sourceThreadId) {
         set({ discussDraft: '', discussMode: 'new', forkThreadId: null })
         openSession(data.sessionId)
       } else {
@@ -428,7 +472,7 @@ export function createBoardController(React, tr, clientServices) {
       }
     } catch (error) {
       applyBinding(error.data)
-      if (state.openCardId === card.id) set({ drawerError: messageOf(error) })
+      if (isCurrentDetail(version, card.id)) set({ drawerError: messageOf(error) })
       else showToast(messageOf(error), null, null)
       if (error?.data?.sessionId) {
         const sessionId = error.data.sessionId
@@ -443,13 +487,14 @@ export function createBoardController(React, tr, clientServices) {
 
   async function changeNoteStatus(card, action) {
     if (state.busy || state.discussBusy) return
+    const version = navigationVersion
     const noteErrors = { ...state.noteErrors }
     delete noteErrors[card.id]
     set({ noteErrors })
     try {
       const data = await send(action, { id: card.id }, card.rev)
       upsert(data.card)
-      if (state.openCardId === card.id) closeDrawer()
+      if (state.openCardId === card.id && state.boardStatus !== findCard(card.id).status) closeDrawer()
       if (action === 'archive') {
         showToast(tr('toastArchived'), tr('undo'), () => changeNoteStatus(data.card, 'restore'))
       } else {
@@ -469,19 +514,18 @@ export function createBoardController(React, tr, clientServices) {
         ? [tr('syncFailed'), detail || messageOf(error)].join('\n')
         : messageOf(error)
       // Undo can fail while the archived note is outside the current view.
-      if (state.boardStatus !== current.status) {
-        closeDrawer()
-        changeBoardStatus(current.status)
-      }
+      if (version === navigationVersion && state.boardStatus !== current.status) changeBoardStatus(current.status)
       set({ noteErrors: { ...state.noteErrors, [card.id]: message } })
     }
   }
   return {
-    changeView, changeBoardStatus, showBoard, openIdeaTree,
+    changeView, changeBoardStatus, showBoard, openIdeaTree, leavePage,
     createIdeaNode, chatWithNode, readLatestTurn, getNodesFor, getSnapshot, set, useStore, load,
     splitNote, focusComposer, createNote, findCard, openCard,
-    closeDrawer, beginDrawerEdit, cancelDrawerEdit, saveDrawerEdit, archiveThread,
-    restoreThread, startFork, cancelFork, startRename, cancelRename,
+    closeDrawer, beginDrawerEdit, cancelDrawerEdit, saveDrawerEdit,
+    archiveThread: thread => changeThreadStatus(thread, 'archiveThread'),
+    restoreThread: thread => changeThreadStatus(thread, 'restoreThread'),
+    startFork, cancelFork, startRename, cancelRename,
     saveRename, openSession, openProject, submitDiscussion, changeNoteStatus,
     elements, KIND_ORDER, getThreadsFor,
   }

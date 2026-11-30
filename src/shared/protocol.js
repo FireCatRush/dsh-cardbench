@@ -5,7 +5,7 @@
  * parts used by the board so the DSH browser loader only needs React.
  */
 
-/** Sticky-note kinds. `kind` is the extension point for later note types. */
+/** Card kinds accepted by the Host and available in the composer. */
 export const KINDS = ['idea', 'reminder', 'reference']
 
 /** Lifecycle of a note: sticky notes are archived, never hard-deleted in v0. */
@@ -14,7 +14,7 @@ export const STATUSES = ['active', 'archived']
 /** Write verbs accepted by `dispatch`. */
 export const VERBS = ['create', 'update', 'createNode', 'archive', 'restore', 'archiveThread', 'restoreThread', 'renameThread']
 
-/** Record limits (code points, enforced on both ends). */
+/** Maximum text lengths in UTF-16 code units (JavaScript String.length). */
 export const MAX_TITLE = 200
 export const MAX_BODY = 4000
 export const MAX_MESSAGE = 4000
@@ -42,7 +42,7 @@ export const DOMAIN = {
   threads: 'threads',
 }
 
-/** Legacy discussions, idea-tree nodes, and explicitly opened card-root sessions. */
+/** Discussion records, idea nodes with optional sessions, and the card's own root session. */
 export const THREAD_KINDS = ['discussion', 'idea', 'root']
 
 /** HTTP paths; `connection.fetch.register` requires the full `/api/` prefix (P04). */
