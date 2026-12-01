@@ -6,9 +6,9 @@ Cardbench 把想法、参考资料和 Agent 讨论放进 DeepSeek Harness（DSH�
 
 ## 安装
 
-桌面版和 Web 版都从各自的插件页安装。当前版本 **Cardbench 0.0.7**，需要 DSH `>=0.2.2-rc.5 <0.3.0-0`。
+桌面版和 Web 版都从各自的插件页安装。下面的下载固定在已验证的提交 `9240bdd`，安装后 DSH 插件页显示的包版本为 `0.0.7`。需要 DSH `>=0.2.2-rc.5 <0.3.0-0`。
 
-1. 下载并解压到准备长期保留的目录，找到含有 `package.json` 和 `src` 的那一层文件夹。[下载 v0.0.7（ZIP）](https://github.com/FireCatRush/dsh-cardbench/archive/refs/tags/v0.0.7.zip)
+1. 下载并解压到准备长期保留的目录，找到含有 `package.json` 和 `src` 的那一层文件夹。[下载提交 9240bdd 的源码包（ZIP）](https://github.com/FireCatRush/dsh-cardbench/archive/9240bdd245e0ffde398032186df846bdb7c66f86.zip)
 2. 在要使用的 DSH 窗口打开「插件 → 添加插件 → 安装第三方插件」，在「包名或地址」填入这个文件夹的**绝对路径**，点击安装。DSH 会链接到该目录。
 3. 按宿主提示启用插件，在插件页确认 Cardbench 的版本和运行状态，再从左栏打开「白板」。
 
@@ -36,7 +36,7 @@ Cardbench 把想法、参考资料和 Agent 讨论放进 DeepSeek Harness（DSH�
 
 ## 更新与卸载
 
-**更新**　下载新版并解压到带新版本号的目录。在原来的 DSH 窗口，按安装步骤添加新目录。使用 `.tgz` 安装的用户可在原配置中添加带新版本号的包。刷新插件列表，核对 Cardbench 详情中的版本。如果宿主提示重启，等当前任务结束后再操作。
+**更新**　从上面的下载入口取得更新后的源码包，解压时保留含提交哈希的文件夹名。在原来的 DSH 窗口，按安装步骤添加新目录。使用 `.tgz` 安装的用户可在原配置中添加带新版本号的包。刷新插件列表，核对 Cardbench 详情中的包版本。如果宿主提示重启，等当前任务结束后再操作。
 
 **卸载**　在这个 DSH 窗口的「插件」已安装列表中选择 Cardbench 并卸载。卸载保留卡片、原生会话和项目文件。以后装回同一 DSH 数据目录，可以继续使用原白板。
 
@@ -44,7 +44,7 @@ Cardbench 把想法、参考资料和 Agent 讨论放进 DeepSeek Harness（DSH�
 
 ```powershell
 # 从解压目录安装或更新（替换为本机实际路径）
-dsh plugin --profile desktop add "D:\Plugins\dsh-cardbench-0.0.7"
+dsh plugin --profile desktop add "D:\Plugins\dsh-cardbench-9240bdd245e0ffde398032186df846bdb7c66f86"
 
 # 查看已安装版本
 dsh plugin --profile desktop list --depth 0 --json
