@@ -11,3 +11,7 @@
 *.zip binary
 *.tgz binary
 *.zst binary
+
+# Keep the upstream UX skill as a vendored development tool.
+.agent/skills/ui-ux-pro-max/** linguist-vendored
+.agent/skills/ui-ux-pro-max/scripts/design_system.py whitespace=-blank-at-eol

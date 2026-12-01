@@ -2,6 +2,16 @@
 
 在 [entry.js](entry.js) 及其导入的 JS、CSS 模块中改源码。运行 `npm run build` 生成 DSH 加载的 `client.js`。具体页面交互见 [views](views/AGENTS.md)。
 
+## 界面设计参考
+
+调整白板布局、层级、拖动反馈或键盘交互时，按需读 [UI/UX Pro Max](../../.agent/skills/ui-ux-pro-max/SKILL.md)。从仓库根目录运行以下命令可查找焦点管理建议。将建议应用到现有 DSH 控件、宿主主题和 React 视图中。
+
+```sh
+python .agent/skills/ui-ux-pro-max/scripts/search.py "keyboard focus" --domain ux -n 3
+```
+
+项目内的 skill 保留了上次白板改版使用的脚本、数据和参考文档。更新时核对[固定的上游提交](https://github.com/nextlevelbuilder/ui-ux-pro-max-skill/tree/8dcc92c1970fa40d204dcdcce42bda9862371501/.claude/skills/ui-ux-pro-max)与[许可证](../../.agent/skills/ui-ux-pro-max/LICENSE)。
+
 ## 装配和导航
 
 - DSH 模块加载器调用 `factory(require)`，factory 必须直接 `return { inject, apply }`，运行时只向宿主 `require('react')`。使用 `module.exports` 会导致白板入口消失。
