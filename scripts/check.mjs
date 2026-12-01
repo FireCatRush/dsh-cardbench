@@ -17,6 +17,7 @@ import { fileURLToPath } from 'node:url'
 import assert from 'node:assert/strict'
 import { createBoard } from '../src/host/board.js'
 import { createBoardController } from '../src/client/controller.js'
+import { watchExternalSessionArchives } from '../src/client/archive-navigation.js'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -198,9 +199,87 @@ async function checkNodeArchives() {
   assert.ok(threads.get('draft').archivedAt)
   await change(card.id, false)
   assert.deepEqual(archived, new Set(['external']))
+
+  const restoreNative = id => board.restoreNativeSession(id, threads.get(id).rev)
+  const before = structuredClone(board.snapshot())
+  await assert.rejects(restoreNative('draft'), { code: 'invalid_payload' })
+  await assert.rejects(board.restoreNativeSession('external', threads.get('external').rev - 1), { code: 'stale_revision' })
+  const unarchive = services.workspaceController.unarchiveSession
+  services.workspaceController.unarchiveSession = () => { throw new Error('offline') }
+  await assert.rejects(restoreNative('external'), { code: 'session_sync_failed' })
+  assert.ok(archived.has('external'))
+  services.workspaceController.unarchiveSession = unarchive
+  await restoreNative('external')
+  assert.equal(archived.size, 0)
+  assert.deepEqual(board.snapshot(), before)
+
+  await change(card.id, true)
+  await assert.rejects(restoreNative(card.id), { code: 'session_sync_failed' })
+  assert.ok(archived.has('root'))
+
+  // A stale window cannot unarchive a session while another window tears off its card.
+  const tearing = board.changeCardStatus(card.id, restored.card.rev, 'archive')
+  await assert.rejects(restoreNative('child'), { code: 'invalid_payload' })
+  assert.ok((await tearing).ok)
+  assert.ok(archived.has('child'))
 }
 await checkNodeArchives()
 console.log('OK: node and card archives preserve independent native session ownership')
+
+function snapshotSource(initial) {
+  let snapshot = initial
+  const listeners = new Set()
+  return {
+    getSnapshot: () => snapshot,
+    subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener) },
+    publish(value) {
+      snapshot = value
+      for (const listener of listeners) listener()
+    },
+    get listenerCount() { return listeners.size },
+  }
+}
+
+function checkNativeArchiveFeed() {
+  const list = snapshotSource({ phase: 'ready', archivedSessionIds: ['old'] })
+  const ui = createBoardController(null, key => key, {
+    workspaces: { list },
+    uiWorkspace: { openSession() { assert.fail('an archived session must be restored before opening') } },
+  })
+  const stop = ui.followSessionArchives(list)
+  const initial = ui.getSnapshot().archivedSessionIds
+  assert.deepEqual([...initial], ['old'])
+  list.publish({ phase: 'pending', archivedSessionIds: [] })
+  list.publish({ phase: 'ready', archivedSessionIds: ['old'] })
+  assert.equal(ui.getSnapshot().archivedSessionIds, initial)
+  list.publish({ phase: 'ready', archivedSessionIds: ['new'] })
+  assert.deepEqual([...ui.getSnapshot().archivedSessionIds], ['new'])
+  assert.equal(ui.openSession('new'), false)
+  assert.equal(ui.getSnapshot().drawerError, 'nativeSessionArchived')
+  stop()
+  assert.equal(list.listenerCount, 0)
+}
+checkNativeArchiveFeed()
+console.log('OK: DSH archive changes reach the board without changing card records')
+
+async function checkExternalArchiveNavigation(userNavigated) {
+  const panelInfo = snapshotSource({ activePanelId: 'cardbench' })
+  const sessions = snapshotSource({ byId: { root: { id: 'root', retainedBy: { mainView: 1 } } } })
+  const workspaces = snapshotSource({ archivedSessionIds: [] })
+  const host = new EventTarget()
+  const selected = []
+  const stop = watchExternalSessionArchives({ panelInfo, selectPanel: id => selected.push(id) }, workspaces, sessions, host)
+  if (userNavigated) host.dispatchEvent(new Event('pointerdown'))
+  workspaces.publish({ archivedSessionIds: ['root'] })
+  sessions.publish({ byId: {} })
+  panelInfo.publish({ activePanelId: null })
+  await Promise.resolve()
+  assert.deepEqual(selected, userNavigated ? [] : ['cardbench'])
+  stop()
+}
+await checkExternalArchiveNavigation(false)
+await checkExternalArchiveNavigation(true)
+console.log('OK: external archive preserves the active board and respects deliberate navigation')
 
 function checkProjectSessionNavigation() {
   const opened = []

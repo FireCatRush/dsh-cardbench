@@ -72,6 +72,17 @@ export function createDetailView({ React, controller, tr, format, CardBody, note
 
   function ThreadRow({ thread, archived, readOnly }) {
     const s = useStore()
+    const sessionArchived = s.archivedSessionIds?.has(thread.sessionId)
+    const [restoring, setRestoring] = React.useState(false)
+    const [restoreError, setRestoreError] = React.useState('')
+
+    async function restoreSession() {
+      setRestoring(true)
+      setRestoreError('')
+      try { await controller.restoreNativeSession(thread) }
+      catch (error) { setRestoreError(error?.message || tr('errGeneric')) }
+      finally { setRestoring(false) }
+    }
 
     if (readOnly) {
       return h('div', { className: 'cb-thread' },
@@ -103,20 +114,26 @@ export function createDetailView({ React, controller, tr, format, CardBody, note
       )
     }
 
-    return h('div', { className: archived ? 'cb-thread cb-thread-archived' : 'cb-thread' },
+    const row = h('div', { className: archived ? 'cb-thread cb-thread-archived' : 'cb-thread' },
       h('button', {
         type: 'button',
         className: 'cb-thread-open',
-        title: tr('openDiscussion'),
+        title: tr(sessionArchived ? 'nativeSessionArchived' : 'openDiscussion'),
+        disabled: sessionArchived,
         onClick: () => openSession(thread.sessionId),
       },
       h('span', { className: 'cb-thread-dot', 'aria-hidden': 'true' }),
-      h('span', { className: 'cb-thread-title' }, thread.title),
-      h('span', { className: 'cb-thread-time' }, relTime(thread.createdAt))),
+      h('span', { className: 'cb-thread-caption' },
+        h('span', { className: 'cb-thread-title' }, thread.title),
+        sessionArchived && !archived && h('span', { className: 'cb-thread-time' }, tr('nativeSessionArchived'))),
+      !sessionArchived && h('span', { className: 'cb-thread-time' }, relTime(thread.createdAt))),
       archived
         ? h('button', { type: 'button', className: 'cb-icon-btn', onClick: () => void restoreThread(thread) }, tr('restore'))
         : h(React.Fragment, null,
-          h('button', {
+          sessionArchived || restoring ? h('button', {
+            type: 'button', className: 'cb-icon-btn', disabled: restoring, 'aria-busy': restoring || undefined,
+            onClick: restoreSession,
+          }, tr(restoring ? 'restoringNativeSession' : 'restoreNativeSession')) : h('button', {
             type: 'button',
             className: 'cb-icon-btn',
             title: tr('forkThread'),
@@ -128,16 +145,18 @@ export function createDetailView({ React, controller, tr, format, CardBody, note
             className: 'cb-icon-btn',
             title: tr('renameThread'),
             'aria-label': tr('renameThread'),
-            onClick: () => startRename(thread),
+            disabled: restoring, onClick: () => startRename(thread),
           }, tr('renameThread')),
           h('button', {
             type: 'button',
             className: 'cb-icon-btn',
             title: tr('archiveThread'),
             'aria-label': tr('archiveThread'),
-            onClick: () => void archiveThread(thread),
+            disabled: restoring, onClick: () => void archiveThread(thread),
           }, tr('archive'))),
     )
+    return h(React.Fragment, null, row,
+      sessionArchived && restoreError && h('p', { className: 'cb-drawer-error', role: 'alert' }, restoreError))
   }
 
   function Drawer({ card, inline = false }) {
@@ -181,6 +200,8 @@ export function createDetailView({ React, controller, tr, format, CardBody, note
     const threads = getThreadsFor(card.id)
     const activeThreads = threads.filter((thread) => !thread.archivedAt)
     const archivedThreads = threads.filter((thread) => thread.archivedAt)
+    const forkSource = s.discussMode === 'fork' ? threads.find(thread => thread.id === s.forkThreadId) : null
+    const forkSourceArchived = forkSource && (forkSource.archivedAt || s.archivedSessionIds?.has(forkSource.sessionId))
 
     return h(React.Fragment, null,
       !inline && h('div', { className: 'cb-drawer-backdrop', onClick: closeDrawer }),
@@ -252,7 +273,7 @@ export function createDetailView({ React, controller, tr, format, CardBody, note
         !readOnly && !card.pendingDiscussion && h('footer', { className: 'cb-drawer-foot' },
           s.discussMode === 'fork' && s.forkThreadId !== null
             ? h('div', { className: 'cb-fork-chip' },
-              h('span', { className: 'cb-fork-chip-text' }, tr('forkFrom').replace('{title}', (s.threads.find((thread) => thread.id === s.forkThreadId) ?? {}).title ?? '')),
+              h('span', { className: 'cb-fork-chip-text' }, tr('forkFrom').replace('{title}', () => forkSource?.title ?? '')),
               h('button', {
                 type: 'button',
                 className: 'cb-icon-btn',
@@ -272,18 +293,18 @@ export function createDetailView({ React, controller, tr, format, CardBody, note
               if (event.nativeEvent?.isComposing) return
               if (event.key === 'Enter' && !event.shiftKey) {
                 event.preventDefault()
-                void submitDiscussion()
+                if (!forkSourceArchived) void submitDiscussion()
               }
             },
           }),
           h('div', { className: 'cb-drawer-foot-row' },
-            h('span', { className: 'cb-muted cb-small' }, s.discussMode === 'fork'
+            h('span', { className: 'cb-muted cb-small' }, forkSourceArchived ? tr('forkSourceArchived') : s.discussMode === 'fork'
               ? tr('forkHint')
               : (card.projectPath ? tr('discussHintExisting') : tr('discussHintUpgrade'))),
             h('button', {
               type: 'button',
               className: 'cb-btn cb-btn-primary',
-              disabled: s.discussBusy || s.discussDraft.trim().length === 0,
+              disabled: s.discussBusy || Boolean(forkSourceArchived) || s.discussDraft.trim().length === 0,
               onClick: () => void submitDiscussion(),
             }, s.discussBusy ? tr('starting') : (s.discussMode === 'fork' ? tr('startFork') : tr('startDiscussion')))))),
     )

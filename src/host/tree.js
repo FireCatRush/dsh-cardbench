@@ -2,12 +2,12 @@ import { ERRORS } from '../shared/protocol.js'
 import { BoardError, invalid } from './errors.js'
 import { normalizeThreadTitle, requireId, requireNewId } from './records.js'
 
-/** Both node creation and first chat need an active card outside an archive transition. */
+/** Discussion and node operations need an active card outside an archive transition. */
 export function writableCard(cards, id) {
   const card = cards.get(id)
   if (!card) throw new BoardError(404, ERRORS.notFound)
   if (card.status !== 'active' || card.pendingAction) {
-    throw new BoardError(400, ERRORS.invalid, { card, message: 'archived cards and cards with a pending archive operation cannot start a discussion or add nodes' })
+    throw new BoardError(400, ERRORS.invalid, { card, message: 'This card is archived or has an archive operation in progress.' })
   }
   return card
 }

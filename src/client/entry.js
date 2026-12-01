@@ -1,5 +1,6 @@
 import { createBoardArrangement } from './arrangement.js'
 import { createBoardController } from './controller.js'
+import { watchExternalSessionArchives } from './archive-navigation.js'
 import { BlockRenderers, createContentView } from './content.js'
 import { createFormatters } from './format.js'
 import { createNoteViews } from './views/notes.js'
@@ -82,18 +83,33 @@ window.__ModuleLoader__.load({
           } catch (error) { noteSeat('cardbenchRenderers', false, error) }
         }
 
+        // Follow native archives even when the optional session navigation UI is unavailable.
+        try {
+          ctx.inject(['workspaces'], (scope) => {
+            scope.effect(() => {
+              const workspaces = scope.workspaces
+              clientServices.workspaces = workspaces
+              const stop = controller.followSessionArchives(workspaces.list)
+              return () => {
+                stop()
+                if (clientServices.workspaces === workspaces) clientServices.workspaces = null
+              }
+            }, 'cardbench: native session archives')
+          })
+        } catch (error) { noteSeat('workspaces', false, error) }
+
         // Optional navigation services used by the discussion drawer.
         try {
-          ctx.inject(['uiWorkspace', 'workspaces', 'layout', 'sessions'], (scope) => {
+          ctx.inject(['uiWorkspace', 'layout', 'sessions', 'workspaces'], (scope) => {
             scope.effect(() => {
               clientServices.uiWorkspace = scope.uiWorkspace
-              clientServices.workspaces = scope.workspaces
               clientServices.layout = scope.layout
               clientServices.sessions = scope.sessions
+              const stop = watchExternalSessionArchives(scope.layout, scope.workspaces.list, scope.sessions.list)
               noteSeat('clientServices', true)
               return () => {
+                stop?.()
                 clientServices.uiWorkspace = null
-                clientServices.workspaces = null
                 clientServices.layout = null
                 clientServices.sessions = null
               }

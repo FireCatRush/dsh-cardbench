@@ -54,6 +54,7 @@ export function createBoardController(React, tr, clientServices) {
     phase: 'idle',
     cards: [],
     threads: [],
+    archivedSessionIds: new Set(),
     kinds: KIND_ORDER.slice(),
     boardStatus: navigation?.boardStatus === 'archived' ? 'archived' : 'active',
     section: navigation?.section === 'tree' ? 'tree' : 'board',
@@ -97,6 +98,37 @@ export function createBoardController(React, tr, clientServices) {
   function useStore(select = getSnapshot) {
     const read = () => select(state)
     return React.useSyncExternalStore(subscribe, read, read)
+  }
+
+  // DSH owns this set. Workspace renames, pins and ordering changes do not affect Cardbench.
+  function followSessionArchives(list) {
+    let active = true
+    let previousIds
+    function refreshArchives() {
+      if (!active) return
+      const snapshot = list?.getSnapshot?.()
+      const ids = snapshot?.archivedSessionIds
+      if (!ids || snapshot.phase === 'pending' || ids === previousIds) return
+      previousIds = ids
+      const current = state.archivedSessionIds
+      if (ids.length === current.size && ids.every(id => current.has(id))) return
+      set({ archivedSessionIds: new Set(ids) })
+    }
+    const unsubscribe = list?.subscribe?.(refreshArchives)
+    refreshArchives()
+    return () => {
+      active = false
+      unsubscribe?.()
+    }
+  }
+
+  function isSessionArchived(sessionId) {
+    // The host batches notifications. A click can arrive just before our listener runs.
+    const snapshot = clientServices.workspaces?.list?.getSnapshot?.()
+    if (snapshot?.phase !== 'pending' && snapshot?.archivedSessionIds) {
+      return snapshot.archivedSessionIds.includes(sessionId)
+    }
+    return state.archivedSessionIds.has(sessionId)
   }
 
   let navigationVersion = 0
@@ -407,7 +439,32 @@ export function createBoardController(React, tr, clientServices) {
     } finally { finishNavigation?.() }
   }
 
+  const nativeRestores = new Map()
+  async function restoreNativeSession(thread) {
+    const card = findCard(thread.cardId)
+    const binding = getNodesFor(thread.cardId).find(node => node.id === thread.id)
+    if (card?.status !== 'active' || card.pendingAction || !binding?.sessionId ||
+      binding.sessionId !== thread.sessionId || binding.archivedAt) {
+      throw new Error(tr('nativeRestoreUnavailable'))
+    }
+    const { sessionId } = binding
+    if (nativeRestores.has(sessionId)) return nativeRestores.get(sessionId)
+    if (!isSessionArchived(sessionId)) return
+    const request = send('restoreNativeSession', { id: thread.id }, thread.rev).catch(error => {
+      if (error.data?.card || error.data?.thread) void load({ background: true })
+      if (error.code === 'session_missing') throw new Error(tr('turnSessionMissing'))
+      if (error.code === 'session_sync_failed') throw new Error(tr('nativeRestoreFailed'))
+      throw new Error(messageOf(error))
+    })
+    nativeRestores.set(sessionId, request)
+    try { await request } finally { nativeRestores.delete(sessionId) }
+  }
+
   function startFork(thread) {
+    if (isSessionArchived(thread.sessionId)) {
+      set({ drawerError: tr('forkSourceArchived') })
+      return
+    }
     set({ discussMode: 'fork', forkThreadId: thread.id, drawerError: null })
   }
 
@@ -440,6 +497,10 @@ export function createBoardController(React, tr, clientServices) {
   }
 
   function openSession(sessionId) {
+    if (isSessionArchived(sessionId)) {
+      set({ drawerError: tr('nativeSessionArchived') })
+      return false
+    }
     const ui = clientServices.uiWorkspace
     if (!ui) {
       set({ drawerError: tr('errNoSessionService') })
@@ -456,8 +517,7 @@ export function createBoardController(React, tr, clientServices) {
 
   function openProject(card) {
     // DSH openWorkspace starts or reuses a blank session. This entry is navigation only.
-    const archivedIds = clientServices.workspaces?.list?.getSnapshot().archivedSessionIds ?? []
-    const active = getThreadsFor(card.id).filter(thread => !thread.archivedAt && !archivedIds.includes(thread.sessionId))
+    const active = getThreadsFor(card.id).filter(thread => !thread.archivedAt && !isSessionArchived(thread.sessionId))
     const target = active.find(thread => thread.kind === 'root')
       ?? active.find(thread => thread.kind === 'discussion' && !thread.parentThreadId && !thread.parentSessionId)
       ?? active[0]
@@ -498,6 +558,10 @@ export function createBoardController(React, tr, clientServices) {
     const sourceThreadId = state.forkThreadId
     if (!card || card.status !== 'active' || card.pendingAction || card.pendingDiscussion || message.length === 0 || state.discussBusy) return
     const forking = state.discussMode === 'fork' && sourceThreadId !== null
+    if (forking && isSessionArchived(getThreadsFor(card.id).find(thread => thread.id === sourceThreadId)?.sessionId)) {
+      set({ drawerError: tr('forkSourceArchived') })
+      return
+    }
     set({ discussBusy: true, drawerError: null })
     try {
       const operationId = drawerRequestId(card.id, message, sourceThreadId)
@@ -595,6 +659,7 @@ export function createBoardController(React, tr, clientServices) {
     closeDrawer, beginDrawerEdit, cancelDrawerEdit, saveDrawerEdit,
     archiveThread: thread => changeThreadStatus(thread, 'archiveThread'),
     restoreThread: thread => changeThreadStatus(thread, 'restoreThread'),
+    followSessionArchives, isSessionArchived, restoreNativeSession,
     startFork, cancelFork, startRename, cancelRename,
     saveRename, openSession, openProject, submitDiscussion, recoverDiscussion, changeNoteStatus,
     elements, KIND_ORDER, getThreadsFor,

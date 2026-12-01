@@ -12,7 +12,7 @@ export const KINDS = ['idea', 'reminder', 'reference']
 export const STATUSES = ['active', 'archived']
 
 /** Write verbs accepted by `dispatch`. */
-export const VERBS = ['create', 'update', 'createNode', 'insertBlock', 'replaceBlock', 'archive', 'restore', 'archiveThread', 'restoreThread', 'renameThread']
+export const VERBS = ['create', 'update', 'createNode', 'insertBlock', 'replaceBlock', 'archive', 'restore', 'archiveThread', 'restoreThread', 'restoreNativeSession', 'renameThread']
 
 /** Maximum text lengths in UTF-16 code units (JavaScript String.length). */
 export const MAX_TITLE = 200

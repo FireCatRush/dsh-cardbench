@@ -378,6 +378,78 @@
   }
 
   // src/client/archive-navigation.js
+  function archiveClearedPanel(layout, workspaces, sessionId) {
+    return layout.panelInfo.getSnapshot().activePanelId === null && workspaces.getSnapshot().archivedSessionIds.includes(sessionId);
+  }
+  function watchExternalSessionArchives(layout, workspaces, sessions, host = globalThis.window) {
+    if (!host || !layout?.panelInfo || !workspaces?.subscribe || !sessions?.subscribe) return;
+    let boardSession;
+    let disposed = false;
+    let queued = false;
+    let suspended = false;
+    let rearmTimer;
+    function inspect() {
+      queued = false;
+      if (disposed || suspended) return;
+      const panel = layout.panelInfo.getSnapshot().activePanelId;
+      if (!boardSession && panel !== "cardbench") return;
+      const { byId } = sessions.getSnapshot();
+      if (panel === "cardbench") {
+        if (byId[boardSession]?.retainedBy?.mainView > 0) return;
+        const selected = Object.values(byId).find((row) => row.retainedBy?.mainView > 0);
+        boardSession = selected && !workspaces.getSnapshot().archivedSessionIds.includes(selected.id) ? selected.id : void 0;
+        return;
+      }
+      const previous = boardSession;
+      boardSession = void 0;
+      if (previous && archiveClearedPanel(layout, workspaces, previous) && !Object.values(byId).some((row) => row.retainedBy?.mainView > 0)) {
+        layout.selectPanel("cardbench");
+      }
+    }
+    function schedule() {
+      if (disposed || queued || suspended || !boardSession && layout.panelInfo.getSnapshot().activePanelId !== "cardbench") return;
+      queued = true;
+      queueMicrotask(inspect);
+    }
+    function onPanel() {
+      const panel = layout.panelInfo.getSnapshot().activePanelId;
+      if (panel !== null && panel !== "cardbench") boardSession = void 0;
+      schedule();
+    }
+    function suspend() {
+      if (!suspended && !boardSession && layout.panelInfo.getSnapshot().activePanelId !== "cardbench") return;
+      clearTimeout(rearmTimer);
+      boardSession = void 0;
+      suspended = true;
+    }
+    function resume() {
+      if (!suspended && !boardSession && layout.panelInfo.getSnapshot().activePanelId !== "cardbench") return;
+      suspend();
+      rearmTimer = setTimeout(() => {
+        suspended = false;
+        inspect();
+      }, 0);
+    }
+    const cancelEvents = ["pointerdown", "keydown"];
+    const resumeEvents = ["pointerup", "pointercancel", "keyup", "click"];
+    const stop = [layout.panelInfo.subscribe(onPanel), workspaces.subscribe(schedule), sessions.subscribe(schedule)];
+    for (const event of cancelEvents) host.addEventListener(event, suspend, true);
+    for (const event of resumeEvents) host.addEventListener(event, resume, true);
+    host.addEventListener("blur", suspend);
+    host.addEventListener("pagehide", suspend);
+    host.addEventListener("focus", resume);
+    inspect();
+    return () => {
+      disposed = true;
+      clearTimeout(rearmTimer);
+      for (const unsubscribe of stop) unsubscribe();
+      for (const event of cancelEvents) host.removeEventListener(event, suspend, true);
+      for (const event of resumeEvents) host.removeEventListener(event, resume, true);
+      host.removeEventListener("blur", suspend);
+      host.removeEventListener("pagehide", suspend);
+      host.removeEventListener("focus", resume);
+    };
+  }
   function keepBoardOnArchive(services, sessionIds, host = globalThis.window) {
     const layout = services.layout;
     const workspaces = services.workspaces?.list;
@@ -406,8 +478,7 @@
         stop();
         return;
       }
-      const archived = workspaces.getSnapshot().archivedSessionIds;
-      if (archived.includes(current)) {
+      if (archiveClearedPanel(layout, workspaces, current)) {
         stop();
         layout.selectPanel("cardbench");
       }
@@ -474,6 +545,7 @@
       phase: "idle",
       cards: [],
       threads: [],
+      archivedSessionIds: /* @__PURE__ */ new Set(),
       kinds: KINDS.slice(),
       boardStatus: navigation?.boardStatus === "archived" ? "archived" : "active",
       section: navigation?.section === "tree" ? "tree" : "board",
@@ -513,6 +585,33 @@
     function useStore(select = getSnapshot) {
       const read = () => select(state);
       return React.useSyncExternalStore(subscribe, read, read);
+    }
+    function followSessionArchives(list) {
+      let active = true;
+      let previousIds;
+      function refreshArchives() {
+        if (!active) return;
+        const snapshot = list?.getSnapshot?.();
+        const ids = snapshot?.archivedSessionIds;
+        if (!ids || snapshot.phase === "pending" || ids === previousIds) return;
+        previousIds = ids;
+        const current = state.archivedSessionIds;
+        if (ids.length === current.size && ids.every((id) => current.has(id))) return;
+        set({ archivedSessionIds: new Set(ids) });
+      }
+      const unsubscribe = list?.subscribe?.(refreshArchives);
+      refreshArchives();
+      return () => {
+        active = false;
+        unsubscribe?.();
+      };
+    }
+    function isSessionArchived(sessionId) {
+      const snapshot = clientServices.workspaces?.list?.getSnapshot?.();
+      if (snapshot?.phase !== "pending" && snapshot?.archivedSessionIds) {
+        return snapshot.archivedSessionIds.includes(sessionId);
+      }
+      return state.archivedSessionIds.has(sessionId);
     }
     let navigationVersion = 0;
     function leavePage() {
@@ -790,7 +889,34 @@ ${card.body}` : card.title,
         finishNavigation?.();
       }
     }
+    const nativeRestores = /* @__PURE__ */ new Map();
+    async function restoreNativeSession(thread) {
+      const card = findCard(thread.cardId);
+      const binding = getNodesFor(thread.cardId).find((node) => node.id === thread.id);
+      if (card?.status !== "active" || card.pendingAction || !binding?.sessionId || binding.sessionId !== thread.sessionId || binding.archivedAt) {
+        throw new Error(tr("nativeRestoreUnavailable"));
+      }
+      const { sessionId } = binding;
+      if (nativeRestores.has(sessionId)) return nativeRestores.get(sessionId);
+      if (!isSessionArchived(sessionId)) return;
+      const request = send("restoreNativeSession", { id: thread.id }, thread.rev).catch((error) => {
+        if (error.data?.card || error.data?.thread) void load({ background: true });
+        if (error.code === "session_missing") throw new Error(tr("turnSessionMissing"));
+        if (error.code === "session_sync_failed") throw new Error(tr("nativeRestoreFailed"));
+        throw new Error(messageOf(error));
+      });
+      nativeRestores.set(sessionId, request);
+      try {
+        await request;
+      } finally {
+        nativeRestores.delete(sessionId);
+      }
+    }
     function startFork(thread) {
+      if (isSessionArchived(thread.sessionId)) {
+        set({ drawerError: tr("forkSourceArchived") });
+        return;
+      }
       set({ discussMode: "fork", forkThreadId: thread.id, drawerError: null });
     }
     function cancelFork() {
@@ -818,6 +944,10 @@ ${card.body}` : card.title,
       }
     }
     function openSession(sessionId) {
+      if (isSessionArchived(sessionId)) {
+        set({ drawerError: tr("nativeSessionArchived") });
+        return false;
+      }
       const ui = clientServices.uiWorkspace;
       if (!ui) {
         set({ drawerError: tr("errNoSessionService") });
@@ -832,8 +962,7 @@ ${card.body}` : card.title,
       }
     }
     function openProject(card) {
-      const archivedIds = clientServices.workspaces?.list?.getSnapshot().archivedSessionIds ?? [];
-      const active = getThreadsFor(card.id).filter((thread) => !thread.archivedAt && !archivedIds.includes(thread.sessionId));
+      const active = getThreadsFor(card.id).filter((thread) => !thread.archivedAt && !isSessionArchived(thread.sessionId));
       const target = active.find((thread) => thread.kind === "root") ?? active.find((thread) => thread.kind === "discussion" && !thread.parentThreadId && !thread.parentSessionId) ?? active[0];
       if (target) openSession(target.sessionId);
       else set({ drawerError: tr("projectNoSession") });
@@ -872,6 +1001,10 @@ ${card.body}` : card.title,
       const sourceThreadId = state.forkThreadId;
       if (!card || card.status !== "active" || card.pendingAction || card.pendingDiscussion || message.length === 0 || state.discussBusy) return;
       const forking = state.discussMode === "fork" && sourceThreadId !== null;
+      if (forking && isSessionArchived(getThreadsFor(card.id).find((thread) => thread.id === sourceThreadId)?.sessionId)) {
+        set({ drawerError: tr("forkSourceArchived") });
+        return;
+      }
       set({ discussBusy: true, drawerError: null });
       try {
         const operationId = drawerRequestId(card.id, message, sourceThreadId);
@@ -985,6 +1118,9 @@ ${card.body}` : card.title,
       saveDrawerEdit,
       archiveThread: (thread) => changeThreadStatus(thread, "archiveThread"),
       restoreThread: (thread) => changeThreadStatus(thread, "restoreThread"),
+      followSessionArchives,
+      isSessionArchived,
+      restoreNativeSession,
       startFork,
       cancelFork,
       startRename,
@@ -1475,6 +1611,20 @@ ${card.body}` : card.title,
     }
     function ThreadRow({ thread, archived, readOnly }) {
       const s = useStore();
+      const sessionArchived = s.archivedSessionIds?.has(thread.sessionId);
+      const [restoring, setRestoring] = React.useState(false);
+      const [restoreError, setRestoreError] = React.useState("");
+      async function restoreSession() {
+        setRestoring(true);
+        setRestoreError("");
+        try {
+          await controller.restoreNativeSession(thread);
+        } catch (error) {
+          setRestoreError(error?.message || tr("errGeneric"));
+        } finally {
+          setRestoring(false);
+        }
+      }
       if (readOnly) {
         return h(
           "div",
@@ -1508,7 +1658,7 @@ ${card.body}` : card.title,
           h("button", { type: "button", className: "cb-icon-btn", onClick: cancelRename }, tr("cancel"))
         );
       }
-      return h(
+      const row = h(
         "div",
         { className: archived ? "cb-thread cb-thread-archived" : "cb-thread" },
         h(
@@ -1516,17 +1666,29 @@ ${card.body}` : card.title,
           {
             type: "button",
             className: "cb-thread-open",
-            title: tr("openDiscussion"),
+            title: tr(sessionArchived ? "nativeSessionArchived" : "openDiscussion"),
+            disabled: sessionArchived,
             onClick: () => openSession(thread.sessionId)
           },
           h("span", { className: "cb-thread-dot", "aria-hidden": "true" }),
-          h("span", { className: "cb-thread-title" }, thread.title),
-          h("span", { className: "cb-thread-time" }, relTime(thread.createdAt))
+          h(
+            "span",
+            { className: "cb-thread-caption" },
+            h("span", { className: "cb-thread-title" }, thread.title),
+            sessionArchived && !archived && h("span", { className: "cb-thread-time" }, tr("nativeSessionArchived"))
+          ),
+          !sessionArchived && h("span", { className: "cb-thread-time" }, relTime(thread.createdAt))
         ),
         archived ? h("button", { type: "button", className: "cb-icon-btn", onClick: () => void restoreThread(thread) }, tr("restore")) : h(
           React.Fragment,
           null,
-          h("button", {
+          sessionArchived || restoring ? h("button", {
+            type: "button",
+            className: "cb-icon-btn",
+            disabled: restoring,
+            "aria-busy": restoring || void 0,
+            onClick: restoreSession
+          }, tr(restoring ? "restoringNativeSession" : "restoreNativeSession")) : h("button", {
             type: "button",
             className: "cb-icon-btn",
             title: tr("forkThread"),
@@ -1538,6 +1700,7 @@ ${card.body}` : card.title,
             className: "cb-icon-btn",
             title: tr("renameThread"),
             "aria-label": tr("renameThread"),
+            disabled: restoring,
             onClick: () => startRename(thread)
           }, tr("renameThread")),
           h("button", {
@@ -1545,9 +1708,16 @@ ${card.body}` : card.title,
             className: "cb-icon-btn",
             title: tr("archiveThread"),
             "aria-label": tr("archiveThread"),
+            disabled: restoring,
             onClick: () => void archiveThread(thread)
           }, tr("archive"))
         )
+      );
+      return h(
+        React.Fragment,
+        null,
+        row,
+        sessionArchived && restoreError && h("p", { className: "cb-drawer-error", role: "alert" }, restoreError)
       );
     }
     function Drawer({ card, inline = false }) {
@@ -1588,6 +1758,8 @@ ${card.body}` : card.title,
       const threads = getThreadsFor(card.id);
       const activeThreads = threads.filter((thread) => !thread.archivedAt);
       const archivedThreads = threads.filter((thread) => thread.archivedAt);
+      const forkSource = s.discussMode === "fork" ? threads.find((thread) => thread.id === s.forkThreadId) : null;
+      const forkSourceArchived = forkSource && (forkSource.archivedAt || s.archivedSessionIds?.has(forkSource.sessionId));
       return h(
         React.Fragment,
         null,
@@ -1681,7 +1853,7 @@ ${card.body}` : card.title,
             s.discussMode === "fork" && s.forkThreadId !== null ? h(
               "div",
               { className: "cb-fork-chip" },
-              h("span", { className: "cb-fork-chip-text" }, tr("forkFrom").replace("{title}", (s.threads.find((thread) => thread.id === s.forkThreadId) ?? {}).title ?? "")),
+              h("span", { className: "cb-fork-chip-text" }, tr("forkFrom").replace("{title}", () => forkSource?.title ?? "")),
               h("button", {
                 type: "button",
                 className: "cb-icon-btn",
@@ -1701,18 +1873,18 @@ ${card.body}` : card.title,
                 if (event.nativeEvent?.isComposing) return;
                 if (event.key === "Enter" && !event.shiftKey) {
                   event.preventDefault();
-                  void submitDiscussion();
+                  if (!forkSourceArchived) void submitDiscussion();
                 }
               }
             }),
             h(
               "div",
               { className: "cb-drawer-foot-row" },
-              h("span", { className: "cb-muted cb-small" }, s.discussMode === "fork" ? tr("forkHint") : card.projectPath ? tr("discussHintExisting") : tr("discussHintUpgrade")),
+              h("span", { className: "cb-muted cb-small" }, forkSourceArchived ? tr("forkSourceArchived") : s.discussMode === "fork" ? tr("forkHint") : card.projectPath ? tr("discussHintExisting") : tr("discussHintUpgrade")),
               h("button", {
                 type: "button",
                 className: "cb-btn cb-btn-primary",
-                disabled: s.discussBusy || s.discussDraft.trim().length === 0,
+                disabled: s.discussBusy || Boolean(forkSourceArchived) || s.discussDraft.trim().length === 0,
                 onClick: () => void submitDiscussion()
               }, s.discussBusy ? tr("starting") : s.discussMode === "fork" ? tr("startFork") : tr("startDiscussion"))
             )
@@ -2341,17 +2513,17 @@ ${card.body}` : card.title,
     const h = React.createElement;
     const { useState, useMemo, useRef } = React;
     const TurnHistory = createTurnHistoryView({ React, tr, controller });
-    function NodeForm({ chat, sourceTitle, busy, onSave, onCancel }) {
+    function NodeForm({ chat, sourceTitle, sourceArchived, busy, onSave, onCancel }) {
       const [text, setText] = useState("");
       function submit(event) {
         event.preventDefault();
         const value = text.trim();
-        if (value && !busy) void onSave(value);
+        if (value && !busy && !sourceArchived) void onSave(value);
       }
       return h(
         "form",
         { className: "cb-tree-form", onSubmit: submit },
-        chat && h("p", { className: "cb-tree-context" }, sourceTitle ? tr("treeChatFrom").replace("{title}", () => sourceTitle) : tr("treeChatNew")),
+        chat && h("p", { className: "cb-tree-context" }, sourceArchived ? tr("forkSourceArchived") : sourceTitle ? tr("treeChatFrom").replace("{title}", () => sourceTitle) : tr("treeChatNew")),
         h(
           "label",
           null,
@@ -2379,7 +2551,7 @@ ${card.body}` : card.title,
           { className: "cb-tree-actions" },
           h(
             "button",
-            { type: "submit", className: "cb-btn cb-btn-primary", disabled: busy || !text.trim() },
+            { type: "submit", className: "cb-btn cb-btn-primary", disabled: busy || sourceArchived || !text.trim() },
             tr(chat ? "treeSend" : "treeSaveChild")
           ),
           h("button", { type: "button", className: "cb-btn", disabled: busy, onClick: onCancel }, tr("cancel"))
@@ -2387,7 +2559,7 @@ ${card.body}` : card.title,
       );
     }
     function Tree({ card, threads }) {
-      const { drawerError } = controller.useStore();
+      const { drawerError, archivedSessionIds } = controller.useStore();
       const { root, nodes } = useMemo(() => buildIdeaTree(card, threads), [card, threads]);
       const [selectedId, setSelected] = useState(() => {
         try {
@@ -2399,7 +2571,8 @@ ${card.body}` : card.title,
       const [collapsed, setCollapsed] = useState(() => /* @__PURE__ */ new Set());
       const [form, setForm] = useState(null);
       const [error, setError] = useState("");
-      const [busy, setBusy] = useState(false);
+      const [operation, setOperation] = useState(null);
+      const busy = operation !== null;
       const lock = useRef(false);
       const attempt = useRef(null);
       const navigation = useRef(null);
@@ -2431,6 +2604,7 @@ ${card.body}` : card.title,
       const archived = Boolean(selected.thread?.archivedAt);
       const readOnly = cardLocked || archived;
       const hasSession = Boolean(selected.thread?.sessionId);
+      const sessionArchived = archivedSessionIds?.has(selected.thread?.sessionId);
       function clearError() {
         setError("");
         if (controller.getSnapshot().drawerError) controller.set({ drawerError: null });
@@ -2502,10 +2676,10 @@ ${card.body}` : card.title,
         attempt.current = null;
         clearError();
       }
-      async function run(action) {
+      async function run(action, name = "edit") {
         if (lock.current) return;
         lock.current = true;
-        setBusy(true);
+        setOperation(name);
         clearError();
         try {
           return await action();
@@ -2513,7 +2687,7 @@ ${card.body}` : card.title,
           if (mounted.current) setError(failure?.message || tr("errGeneric"));
         } finally {
           lock.current = false;
-          if (mounted.current) setBusy(false);
+          if (mounted.current) setOperation(null);
         }
       }
       async function submit(value) {
@@ -2540,6 +2714,7 @@ ${card.body}` : card.title,
         const active = node === selected;
         const branch = node.children.length > 0;
         const expanded = branch && !collapsed.has(node.id);
+        const archiveLabel = node.thread?.archivedAt ? tr("treeArchived") : archivedSessionIds?.has(node.thread?.sessionId) ? tr("nativeSessionArchived") : void 0;
         return h(
           "div",
           {
@@ -2569,6 +2744,7 @@ ${card.body}` : card.title,
               className: "cb-tree-select",
               "data-node-id": node.id,
               "aria-label": node.title,
+              "aria-description": archiveLabel,
               title: node.title,
               "aria-level": level,
               "aria-expanded": branch ? expanded : void 0,
@@ -2580,7 +2756,7 @@ ${card.body}` : card.title,
               onKeyDown: (event) => onTreeKey(event, index)
             },
             h("span", { className: "cb-tree-row-title" }, node.title),
-            node.thread?.archivedAt ? h("span", { className: "cb-tree-tag" }, tr("treeArchived")) : node.thread?.sessionId ? h("span", { className: "cb-tree-session-icon", title: tr("treeHasChat"), "aria-hidden": true }) : null
+            archiveLabel ? h("span", { className: "cb-tree-tag" }, archiveLabel) : node.thread?.sessionId ? h("span", { className: "cb-tree-session-icon", title: tr("treeHasChat"), "aria-hidden": true }) : null
           )
         );
       }
@@ -2588,6 +2764,8 @@ ${card.body}` : card.title,
       const showForm = !readOnly && (form === "child" || inputIsChat && !hasSession && !card.pendingDiscussion);
       let source = inputIsChat ? selected.parent : null;
       while (source && !source.thread?.sessionId) source = source.parent;
+      const chatLabel = hasSession ? "treeResumeChat" : "treeStartChat";
+      const sessionAction = sessionArchived ? "restoreNativeSession" : chatLabel;
       return h(
         "div",
         { className: "cb-idea-tree" },
@@ -2614,7 +2792,11 @@ ${card.body}` : card.title,
             "div",
             { className: "cb-tree-meta" },
             tr(selected === root ? "treeRoot" : selected.thread?.kind === "discussion" ? "treeDiscussion" : "treeChild"),
-            archived || card.status === "archived" ? h("span", { className: "cb-tree-tag" }, tr("treeArchived")) : null,
+            (archived || card.status === "archived" || sessionArchived) && h(
+              "span",
+              { className: "cb-tree-tag", role: "status" },
+              tr(archived || card.status === "archived" ? "treeArchived" : "nativeSessionArchived")
+            ),
             card.pendingAction ? h("span", null, tr("syncPending")) : null
           ),
           h("h2", { className: "cb-tree-node-title" }, selected.title),
@@ -2623,12 +2805,19 @@ ${card.body}` : card.title,
           h(
             "div",
             { className: "cb-tree-actions" },
-            !readOnly && h("button", { type: "button", className: "cb-btn cb-btn-primary", disabled: busy || Boolean(card.pendingDiscussion && !hasSession), onClick: (event) => {
-              if (hasSession) {
-                clearError();
-                controller.openSession(selected.thread.sessionId);
-              } else editForm("chat", event.currentTarget);
-            } }, tr(hasSession ? "treeResumeChat" : "treeStartChat")),
+            !readOnly && h("button", {
+              type: "button",
+              className: "cb-btn cb-btn-primary",
+              disabled: busy || Boolean(card.pendingDiscussion && !hasSession),
+              "aria-busy": operation === "restore" || void 0,
+              onClick: (event) => {
+                if (sessionArchived) void run(() => controller.restoreNativeSession(selected.thread), "restore");
+                else if (hasSession) {
+                  clearError();
+                  controller.openSession(selected.thread.sessionId);
+                } else editForm("chat", event.currentTarget);
+              }
+            }, tr(operation === "restore" ? "restoringNativeSession" : sessionAction)),
             !readOnly && h("button", { type: "button", className: "cb-btn", disabled: busy, onClick: (event) => editForm("child", event.currentTarget) }, tr("treeAddChild")),
             !cardLocked && selected.thread && h(
               "button",
@@ -2645,6 +2834,7 @@ ${card.body}` : card.title,
             key: selected.id + ":" + form,
             chat: inputIsChat,
             sourceTitle: source?.title,
+            sourceArchived: archivedSessionIds?.has(source?.thread?.sessionId),
             busy,
             onSave: submit,
             onCancel: () => editForm(null)
@@ -2839,6 +3029,12 @@ ${card.body}` : card.title,
       treeChild: "子想法",
       treeDiscussion: "讨论",
       treeArchived: "已归档",
+      nativeSessionArchived: "会话已归档",
+      restoreNativeSession: "恢复会话",
+      restoringNativeSession: "正在恢复会话…",
+      nativeRestoreUnavailable: "请确认卡片和节点仍处于活动状态，刷新白板后重试。",
+      nativeRestoreFailed: "会话恢复失败。请检查归档状态后重试。",
+      forkSourceArchived: "来源会话已归档。恢复该会话后即可分叉。",
       treeHasChat: "已关联会话",
       treeCollapse: "收起「{title}」",
       treeExpand: "展开「{title}」",
@@ -2995,6 +3191,12 @@ ${card.body}` : card.title,
       treeChild: "Sub-idea",
       treeDiscussion: "Discussion",
       treeArchived: "Archived",
+      nativeSessionArchived: "Session archived",
+      restoreNativeSession: "Restore session",
+      restoringNativeSession: "Restoring session…",
+      nativeRestoreUnavailable: "Check that the note and node are active, then refresh the board and try again.",
+      nativeRestoreFailed: "Could not restore the session. Check its archive status and try again.",
+      forkSourceArchived: "The source session is archived. Restore it to start a fork.",
       treeHasChat: "Linked session",
       treeCollapse: "Collapse “{title}”",
       treeExpand: "Expand “{title}”",
@@ -3581,7 +3783,9 @@ ${card.body}` : card.title,
   text-align: left;
   cursor: pointer;
 }
-.cb-thread-open:hover .cb-thread-title { color: var(--dsw-alias-label-primary); }
+.cb-thread-open:enabled:hover .cb-thread-title { color: var(--dsw-alias-label-primary); }
+.cb-thread-open:disabled { cursor: default; }
+.cb-thread-caption { flex: 1; min-width: 0; display: grid; gap: 2px; }
 .cb-thread-dot {
   flex: none;
   width: 6px;
@@ -3825,16 +4029,31 @@ ${card.body}` : card.title,
             }
           }
           try {
-            ctx.inject(["uiWorkspace", "workspaces", "layout", "sessions"], (scope) => {
+            ctx.inject(["workspaces"], (scope) => {
+              scope.effect(() => {
+                const workspaces = scope.workspaces;
+                clientServices.workspaces = workspaces;
+                const stop = controller.followSessionArchives(workspaces.list);
+                return () => {
+                  stop();
+                  if (clientServices.workspaces === workspaces) clientServices.workspaces = null;
+                };
+              }, "cardbench: native session archives");
+            });
+          } catch (error) {
+            noteSeat("workspaces", false, error);
+          }
+          try {
+            ctx.inject(["uiWorkspace", "layout", "sessions", "workspaces"], (scope) => {
               scope.effect(() => {
                 clientServices.uiWorkspace = scope.uiWorkspace;
-                clientServices.workspaces = scope.workspaces;
                 clientServices.layout = scope.layout;
                 clientServices.sessions = scope.sessions;
+                const stop = watchExternalSessionArchives(scope.layout, scope.workspaces.list, scope.sessions.list);
                 noteSeat("clientServices", true);
                 return () => {
+                  stop?.();
                   clientServices.uiWorkspace = null;
-                  clientServices.workspaces = null;
                   clientServices.layout = null;
                   clientServices.sessions = null;
                 };

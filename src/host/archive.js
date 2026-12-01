@@ -55,6 +55,28 @@ function sessionFailure(thread, error) {
   }
 }
 
+/** An explicit restore from the DSH archive only changes the native session. */
+export async function restoreExternalSession(ctx, card, thread) {
+  const { sessionId } = thread
+  if (!sessionId) throw new BoardError(400, ERRORS.invalid, { message: 'This node has no linked session.' })
+  if (thread.archivedAt || thread.nativeArchivedAt || card.archiveOwnedSessionIds?.includes(sessionId)) {
+    throw new BoardError(409, ERRORS.sessionSync, { message: 'Restore the archived card or node first.' })
+  }
+  const controller = ctx.get('workspaceController')
+  if (!controller?.unarchiveSession) {
+    throw new BoardError(503, ERRORS.sessionSync, { message: 'The DSH workspace controller is unavailable.' })
+  }
+  try {
+    // DSH makes this operation idempotent if another window has already restored it.
+    await controller.unarchiveSession({ sessionId })
+  } catch (error) {
+    if (error?.code === 'session/not-found') {
+      throw new BoardError(404, ERRORS.sessionMissing, { message: 'The linked DSH session could not be found.' })
+    }
+    throw new BoardError(502, ERRORS.sessionSync, { failedThreads: [sessionFailure(thread, error)] })
+  }
+}
+
 /** Synchronize just this node. A draft or an externally owned archive needs only the local update. */
 export async function syncThreadStatus(ctx, threads, thread, action) {
   if (thread.sessionId) {

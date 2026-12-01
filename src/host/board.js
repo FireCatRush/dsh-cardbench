@@ -1,7 +1,7 @@
 import { DOMAIN, ERRORS, KINDS } from '../shared/protocol.js'
 import { checkRevision, BoardError, invalid } from './errors.js'
 import { editCard, newCard, normalizeThreadTitle, requireId, requireIfRev } from './records.js'
-import { syncCardStatus, syncThreadStatus } from './archive.js'
+import { restoreExternalSession, syncCardStatus, syncThreadStatus } from './archive.js'
 import { startDiscussion } from './discussions.js'
 import { renameNativeSession } from './session-start.js'
 import { recoveryRequired } from './discussion-journal.js'
@@ -181,6 +181,13 @@ export function createBoard(ctx, domain) {
         }
         return syncThreadStatus(ctx, threads, thread, archived ? 'archive' : 'restore')
       })
+    },
+
+    /** Serialize a native-only restore with card and node archive operations. */
+    restoreNativeSession(id, ifRev) {
+      requireId(id)
+      requireIfRev(ifRev)
+      return withThread(id, ifRev, thread => restoreExternalSession(ctx, writableCard(cards, thread.cardId), thread))
     },
 
     /** Rename the saved discussion and propagate its title to DSH when available. */
