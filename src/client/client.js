@@ -829,14 +829,6 @@ ${card.body}` : card.title,
       if (state.threads.find((item) => item.id === thread.id)?.rev > thread.rev) return;
       set({ threads: [thread, ...state.threads.filter((item) => item.id !== thread.id)] });
     }
-    async function insertBlock(cardId, block) {
-      try {
-        const data = await send("insertBlock", { id: cardId, block });
-        upsert(data.card);
-      } catch (error) {
-        throw new Error(messageOf(error));
-      }
-    }
     async function createIdeaNode(cardId, parentThreadId, title, nodeId) {
       const data = await send("createNode", { id: cardId, parentThreadId: parentThreadId ?? cardId, title, nodeId });
       setThread(data.thread);
@@ -1098,7 +1090,6 @@ ${card.body}` : card.title,
       showBoard,
       openIdeaTree,
       leavePage,
-      insertBlock,
       createIdeaNode,
       chatWithNode,
       readLatestTurn,
@@ -1418,77 +1409,6 @@ ${card.body}` : card.title,
     return { Composer, NoteCard: React.memo(NoteCard), NoteStatusButton, NoteStatusError };
   }
 
-  // src/client/views/insert-data.js
-  function createInsertData({ React, tr, controller }) {
-    const h = React.createElement;
-    return function InsertData({ card }) {
-      const [open, setOpen] = React.useState(false);
-      const [type, setType] = React.useState("json");
-      const [text, setText] = React.useState("");
-      const [error, setError] = React.useState("");
-      const [busy, setBusy] = React.useState(false);
-      const attempt = React.useRef(null);
-      async function submit(event) {
-        event.preventDefault();
-        if (busy) return;
-        let data;
-        try {
-          data = JSON.parse(text);
-        } catch {
-          setError(tr("invalidJson"));
-          return;
-        }
-        const name = type.trim();
-        if (attempt.current?.text !== text || attempt.current?.name !== name) {
-          attempt.current = { id: newRequestId(), text, name };
-        }
-        setBusy(true);
-        setError("");
-        try {
-          await controller.insertBlock(card.id, { id: attempt.current.id, type: name, version: 1, data });
-          setText("");
-          setOpen(false);
-          attempt.current = null;
-        } catch (failure) {
-          setError(failure.message);
-        } finally {
-          setBusy(false);
-        }
-      }
-      if (!open) return h("button", { className: "cb-btn", type: "button", onClick: () => setOpen(true) }, tr("insertData"));
-      return h(
-        "form",
-        { className: "cb-insert-form", onSubmit: submit },
-        h("label", null, tr("blockType"), h("input", {
-          className: "cb-rename-input",
-          value: type,
-          disabled: busy,
-          required: true,
-          onChange: (event) => setType(event.target.value)
-        })),
-        h("label", null, tr("blockJson"), h("textarea", {
-          className: "cb-textarea",
-          value: text,
-          disabled: busy,
-          required: true,
-          autoFocus: true,
-          rows: 5,
-          onChange: (event) => setText(event.target.value)
-        })),
-        error && h("p", { className: "cb-drawer-error", role: "alert" }, error),
-        h(
-          "div",
-          { className: "cb-drawer-actions" },
-          h("button", { className: "cb-btn cb-btn-primary", type: "submit", disabled: busy || !text.trim() || !type.trim() }, tr("insertData")),
-          h("button", { className: "cb-btn", type: "button", disabled: busy, onClick: () => {
-            setError("");
-            setOpen(false);
-          } }, tr("cancel"))
-        )
-      );
-    };
-  }
-
   // src/client/views/discussion-recovery.js
   function createDiscussionRecovery({ React, controller, tr }) {
     const h = React.createElement;
@@ -1549,7 +1469,6 @@ ${card.body}` : card.title,
     } = controller;
     const { kindLabel, kindColor, relTime } = format;
     const { NoteStatusButton, NoteStatusError } = notes;
-    const InsertData = createInsertData({ React, tr, controller });
     const Recovery = createDiscussionRecovery({ React, controller, tr });
     function DrawerEditor({ card }) {
       const s = useStore();
@@ -1811,8 +1730,7 @@ ${card.body}` : card.title,
                 h("button", { type: "button", className: "cb-btn", onClick: () => controller.openIdeaTree(card.id) }, tr("treeOpen")),
                 !readOnly && h("button", { type: "button", className: "cb-btn", onClick: () => beginDrawerEdit(card) }, tr("edit")),
                 h(NoteStatusButton, { card, className: "cb-btn", busy: s.busy || s.discussBusy, hasThreads: threads.length > 0 })
-              ),
-              !readOnly && h(InsertData, { key: card.id, card })
+              )
             ),
             h(NoteStatusError, { card, error: s.noteErrors[card.id] }),
             card.pendingDiscussion && h(Recovery, { key: card.pendingDiscussion.operationId, card }),
@@ -2999,10 +2917,6 @@ ${card.body}` : card.title,
   // src/client/labels.js
   var labels = {
     zh: {
-      insertData: "插入数据",
-      blockType: "数据类型",
-      blockJson: "JSON 内容",
-      invalidJson: "JSON 格式有误，请检查后再插入。",
       errIncompleteResponse: "DSH 回执不完整，请重试原操作。",
       refreshBoard: "刷新白板",
       pendingDiscussion: "有一次未完成的开聊",
@@ -3161,10 +3075,6 @@ ${card.body}` : card.title,
       forkHint: "继承这条讨论到当前为止的上下文"
     },
     en: {
-      insertData: "Insert data",
-      blockType: "Data type",
-      blockJson: "JSON content",
-      invalidJson: "Check the JSON syntax and try again.",
       errIncompleteResponse: "The DSH response was incomplete. Retry the same operation.",
       refreshBoard: "Refresh board",
       pendingDiscussion: "Unfinished discussion",
@@ -3574,8 +3484,6 @@ ${card.body}` : card.title,
 .cb-data-block { display: grid; gap: 4px; min-width: 0; margin-block: 6px; }
 .cb-data-block .cb-link { overflow-wrap: anywhere; }
 .cb-data-caption { display: flex; gap: 10px; flex-wrap: wrap; color: var(--dsw-alias-label-secondary); font-size: 12px; overflow-wrap: anywhere; }
-.cb-insert-form, .cb-insert-form label { display: grid; gap: 6px; min-width: 0; }
-.cb-insert-form { margin-block: 10px; }
 .cb-recovery { padding: 10px 12px; border: 1px solid var(--dsw-alias-border-l1); border-radius: 6px; }
 .cb-recovery p { margin-block: 6px; }
 .cb-note-error { white-space: pre-line; overflow-wrap: anywhere; margin: 5px 0; color: var(--dsw-alias-state-error-primary); }

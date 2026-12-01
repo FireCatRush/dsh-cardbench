@@ -1,4 +1,3 @@
-import { createInsertData } from './insert-data.js'
 import { createDiscussionRecovery } from './discussion-recovery.js'
 
 export function createDetailView({ React, controller, tr, format, CardBody, notes }) {
@@ -11,7 +10,6 @@ export function createDetailView({ React, controller, tr, format, CardBody, note
   } = controller
   const { kindLabel, kindColor, relTime } = format
   const { NoteStatusButton, NoteStatusError } = notes
-  const InsertData = createInsertData({ React, tr, controller })
   const Recovery = createDiscussionRecovery({ React, controller, tr })
 
   function DrawerEditor({ card }) {
@@ -238,8 +236,7 @@ export function createDetailView({ React, controller, tr, format, CardBody, note
               h('div', { className: 'cb-drawer-actions' },
                 h('button', { type: 'button', className: 'cb-btn', onClick: () => controller.openIdeaTree(card.id) }, tr('treeOpen')),
                 !readOnly && h('button', { type: 'button', className: 'cb-btn', onClick: () => beginDrawerEdit(card) }, tr('edit')),
-                h(NoteStatusButton, { card, className: 'cb-btn', busy: s.busy || s.discussBusy, hasThreads: threads.length > 0 })),
-              !readOnly && h(InsertData, { key: card.id, card })),
+                h(NoteStatusButton, { card, className: 'cb-btn', busy: s.busy || s.discussBusy, hasThreads: threads.length > 0 }))),
           h(NoteStatusError, { card, error: s.noteErrors[card.id] }),
           card.pendingDiscussion && h(Recovery, { key: card.pendingDiscussion.operationId, card }),
           h('section', null,

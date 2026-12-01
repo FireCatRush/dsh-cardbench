@@ -1,9 +1,5 @@
 export const labels = {
   zh: {
-    insertData: '插入数据',
-    blockType: '数据类型',
-    blockJson: 'JSON 内容',
-    invalidJson: 'JSON 格式有误，请检查后再插入。',
     errIncompleteResponse: 'DSH 回执不完整，请重试原操作。',
     refreshBoard: '刷新白板',
     pendingDiscussion: '有一次未完成的开聊',
@@ -162,10 +158,6 @@ export const labels = {
     forkHint: '继承这条讨论到当前为止的上下文',
   },
   en: {
-    insertData: 'Insert data',
-    blockType: 'Data type',
-    blockJson: 'JSON content',
-    invalidJson: 'Check the JSON syntax and try again.',
     errIncompleteResponse: 'The DSH response was incomplete. Retry the same operation.',
     refreshBoard: 'Refresh board',
     pendingDiscussion: 'Unfinished discussion',

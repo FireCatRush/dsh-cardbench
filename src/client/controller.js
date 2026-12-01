@@ -375,13 +375,6 @@ export function createBoardController(React, tr, clientServices) {
     set({ threads: [thread, ...state.threads.filter((item) => item.id !== thread.id)] })
   }
 
-  async function insertBlock(cardId, block) {
-    try {
-      const data = await send('insertBlock', { id: cardId, block })
-      upsert(data.card)
-    } catch (error) { throw new Error(messageOf(error)) }
-  }
-
   async function createIdeaNode(cardId, parentThreadId, title, nodeId) {
     const data = await send('createNode', { id: cardId, parentThreadId: parentThreadId ?? cardId, title, nodeId })
     setThread(data.thread)
@@ -653,7 +646,7 @@ export function createBoardController(React, tr, clientServices) {
     } finally { finishNavigation?.() }
   }
   return {
-    changeView, changeBoardStatus, showBoard, openIdeaTree, leavePage, insertBlock,
+    changeView, changeBoardStatus, showBoard, openIdeaTree, leavePage,
     createIdeaNode, chatWithNode, readLatestTurn, getNodesFor, getSnapshot, set, useStore, load,
     splitNote, focusComposer, createNote, findCard, openCard,
     closeDrawer, beginDrawerEdit, cancelDrawerEdit, saveDrawerEdit,

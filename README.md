@@ -26,7 +26,7 @@ Cardbench 把想法、参考资料和 Agent 讨论放进 DeepSeek Harness（DSH�
 
 </details>
 
-卡片也可以保存代码和数据。正文里的代码用三枚反引号围住，即可保留缩进。在详情点「插入数据」可以粘贴 JSON。想让自己的脚本、Agent 或其他 DSH 插件持续更新同一块数据，可按示例接入。[数据接入指南](https://github.com/FireCatRush/dsh-cardbench/blob/main/docs/integrations.md)
+笔记和代码直接写在正文里，用三个反引号围住代码可以保留缩进。脚本、Agent 或其他 DSH 插件也可以把构建进度等数据附到卡片上，后续在原位置更新。[数据接入指南](https://github.com/FireCatRush/dsh-cardbench/blob/main/docs/integrations.md)
 
 ## 归档与找回
 
