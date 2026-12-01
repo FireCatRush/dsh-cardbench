@@ -142,6 +142,40 @@ export function createDetailView({ React, controller, tr, format, CardBody, note
 
   function Drawer({ card, inline = false }) {
     const s = useStore()
+    const sheet = React.useRef(null)
+    const closeButton = React.useRef(null)
+    const cardId = card?.id
+    React.useEffect(() => {
+      const panel = sheet.current
+      if (inline || !panel) return
+      const doc = panel.ownerDocument
+      const board = controller.elements.board
+      const opener = board?.querySelector('[data-cb-card="' + CSS.escape(cardId) + '"] .cb-note-open')
+      closeButton.current.focus({ preventScroll: true })
+      return () => {
+        const next = getSnapshot()
+        if (next.section !== 'board' || next.view !== 'grid' || next.openCardId !== null || !board?.isConnected) return
+        if (doc.activeElement !== doc.body && !panel.contains(doc.activeElement)) return
+        const nextFocus = opener?.isConnected ? opener :
+          board.querySelector('.cb-note-open') || board.closest('.cb-root')?.querySelector('.cb-search')
+        nextFocus?.focus({ preventScroll: true })
+      }
+    }, [cardId, inline])
+
+    function handleSheetKey(event) {
+      if (event.key !== 'Tab' || event.defaultPrevented) return
+      const controls = [...event.currentTarget.querySelectorAll('button, input, textarea, select, a[href], [tabindex], summary, [contenteditable="true"]')]
+        .filter(element => element.tabIndex >= 0 && !element.matches(':disabled') && !element.closest('[inert]') && element.getClientRects().length)
+      const first = controls[0]
+      const last = controls.at(-1)
+      if (event.shiftKey && event.target === first) {
+        event.preventDefault()
+        last.focus()
+      } else if (!event.shiftKey && event.target === last) {
+        event.preventDefault()
+        first.focus()
+      }
+    }
     if (!card) return null
     const readOnly = card.status !== 'active' || Boolean(card.pendingAction)
     const threads = getThreadsFor(card.id)
@@ -151,6 +185,8 @@ export function createDetailView({ React, controller, tr, format, CardBody, note
     return h(React.Fragment, null,
       !inline && h('div', { className: 'cb-drawer-backdrop', onClick: closeDrawer }),
       h(inline ? 'section' : 'aside', {
+        ref: sheet,
+        onKeyDown: inline ? undefined : handleSheetKey,
         className: inline ? 'cb-detail' : 'cb-drawer',
         id: inline ? 'cb-main-detail' : undefined,
         role: inline ? 'region' : 'dialog',
@@ -164,6 +200,7 @@ export function createDetailView({ React, controller, tr, format, CardBody, note
               h('time', { dateTime: card.updatedAt }, relTime(card.updatedAt))),
             h('h2', { className: 'cb-drawer-title' }, card.title)),
           !inline && h('button', {
+            ref: closeButton,
             type: 'button',
             className: 'cb-icon-btn',
             title: tr('close'),
@@ -180,9 +217,9 @@ export function createDetailView({ React, controller, tr, format, CardBody, note
               h('div', { className: 'cb-drawer-actions' },
                 h('button', { type: 'button', className: 'cb-btn', onClick: () => controller.openIdeaTree(card.id) }, tr('treeOpen')),
                 !readOnly && h('button', { type: 'button', className: 'cb-btn', onClick: () => beginDrawerEdit(card) }, tr('edit')),
-                h(NoteStatusButton, { card, className: 'cb-btn' })),
+                h(NoteStatusButton, { card, className: 'cb-btn', busy: s.busy || s.discussBusy, hasThreads: threads.length > 0 })),
               !readOnly && h(InsertData, { key: card.id, card })),
-          h(NoteStatusError, { card }),
+          h(NoteStatusError, { card, error: s.noteErrors[card.id] }),
           card.pendingDiscussion && h(Recovery, { key: card.pendingDiscussion.operationId, card }),
           h('section', null,
             h('h3', { className: 'cb-section-title' }, tr('project')),

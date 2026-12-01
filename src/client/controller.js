@@ -94,8 +94,9 @@ export function createBoardController(React, tr, clientServices) {
     for (const listener of [...listeners]) listener()
   }
 
-  function useStore() {
-    return React.useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
+  function useStore(select = getSnapshot) {
+    const read = () => select(state)
+    return React.useSyncExternalStore(subscribe, read, read)
   }
 
   let navigationVersion = 0

@@ -1,13 +1,27 @@
 import { watchBoard } from '../board-refresh.js'
+import { createBoardIcon } from './board-icon.js'
 
 export function createBoardViews({ React, controller, tr, format, notes, Drawer, IdeaTree, useArrangement, stylesheet, SplitResizer }) {
   const h = React.createElement
+  const Icon = createBoardIcon(React)
   const {
     changeView, getSnapshot, set, useStore, load,
     focusComposer, findCard, openCard, closeDrawer, elements,
   } = controller
-  const { kindLabel } = format
+  const { kindLabel, relTime } = format
   const { NoteCard, Composer } = notes
+
+  // The editor, composer and toast subscribe independently. Typing in any of
+  // them should not invalidate the board's card collection.
+  const boardFields = ['cards', 'threads', 'section', 'view', 'phase', 'error', 'boardStatus',
+    'query', 'openCardId', 'treeCardId', 'busy', 'discussBusy', 'noteErrors']
+  let boardSnapshot
+  function selectBoard(state) {
+    if (!boardSnapshot || boardFields.some(key => state[key] !== boardSnapshot[key])) {
+      boardSnapshot = Object.fromEntries(boardFields.map(key => [key, state[key]]))
+    }
+    return boardSnapshot
+  }
 
   function SectionTabs({ section, onChange }) {
     const sections = ['board', 'tree']
@@ -26,7 +40,14 @@ export function createBoardViews({ React, controller, tr, format, notes, Drawer,
         key: id, id: 'cb-tab-' + id, type: 'button', role: 'tab', className: 'cb-tab',
         'aria-selected': id === section, 'aria-controls': 'cb-tab-panel', tabIndex: id === section ? 0 : -1,
         onClick: () => onChange(id),
-      }, tr(id === 'board' ? 'boardTab' : 'ideaTreeTab'))))
+      }, h(Icon, { name: id }), tr(id === 'board' ? 'boardTab' : 'ideaTreeTab'))))
+  }
+
+  function EmptyState({ icon, message, action, onAction }) {
+    return h('div', { className: 'cb-empty' },
+      h('span', { className: 'cb-empty-mark' }, h(Icon, { name: icon, size: 32 })),
+      h('p', null, message),
+      action && h('button', { type: 'button', className: 'cb-btn', onClick: onAction }, action))
   }
 
   function Toast() {
@@ -50,11 +71,17 @@ export function createBoardViews({ React, controller, tr, format, notes, Drawer,
   }
 
   function WhiteboardPage() {
-    const s = useStore()
+    const s = useStore(selectBoard)
     const searchRef = React.useRef(null)
+    const [, setMinute] = React.useState(() => Math.floor(Date.now() / 60000))
 
     React.useEffect(() => {
-      const stop = globalThis.document ? watchBoard(load) : undefined
+      // Keep relative timestamps fresh even on a 304. Use the existing visible
+      // board poll so a hidden panel never needs a second timer.
+      const stop = globalThis.document ? watchBoard(options => {
+        setMinute(Math.floor(Date.now() / 60000))
+        return load(options)
+      }) : undefined
       if (!globalThis.document && getSnapshot().phase === 'idle') void load()
       return () => { stop?.(); controller.leavePage() }
     }, [])
@@ -94,16 +121,21 @@ export function createBoardViews({ React, controller, tr, format, notes, Drawer,
 
     const inArchive = s.boardStatus === 'archived'
     const tree = s.section === 'tree'
+    const archiveLabel = inArchive ? tr(tree ? 'backToActiveCards' : 'backToBoard') : tr('archiveBox')
     const split = !tree && s.view === 'split'
-    const listed = s.cards.filter((card) => card.status === s.boardStatus)
+    const listed = React.useMemo(
+      () => s.cards.filter(card => card.status === s.boardStatus), [s.cards, s.boardStatus])
     const query = s.query.trim().toLowerCase()
-    const matches = query.length === 0
-      ? listed
-      : listed.filter((card) => {
+    const localeKey = tr('title')
+    const searchText = React.useMemo(() => new WeakMap(), [localeKey])
+    const matches = React.useMemo(() => query ? listed.filter(card => {
+      if (!searchText.has(card)) {
         const fields = [card.title, card.body, card.kind, kindLabel(card.kind)]
         for (const block of card.blocks ?? []) fields.push(block.type, block.source?.provider, block.source?.label, block.source?.externalId)
-        return fields.join('\n').toLowerCase().includes(query)
-      })
+        searchText.set(card, fields.join('\n').toLowerCase())
+      }
+      return searchText.get(card).includes(query)
+    }) : listed, [listed, query, searchText])
     const arrangement = useArrangement(listed, matches, tree ? 'tree' : s.view)
     const visible = arrangement.orderedCards
     const selected = visible.find((card) => card.id === s.openCardId) || visible[0]
@@ -118,6 +150,14 @@ export function createBoardViews({ React, controller, tr, format, notes, Drawer,
       else openCard(selectedId)
     }, [split, selectedId, s.openCardId])
 
+    function renderNote(card) {
+      return h(NoteCard, {
+        key: card.id, card, compact: split, current: split && card.id === selectedId,
+        threads: controller.getThreadsFor(card.id), error: s.noteErrors[card.id],
+        busy: s.busy || s.discussBusy, timeLabel: relTime(card.updatedAt), localeKey,
+      })
+    }
+
     let body
     if (s.phase === 'error' && s.cards.length === 0) {
       body = h('div', { className: 'cb-empty' }, tr('loadFailed'))
@@ -126,49 +166,59 @@ export function createBoardViews({ React, controller, tr, format, notes, Drawer,
     } else if (tree) {
       body = root
         ? h(IdeaTree, { key: root.id, card: root, threads: controller.getNodesFor(root.id) })
-        : h('div', { className: 'cb-empty' }, tr(inArchive ? 'archiveEmpty' : 'treeEmpty'))
+        : h(EmptyState, { icon: inArchive ? 'archive' : 'tree', message: tr(inArchive ? 'archiveEmpty' : 'treeEmpty') })
+    } else if (visible.length === 0 && query) {
+      body = h(EmptyState, {
+        icon: 'search', message: tr('noMatch'), action: tr('clearSearch'),
+        onAction: () => {
+          set({ query: '' })
+          searchRef.current?.focus()
+        },
+      })
     } else if (visible.length === 0) {
-      body = h('div', { className: 'cb-empty' }, query.length > 0 ? tr('noMatch') : tr(inArchive ? 'archiveEmpty' : 'empty'))
+      body = inArchive
+        ? h(EmptyState, { icon: 'archive', message: tr('archiveEmpty') })
+        : h(EmptyState, { icon: 'note', message: tr('empty'), action: tr('writeFirstNote'), onAction: focusComposer })
     } else if (split) {
       body = h('div', { className: 'cb-split' },
         h(Drawer, { key: selected.id, card: selected, inline: true }),
         h(SplitResizer, { label: tr('resizePanes'), controls: 'cb-main-detail' }),
-        h('nav', { className: 'cb-rail', 'aria-label': tr('cards'), 'data-cb-arrangement': '' },
-          visible.map((card) => h(NoteCard, {
-            key: card.id, card, arrangement, compact: true, current: card.id === selected.id,
-          }))))
+        h('nav', { className: 'cb-rail', 'aria-label': tr('cards'), ...arrangement.listProps },
+          visible.map(renderNote)))
     } else {
-      body = h('div', { className: 'cb-grid', 'data-cb-arrangement': '' },
-        visible.map((card) => h(NoteCard, { key: card.id, card, arrangement })))
+      body = h('div', { className: 'cb-grid', ...arrangement.listProps }, visible.map(renderNote))
     }
 
     return h('div', { className: 'cb-root' },
       h('style', null, stylesheet),
-      h(SectionTabs, { section: s.section, onChange: (section) => {
-        if (section === s.section) return
-        if (section === 'tree') controller.openIdeaTree(s.openCardId)
-        else controller.showBoard()
-      } }),
+      h('div', { className: 'cb-topbar' },
+        h(SectionTabs, { section: s.section, onChange: (section) => {
+          if (section === s.section) return
+          if (section === 'tree') controller.openIdeaTree(s.openCardId)
+          else controller.showBoard()
+        } }),
+        h('div', { className: 'cb-tools' },
+          h('button', { type: 'button', className: 'cb-tool-btn cb-refresh', disabled: s.phase === 'loading',
+            title: tr('refreshBoard'), 'aria-label': tr('refreshBoard'), onClick: () => void load() },
+          h(Icon, { name: 'refresh' })),
+          h('button', {
+            type: 'button', className: 'cb-tool-btn cb-archive-link',
+            title: archiveLabel, 'aria-label': archiveLabel,
+            onClick: () => {
+              controller.changeBoardStatus(inArchive ? 'active' : 'archived')
+              if (elements.board) elements.board.scrollTop = 0
+            },
+          }, h(Icon, { name: inArchive ? 'back' : 'archive' }),
+          h('span', null, archiveLabel)))),
       h('header', { className: 'cb-head' },
-        tree && root ? h('label', { className: 'cb-root-picker' },
+        h('div', { className: 'cb-heading' },
+          h('h1', { className: 'cb-title' }, tr(inArchive ? 'archiveBox' : tree ? 'ideaTreeTab' : 'title')),
+          !tree && listed.length > 0 && h('span', { className: 'cb-count' }, tr('count').replace('{n}', String(listed.length)))),
+        tree && root && h('label', { className: 'cb-root-picker' },
           tr('treeCardPicker'),
           h('select', { value: root.id, onChange: (event) => controller.openIdeaTree(event.target.value) },
-            listed.map((card) => h('option', { key: card.id, value: card.id }, card.title))))
-        : h('div', { className: 'cb-heading' },
-          h('h1', { className: 'cb-title' }, tr(inArchive ? 'archiveBox' : 'title')),
-          h('span', { className: 'cb-count' }, listed.length === 0
-            ? tr('countZero')
-            : tr('count').replace('{n}', String(listed.length)))),
-        h('button', { type: 'button', className: 'cb-link', disabled: s.phase === 'loading', onClick: () => void load() }, tr('refreshBoard')),
-        h('button', {
-          type: 'button',
-          className: 'cb-link cb-archive-link',
-          onClick: () => {
-            controller.changeBoardStatus(inArchive ? 'active' : 'archived')
-            if (elements.board) elements.board.scrollTop = 0
-          },
-        }, tr(inArchive ? (tree ? 'backToActiveCards' : 'backToBoard') : 'archiveBox')),
-        !tree && h('label', { className: 'cb-search-box' }, h('input', {
+            listed.map((card) => h('option', { key: card.id, value: card.id }, card.title)))),
+        !tree && h('label', { className: 'cb-search-box' }, h(Icon, { name: 'search' }), h('input', {
           ref: searchRef,
           className: 'cb-search',
           type: 'search',
@@ -177,7 +227,7 @@ export function createBoardViews({ React, controller, tr, format, notes, Drawer,
           'aria-label': tr('search'),
           'aria-keyshortcuts': '/',
           onChange: (event) => set({ query: event.target.value }),
-        })),
+        }), h('kbd', { className: 'cb-shortcut', 'aria-hidden': true }, '/')),
         !tree && h('div', { className: 'cb-views', role: 'group', 'aria-label': tr('layout') },
           ['grid', 'split'].map((view) => h('button', {
             key: view,
@@ -186,7 +236,7 @@ export function createBoardViews({ React, controller, tr, format, notes, Drawer,
             'aria-pressed': s.view === view,
             onClick: () => changeView(view),
           },
-          h('span', { className: `cb-layout-icon cb-layout-${view}`, 'aria-hidden': 'true' }),
+          h(Icon, { name: view, size: 15 }),
           tr(view === 'grid' ? 'gridView' : 'splitView')))),
       ),
       h('div', {

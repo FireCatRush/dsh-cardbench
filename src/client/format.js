@@ -1,8 +1,8 @@
 export function createFormatters(tr) {
   const KIND_COLORS = {
-    idea: 'var(--dsw-alias-brand-primary)',
+    idea: 'var(--dsw-alias-state-business-primary, var(--dsw-alias-brand-primary))',
     reminder: 'var(--dsw-alias-state-warn-primary)',
-    reference: 'var(--dsw-alias-state-idle-primary)',
+    reference: 'var(--dsw-alias-state-done-primary, var(--dsw-alias-state-idle-primary))',
   }
 
   function kindColor(kind) {

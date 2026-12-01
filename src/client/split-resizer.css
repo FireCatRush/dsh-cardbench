@@ -22,7 +22,7 @@
     background: var(--dsw-alias-border-l1);
   }
   .cb-split-resizer:is(:hover, :focus-visible, [data-dragging])::after {
-    background: var(--dsw-alias-brand-primary);
+    background: var(--cb-accent);
   }
   .cb-split-resizer:focus-visible { outline: 2px solid var(--dsw-alias-border-selected); }
 }

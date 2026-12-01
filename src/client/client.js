@@ -86,9 +86,8 @@
   };
 
   // src/client/card-drag.js
-  function startCardDrag(event, onDrop) {
+  function startCardDrag(event, handle, onDrop) {
     if (!event.isPrimary || event.button !== 0) return;
-    const handle = event.currentTarget;
     const source = handle.closest("[data-cb-card]");
     const surface = source?.closest("[data-cb-arrangement]");
     const panel = surface?.closest(".cb-root");
@@ -230,39 +229,47 @@
     }
     const store = new BoardOrder(storage, storageKey, window);
     function useArrangement(listedCards, visibleCards, layout) {
-      React.useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
-      const orderedCards = store.arrange(visibleCards);
-      const ids = orderedCards.map((card) => card.id);
+      const revision = React.useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
+      const orderedCards = React.useMemo(() => store.arrange(visibleCards), [visibleCards, revision]);
+      const ids = React.useMemo(() => orderedCards.map((card) => card.id), [orderedCards]);
       const gesture = React.useRef(null);
       React.useEffect(() => () => gesture.current?.(), [layout, ids.join("|")]);
-      function handleProps(id) {
-        return {
-          onPointerDown(event) {
-            if (!event.isPrimary || event.button !== 0) return;
-            gesture.current?.();
-            gesture.current = startCardDrag(event, (target) => store.move(listedCards, ids, id, target));
-          },
-          onKeyDown(event) {
-            const at = ids.indexOf(id);
-            const positions = { ArrowLeft: at - 1, ArrowUp: at - 1, ArrowRight: at + 1, ArrowDown: at + 1, Home: 0, End: ids.length - 1 };
-            if (!Object.hasOwn(positions, event.key)) return;
-            event.preventDefault();
-            event.stopPropagation();
-            store.move(listedCards, ids, id, ids[positions[event.key]]);
-          }
-        };
+      function findHandle(event) {
+        const handle = event.target.closest(".cb-note-head > .cb-drag-handle");
+        const card = handle?.parentElement.parentElement;
+        return card?.parentElement === event.currentTarget && card.hasAttribute("data-cb-card") ? { handle, id: card.dataset.cbCard } : null;
       }
-      return { orderedCards, cardProps: (id) => ({ "data-cb-card": id }), handleProps };
+      const listProps = {
+        "data-cb-arrangement": "",
+        onPointerDown(event) {
+          if (!event.isPrimary || event.button !== 0) return;
+          const grip = findHandle(event);
+          if (!grip) return;
+          gesture.current?.();
+          gesture.current = startCardDrag(event, grip.handle, (target) => store.move(listedCards, ids, grip.id, target));
+        },
+        onKeyDown(event) {
+          const grip = findHandle(event);
+          if (!grip) return;
+          const { id } = grip;
+          const at = ids.indexOf(id);
+          const positions = { ArrowLeft: at - 1, ArrowUp: at - 1, ArrowRight: at + 1, ArrowDown: at + 1, Home: 0, End: ids.length - 1 };
+          if (!Object.hasOwn(positions, event.key)) return;
+          event.preventDefault();
+          event.stopPropagation();
+          store.move(listedCards, ids, id, ids[positions[event.key]]);
+        }
+      };
+      return { orderedCards, listProps };
     }
-    function DragHandle({ label, ...events }) {
+    function DragHandle({ label }) {
       const h = React.createElement;
       return h("button", {
         type: "button",
         className: "cb-drag-handle",
         "aria-label": label,
         title: label,
-        "aria-keyshortcuts": "ArrowUp ArrowDown ArrowLeft ArrowRight Home End",
-        ...events
+        "aria-keyshortcuts": "ArrowUp ArrowDown ArrowLeft ArrowRight Home End"
       }, h(
         "svg",
         { width: 14, height: 18, viewBox: "0 0 14 18", fill: "currentColor", "aria-hidden": "true" },
@@ -503,8 +510,9 @@
       state = { ...state, ...patch };
       for (const listener of [...listeners]) listener();
     }
-    function useStore() {
-      return React.useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+    function useStore(select = getSnapshot) {
+      const read = () => select(state);
+      return React.useSyncExternalStore(subscribe, read, read);
     }
     let navigationVersion = 0;
     function leavePage() {
@@ -1116,9 +1124,9 @@ ${card.body}` : card.title,
   // src/client/format.js
   function createFormatters(tr) {
     const KIND_COLORS = {
-      idea: "var(--dsw-alias-brand-primary)",
+      idea: "var(--dsw-alias-state-business-primary, var(--dsw-alias-brand-primary))",
       reminder: "var(--dsw-alias-state-warn-primary)",
-      reference: "var(--dsw-alias-state-idle-primary)"
+      reference: "var(--dsw-alias-state-done-primary, var(--dsw-alias-state-idle-primary))"
     };
     function kindColor(kind) {
       return KIND_COLORS[kind] ?? "var(--dsw-alias-border-l2)";
@@ -1156,10 +1164,10 @@ ${card.body}` : card.title,
       openCard,
       changeNoteStatus,
       elements,
-      KIND_ORDER,
-      getThreadsFor
+      KIND_ORDER
     } = controller;
-    const { kindLabel, kindColor, relTime } = format;
+    const { kindLabel, kindColor } = format;
+    const NotePreview = React.memo(CardBody);
     function Composer() {
       const s = useStore();
       const ready = splitNote(s.composer).title.length > 0;
@@ -1210,36 +1218,34 @@ ${card.body}` : card.title,
         )
       );
     }
-    function NoteStatusButton({ card, className }) {
-      const s = useStore();
+    function NoteStatusButton({ card, className, busy, hasThreads }) {
       const action = card.pendingAction || (card.status === "active" ? "archive" : "restore");
-      const hasThreads = getThreadsFor(card.id).length > 0;
       const label = card.pendingAction ? tr(action === "archive" ? "retryArchive" : "retryRestore") : tr(action === "restore" ? "restore" : hasThreads ? "tearWithSessions" : "tear");
       return h("button", {
         type: "button",
         className,
-        disabled: s.busy || s.discussBusy || Boolean(card.pendingDiscussion),
+        disabled: busy || Boolean(card.pendingDiscussion),
         title: card.pendingDiscussion ? tr("pendingDiscussion") : void 0,
         onClick: () => void changeNoteStatus(card, action)
       }, label);
     }
-    function NoteStatusError({ card }) {
-      const s = useStore();
-      const message = s.noteErrors[card.id] || (card.pendingAction ? tr("syncPending") : "");
+    function NoteStatusError({ card, error }) {
+      const message = error || (card.pendingAction ? tr("syncPending") : "");
       return message ? h("p", { className: "cb-note-error", role: "alert" }, message) : null;
     }
-    function NoteCard({ card, arrangement, compact = false, current = false }) {
-      const activeThreads = getThreadsFor(card.id).filter((thread) => !thread.archivedAt).length;
+    function NoteCard({ card, threads, busy, error, timeLabel, localeKey, compact = false, current = false }) {
+      const activeThreads = threads.filter((thread) => !thread.archivedAt).length;
       return h(
         "article",
         {
-          ...arrangement.cardProps(card.id),
+          "data-cb-card": card.id,
           className: compact ? "cb-note cb-note-compact" : "cb-note",
           "data-current": current || void 0,
           style: { "--cb-kind": kindColor(card.kind) },
           "aria-label": card.title,
           onClick: (event) => {
-            if (event.target && typeof event.target.closest === "function" && event.target.closest("button")) return;
+            const control = event.target.closest('button, a, input, select, textarea, label, summary, [contenteditable], [role="button"], [role="link"], [tabindex]');
+            if (event.defaultPrevented || control && event.currentTarget.contains(control)) return;
             if (!current) openCard(card.id);
           }
         },
@@ -1247,7 +1253,7 @@ ${card.body}` : card.title,
           "div",
           { className: "cb-note-head" },
           h("span", { className: "cb-kind" }, kindLabel(card.kind)),
-          h(DragHandle, { ...arrangement.handleProps(card.id), label: tr("moveCard").replace("{title}", card.title) })
+          h(DragHandle, { label: tr("moveCard").replace("{title}", card.title) })
         ),
         h(
           "h2",
@@ -1261,23 +1267,23 @@ ${card.body}` : card.title,
             }
           }, card.title)
         ),
-        card.body || card.blocks?.length ? h(CardBody, { body: card.body, blocks: card.blocks, preview: true }) : null,
-        !compact && h(NoteStatusError, { card }),
+        card.body || card.blocks?.length ? h(NotePreview, { body: card.body, blocks: card.blocks, preview: true, localeKey }) : null,
+        !compact && h(NoteStatusError, { card, error }),
         h(
           "div",
           { className: "cb-note-foot" },
-          h("time", { dateTime: card.updatedAt }, relTime(card.updatedAt)),
+          h("time", { dateTime: card.updatedAt }, timeLabel),
           activeThreads > 0 ? h("span", { className: "cb-thread-count" }, tr("threadCount").replace("{n}", String(activeThreads))) : null,
           !compact && h(
             "div",
             { className: card.pendingAction || card.status === "archived" ? "cb-actions cb-actions-visible" : "cb-actions" },
-            h(NoteStatusButton, { card, className: "cb-icon-btn" })
+            h(NoteStatusButton, { card, className: "cb-icon-btn", busy, hasThreads: threads.length > 0 })
           ),
           compact && card.pendingAction ? h("span", { className: "cb-note-error" }, tr("syncPending")) : null
         )
       );
     }
-    return { Composer, NoteCard, NoteStatusButton, NoteStatusError };
+    return { Composer, NoteCard: React.memo(NoteCard), NoteStatusButton, NoteStatusError };
   }
 
   // src/client/views/insert-data.js
@@ -1550,6 +1556,37 @@ ${card.body}` : card.title,
     }
     function Drawer({ card, inline = false }) {
       const s = useStore();
+      const sheet = React.useRef(null);
+      const closeButton = React.useRef(null);
+      const cardId = card?.id;
+      React.useEffect(() => {
+        const panel = sheet.current;
+        if (inline || !panel) return;
+        const doc = panel.ownerDocument;
+        const board = controller.elements.board;
+        const opener = board?.querySelector('[data-cb-card="' + CSS.escape(cardId) + '"] .cb-note-open');
+        closeButton.current.focus({ preventScroll: true });
+        return () => {
+          const next = getSnapshot();
+          if (next.section !== "board" || next.view !== "grid" || next.openCardId !== null || !board?.isConnected) return;
+          if (doc.activeElement !== doc.body && !panel.contains(doc.activeElement)) return;
+          const nextFocus = opener?.isConnected ? opener : board.querySelector(".cb-note-open") || board.closest(".cb-root")?.querySelector(".cb-search");
+          nextFocus?.focus({ preventScroll: true });
+        };
+      }, [cardId, inline]);
+      function handleSheetKey(event) {
+        if (event.key !== "Tab" || event.defaultPrevented) return;
+        const controls = [...event.currentTarget.querySelectorAll('button, input, textarea, select, a[href], [tabindex], summary, [contenteditable="true"]')].filter((element) => element.tabIndex >= 0 && !element.matches(":disabled") && !element.closest("[inert]") && element.getClientRects().length);
+        const first = controls[0];
+        const last = controls.at(-1);
+        if (event.shiftKey && event.target === first) {
+          event.preventDefault();
+          last.focus();
+        } else if (!event.shiftKey && event.target === last) {
+          event.preventDefault();
+          first.focus();
+        }
+      }
       if (!card) return null;
       const readOnly = card.status !== "active" || Boolean(card.pendingAction);
       const threads = getThreadsFor(card.id);
@@ -1562,6 +1599,8 @@ ${card.body}` : card.title,
         h(
           inline ? "section" : "aside",
           {
+            ref: sheet,
+            onKeyDown: inline ? void 0 : handleSheetKey,
             className: inline ? "cb-detail" : "cb-drawer",
             id: inline ? "cb-main-detail" : void 0,
             role: inline ? "region" : "dialog",
@@ -1583,6 +1622,7 @@ ${card.body}` : card.title,
               h("h2", { className: "cb-drawer-title" }, card.title)
             ),
             !inline && h("button", {
+              ref: closeButton,
               type: "button",
               className: "cb-icon-btn",
               title: tr("close"),
@@ -1602,11 +1642,11 @@ ${card.body}` : card.title,
                 { className: "cb-drawer-actions" },
                 h("button", { type: "button", className: "cb-btn", onClick: () => controller.openIdeaTree(card.id) }, tr("treeOpen")),
                 !readOnly && h("button", { type: "button", className: "cb-btn", onClick: () => beginDrawerEdit(card) }, tr("edit")),
-                h(NoteStatusButton, { card, className: "cb-btn" })
+                h(NoteStatusButton, { card, className: "cb-btn", busy: s.busy || s.discussBusy, hasThreads: threads.length > 0 })
               ),
               !readOnly && h(InsertData, { key: card.id, card })
             ),
-            h(NoteStatusError, { card }),
+            h(NoteStatusError, { card, error: s.noteErrors[card.id] }),
             card.pendingDiscussion && h(Recovery, { key: card.pendingDiscussion.operationId, card }),
             h(
               "section",
@@ -1728,9 +1768,39 @@ ${card.body}` : card.title,
     };
   }
 
+  // src/client/views/board-icon.js
+  var paths = {
+    board: "M4 4h7v9H4z M14 4h6v5h-6z M14 12h6v8h-6z M4 16h7v4H4z",
+    tree: "M4 3.5h5v5H4z M15 10h5v5h-5z M15 17.5h5v5h-5z M6.5 8.5v9a2.5 2.5 0 0 0 2.5 2.5h6 M6.5 12.5H15",
+    archive: "M3.5 4.5h17v4h-17z M5 8.5v10a1.5 1.5 0 0 0 1.5 1.5h11a1.5 1.5 0 0 0 1.5-1.5v-10 M10 12.5h4",
+    back: "m10 5-7 7 7 7 M3 12h17",
+    refresh: "M20 9a8 8 0 1 0 .2 5 M20 4.5V9h-4.5",
+    search: "M15.5 15.5 21 21 M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 0 1 15 0z",
+    grid: "M4 4h6.5v6.5H4z M13.5 4H20v6.5h-6.5z M4 13.5h6.5V20H4z M13.5 13.5H20V20h-6.5z",
+    split: "M3 4.5h18v15H3z M14.5 4.5v15 M14.5 12H21",
+    note: "M6 3.5h12A1.5 1.5 0 0 1 19.5 5v9.5l-6 6H6A1.5 1.5 0 0 1 4.5 19V5A1.5 1.5 0 0 1 6 3.5z M13.5 20v-4a1.5 1.5 0 0 1 1.5-1.5h4 M8 8h8 M8 11.5h5"
+  };
+  function createBoardIcon(React) {
+    return function BoardIcon({ name, size = 18 }) {
+      return React.createElement("svg", {
+        className: "cb-glyph",
+        width: size,
+        height: size,
+        viewBox: "0 0 24 24",
+        fill: "none",
+        stroke: "currentColor",
+        strokeWidth: 1.7,
+        strokeLinecap: "round",
+        strokeLinejoin: "round",
+        "aria-hidden": true
+      }, React.createElement("path", { d: paths[name] }));
+    };
+  }
+
   // src/client/views/page.js
   function createBoardViews({ React, controller, tr, format, notes, Drawer, IdeaTree, useArrangement, stylesheet, SplitResizer }) {
     const h = React.createElement;
+    const Icon = createBoardIcon(React);
     const {
       changeView,
       getSnapshot,
@@ -1743,8 +1813,30 @@ ${card.body}` : card.title,
       closeDrawer,
       elements
     } = controller;
-    const { kindLabel } = format;
+    const { kindLabel, relTime } = format;
     const { NoteCard, Composer } = notes;
+    const boardFields = [
+      "cards",
+      "threads",
+      "section",
+      "view",
+      "phase",
+      "error",
+      "boardStatus",
+      "query",
+      "openCardId",
+      "treeCardId",
+      "busy",
+      "discussBusy",
+      "noteErrors"
+    ];
+    let boardSnapshot;
+    function selectBoard(state) {
+      if (!boardSnapshot || boardFields.some((key) => state[key] !== boardSnapshot[key])) {
+        boardSnapshot = Object.fromEntries(boardFields.map((key) => [key, state[key]]));
+      }
+      return boardSnapshot;
+    }
     function SectionTabs({ section, onChange }) {
       const sections = ["board", "tree"];
       function onKeyDown(event) {
@@ -1770,7 +1862,16 @@ ${card.body}` : card.title,
           "aria-controls": "cb-tab-panel",
           tabIndex: id === section ? 0 : -1,
           onClick: () => onChange(id)
-        }, tr(id === "board" ? "boardTab" : "ideaTreeTab")))
+        }, h(Icon, { name: id }), tr(id === "board" ? "boardTab" : "ideaTreeTab")))
+      );
+    }
+    function EmptyState({ icon, message, action, onAction }) {
+      return h(
+        "div",
+        { className: "cb-empty" },
+        h("span", { className: "cb-empty-mark" }, h(Icon, { name: icon, size: 32 })),
+        h("p", null, message),
+        action && h("button", { type: "button", className: "cb-btn", onClick: onAction }, action)
       );
     }
     function Toast() {
@@ -1794,10 +1895,14 @@ ${card.body}` : card.title,
       );
     }
     function WhiteboardPage() {
-      const s = useStore();
+      const s = useStore(selectBoard);
       const searchRef = React.useRef(null);
+      const [, setMinute] = React.useState(() => Math.floor(Date.now() / 6e4));
       React.useEffect(() => {
-        const stop = globalThis.document ? watchBoard(load) : void 0;
+        const stop = globalThis.document ? watchBoard((options) => {
+          setMinute(Math.floor(Date.now() / 6e4));
+          return load(options);
+        }) : void 0;
         if (!globalThis.document && getSnapshot().phase === "idle") void load();
         return () => {
           stop?.();
@@ -1837,14 +1942,23 @@ ${card.body}` : card.title,
       }, []);
       const inArchive = s.boardStatus === "archived";
       const tree = s.section === "tree";
+      const archiveLabel = inArchive ? tr(tree ? "backToActiveCards" : "backToBoard") : tr("archiveBox");
       const split = !tree && s.view === "split";
-      const listed = s.cards.filter((card) => card.status === s.boardStatus);
+      const listed = React.useMemo(
+        () => s.cards.filter((card) => card.status === s.boardStatus),
+        [s.cards, s.boardStatus]
+      );
       const query = s.query.trim().toLowerCase();
-      const matches = query.length === 0 ? listed : listed.filter((card) => {
-        const fields = [card.title, card.body, card.kind, kindLabel(card.kind)];
-        for (const block of card.blocks ?? []) fields.push(block.type, block.source?.provider, block.source?.label, block.source?.externalId);
-        return fields.join("\n").toLowerCase().includes(query);
-      });
+      const localeKey = tr("title");
+      const searchText = React.useMemo(() => /* @__PURE__ */ new WeakMap(), [localeKey]);
+      const matches = React.useMemo(() => query ? listed.filter((card) => {
+        if (!searchText.has(card)) {
+          const fields = [card.title, card.body, card.kind, kindLabel(card.kind)];
+          for (const block of card.blocks ?? []) fields.push(block.type, block.source?.provider, block.source?.label, block.source?.externalId);
+          searchText.set(card, fields.join("\n").toLowerCase());
+        }
+        return searchText.get(card).includes(query);
+      }) : listed, [listed, query, searchText]);
       const arrangement = useArrangement(listed, matches, tree ? "tree" : s.view);
       const visible = arrangement.orderedCards;
       const selected = visible.find((card) => card.id === s.openCardId) || visible[0];
@@ -1858,15 +1972,38 @@ ${card.body}` : card.title,
         if (selectedId === null) closeDrawer();
         else openCard(selectedId);
       }, [split, selectedId, s.openCardId]);
+      function renderNote(card) {
+        return h(NoteCard, {
+          key: card.id,
+          card,
+          compact: split,
+          current: split && card.id === selectedId,
+          threads: controller.getThreadsFor(card.id),
+          error: s.noteErrors[card.id],
+          busy: s.busy || s.discussBusy,
+          timeLabel: relTime(card.updatedAt),
+          localeKey
+        });
+      }
       let body;
       if (s.phase === "error" && s.cards.length === 0) {
         body = h("div", { className: "cb-empty" }, tr("loadFailed"));
       } else if ((s.phase === "loading" || s.phase === "idle") && s.cards.length === 0) {
         body = h("div", { className: "cb-empty" }, tr("loading"));
       } else if (tree) {
-        body = root ? h(IdeaTree, { key: root.id, card: root, threads: controller.getNodesFor(root.id) }) : h("div", { className: "cb-empty" }, tr(inArchive ? "archiveEmpty" : "treeEmpty"));
+        body = root ? h(IdeaTree, { key: root.id, card: root, threads: controller.getNodesFor(root.id) }) : h(EmptyState, { icon: inArchive ? "archive" : "tree", message: tr(inArchive ? "archiveEmpty" : "treeEmpty") });
+      } else if (visible.length === 0 && query) {
+        body = h(EmptyState, {
+          icon: "search",
+          message: tr("noMatch"),
+          action: tr("clearSearch"),
+          onAction: () => {
+            set({ query: "" });
+            searchRef.current?.focus();
+          }
+        });
       } else if (visible.length === 0) {
-        body = h("div", { className: "cb-empty" }, query.length > 0 ? tr("noMatch") : tr(inArchive ? "archiveEmpty" : "empty"));
+        body = inArchive ? h(EmptyState, { icon: "archive", message: tr("archiveEmpty") }) : h(EmptyState, { icon: "note", message: tr("empty"), action: tr("writeFirstNote"), onAction: focusComposer });
       } else if (split) {
         body = h(
           "div",
@@ -1875,36 +2012,67 @@ ${card.body}` : card.title,
           h(SplitResizer, { label: tr("resizePanes"), controls: "cb-main-detail" }),
           h(
             "nav",
-            { className: "cb-rail", "aria-label": tr("cards"), "data-cb-arrangement": "" },
-            visible.map((card) => h(NoteCard, {
-              key: card.id,
-              card,
-              arrangement,
-              compact: true,
-              current: card.id === selected.id
-            }))
+            { className: "cb-rail", "aria-label": tr("cards"), ...arrangement.listProps },
+            visible.map(renderNote)
           )
         );
       } else {
-        body = h(
-          "div",
-          { className: "cb-grid", "data-cb-arrangement": "" },
-          visible.map((card) => h(NoteCard, { key: card.id, card, arrangement }))
-        );
+        body = h("div", { className: "cb-grid", ...arrangement.listProps }, visible.map(renderNote));
       }
       return h(
         "div",
         { className: "cb-root" },
         h("style", null, stylesheet),
-        h(SectionTabs, { section: s.section, onChange: (section) => {
-          if (section === s.section) return;
-          if (section === "tree") controller.openIdeaTree(s.openCardId);
-          else controller.showBoard();
-        } }),
+        h(
+          "div",
+          { className: "cb-topbar" },
+          h(SectionTabs, { section: s.section, onChange: (section) => {
+            if (section === s.section) return;
+            if (section === "tree") controller.openIdeaTree(s.openCardId);
+            else controller.showBoard();
+          } }),
+          h(
+            "div",
+            { className: "cb-tools" },
+            h(
+              "button",
+              {
+                type: "button",
+                className: "cb-tool-btn cb-refresh",
+                disabled: s.phase === "loading",
+                title: tr("refreshBoard"),
+                "aria-label": tr("refreshBoard"),
+                onClick: () => void load()
+              },
+              h(Icon, { name: "refresh" })
+            ),
+            h(
+              "button",
+              {
+                type: "button",
+                className: "cb-tool-btn cb-archive-link",
+                title: archiveLabel,
+                "aria-label": archiveLabel,
+                onClick: () => {
+                  controller.changeBoardStatus(inArchive ? "active" : "archived");
+                  if (elements.board) elements.board.scrollTop = 0;
+                }
+              },
+              h(Icon, { name: inArchive ? "back" : "archive" }),
+              h("span", null, archiveLabel)
+            )
+          )
+        ),
         h(
           "header",
           { className: "cb-head" },
-          tree && root ? h(
+          h(
+            "div",
+            { className: "cb-heading" },
+            h("h1", { className: "cb-title" }, tr(inArchive ? "archiveBox" : tree ? "ideaTreeTab" : "title")),
+            !tree && listed.length > 0 && h("span", { className: "cb-count" }, tr("count").replace("{n}", String(listed.length)))
+          ),
+          tree && root && h(
             "label",
             { className: "cb-root-picker" },
             tr("treeCardPicker"),
@@ -1913,22 +2081,8 @@ ${card.body}` : card.title,
               { value: root.id, onChange: (event) => controller.openIdeaTree(event.target.value) },
               listed.map((card) => h("option", { key: card.id, value: card.id }, card.title))
             )
-          ) : h(
-            "div",
-            { className: "cb-heading" },
-            h("h1", { className: "cb-title" }, tr(inArchive ? "archiveBox" : "title")),
-            h("span", { className: "cb-count" }, listed.length === 0 ? tr("countZero") : tr("count").replace("{n}", String(listed.length)))
           ),
-          h("button", { type: "button", className: "cb-link", disabled: s.phase === "loading", onClick: () => void load() }, tr("refreshBoard")),
-          h("button", {
-            type: "button",
-            className: "cb-link cb-archive-link",
-            onClick: () => {
-              controller.changeBoardStatus(inArchive ? "active" : "archived");
-              if (elements.board) elements.board.scrollTop = 0;
-            }
-          }, tr(inArchive ? tree ? "backToActiveCards" : "backToBoard" : "archiveBox")),
-          !tree && h("label", { className: "cb-search-box" }, h("input", {
+          !tree && h("label", { className: "cb-search-box" }, h(Icon, { name: "search" }), h("input", {
             ref: searchRef,
             className: "cb-search",
             type: "search",
@@ -1937,7 +2091,7 @@ ${card.body}` : card.title,
             "aria-label": tr("search"),
             "aria-keyshortcuts": "/",
             onChange: (event) => set({ query: event.target.value })
-          })),
+          }), h("kbd", { className: "cb-shortcut", "aria-hidden": true }, "/")),
           !tree && h(
             "div",
             { className: "cb-views", role: "group", "aria-label": tr("layout") },
@@ -1950,7 +2104,7 @@ ${card.body}` : card.title,
                 "aria-pressed": s.view === view,
                 onClick: () => changeView(view)
               },
-              h("span", { className: `cb-layout-icon cb-layout-${view}`, "aria-hidden": "true" }),
+              h(Icon, { name: view, size: 15 }),
               tr(view === "grid" ? "gridView" : "splitView")
             ))
           )
@@ -2191,6 +2345,51 @@ ${card.body}` : card.title,
     const h = React.createElement;
     const { useState, useMemo, useRef } = React;
     const TurnHistory = createTurnHistoryView({ React, tr, controller });
+    function NodeForm({ chat, sourceTitle, busy, onSave, onCancel }) {
+      const [text, setText] = useState("");
+      function submit(event) {
+        event.preventDefault();
+        const value = text.trim();
+        if (value && !busy) void onSave(value);
+      }
+      return h(
+        "form",
+        { className: "cb-tree-form", onSubmit: submit },
+        chat && h("p", { className: "cb-tree-context" }, sourceTitle ? tr("treeChatFrom").replace("{title}", () => sourceTitle) : tr("treeChatNew")),
+        h(
+          "label",
+          null,
+          tr(chat ? "treeFirstMessage" : "treeChildTitle"),
+          h(chat ? "textarea" : "input", {
+            autoFocus: true,
+            value: text,
+            disabled: busy,
+            maxLength: chat ? MAX_MESSAGE : MAX_THREAD_TITLE,
+            onChange: (event) => setText(event.target.value),
+            onKeyDown: (event) => {
+              if (event.nativeEvent?.isComposing) return;
+              if (event.key === "Escape") {
+                event.preventDefault();
+                event.stopPropagation();
+                onCancel();
+              } else if (chat && event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+                submit(event);
+              }
+            }
+          })
+        ),
+        h(
+          "div",
+          { className: "cb-tree-actions" },
+          h(
+            "button",
+            { type: "submit", className: "cb-btn cb-btn-primary", disabled: busy || !text.trim() },
+            tr(chat ? "treeSend" : "treeSaveChild")
+          ),
+          h("button", { type: "button", className: "cb-btn", disabled: busy, onClick: onCancel }, tr("cancel"))
+        )
+      );
+    }
     function Tree({ card, threads }) {
       const { drawerError } = controller.useStore();
       const { root, nodes } = useMemo(() => buildIdeaTree(card, threads), [card, threads]);
@@ -2203,12 +2402,13 @@ ${card.body}` : card.title,
       });
       const [collapsed, setCollapsed] = useState(() => /* @__PURE__ */ new Set());
       const [form, setForm] = useState(null);
-      const [text, setText] = useState("");
       const [error, setError] = useState("");
       const [busy, setBusy] = useState(false);
       const lock = useRef(false);
       const attempt = useRef(null);
       const navigation = useRef(null);
+      const keyboardTarget = useRef(null);
+      const formTrigger = useRef(null);
       const mounted = useRef(false);
       React.useEffect(() => {
         mounted.current = true;
@@ -2223,6 +2423,14 @@ ${card.body}` : card.title,
       for (let cursor = selected; cursor; cursor = cursor.parent) trail.push(cursor);
       trail.reverse();
       const rows = useMemo(() => visibleNodes(root, collapsed), [root, collapsed]);
+      React.useEffect(() => {
+        if (keyboardTarget.current !== selected.id) return;
+        const item = navigation.current?.querySelector('[data-node-id="' + CSS.escape(selected.id) + '"]');
+        if (item) {
+          keyboardTarget.current = null;
+          item.focus();
+        }
+      }, [selected, rows]);
       const cardLocked = card.status !== "active" || Boolean(card.pendingAction);
       const archived = Boolean(selected.thread?.archivedAt);
       const readOnly = cardLocked || archived;
@@ -2233,21 +2441,21 @@ ${card.body}` : card.title,
       }
       function select(node, focus = false) {
         if (lock.current) return;
+        keyboardTarget.current = focus ? node.id : null;
         setSelected(node.id);
         try {
           window.sessionStorage.setItem(selectionKey(card.id), node.id);
         } catch {
         }
         setCollapsed((previous) => {
+          if (previous.size === 0) return previous;
           const next = new Set(previous);
           for (let cursor = node.parent; cursor; cursor = cursor.parent) next.delete(cursor.id);
-          return next;
+          return next.size === previous.size ? previous : next;
         });
         setForm(null);
-        setText("");
         attempt.current = null;
         clearError();
-        if (focus) navigation.current?.querySelector('[data-node-id="' + node.id + '"]')?.focus();
       }
       function toggle(node) {
         if (lock.current) return;
@@ -2290,10 +2498,11 @@ ${card.body}` : card.title,
         event.stopPropagation();
         if (target && target !== selected) select(target, true);
       }
-      function editForm(next) {
-        if (form === next) return;
+      function editForm(next, trigger) {
+        if (form === next || lock.current) return;
+        if (trigger) formTrigger.current = trigger;
+        else formTrigger.current?.focus();
         setForm(next);
-        setText("");
         attempt.current = null;
         clearError();
       }
@@ -2311,10 +2520,8 @@ ${card.body}` : card.title,
           if (mounted.current) setBusy(false);
         }
       }
-      async function submit(event) {
-        event?.preventDefault();
-        const value = text.trim();
-        if (!value || readOnly || lock.current) return;
+      async function submit(value) {
+        if (readOnly || lock.current) return;
         if (form === "child") {
           const created = await run(() => {
             if (attempt.current?.title !== value) {
@@ -2323,7 +2530,7 @@ ${card.body}` : card.title,
             }
             return controller.createIdeaNode(card.id, selected.id, value, attempt.current.id);
           });
-          if (created && mounted.current) select({ id: created.id, parent: selected });
+          if (created && mounted.current) select({ id: created.id, parent: selected }, true);
         } else if (form === "chat" && !hasSession) {
           await run(() => controller.chatWithNode(
             card.id,
@@ -2356,7 +2563,7 @@ ${card.body}` : card.title,
               onClick: () => toggle(node),
               "aria-label": tr(expanded ? "treeCollapse" : "treeExpand").replace("{title}", node.title)
             },
-            h("span", { "aria-hidden": true }, expanded ? "▾" : "▸")
+            h("span", { className: "cb-tree-chevron", "data-expanded": expanded || void 0, "aria-hidden": true })
           ) : h("span", { className: "cb-tree-leaf", "aria-hidden": true }),
           h(
             "button",
@@ -2391,7 +2598,7 @@ ${card.body}` : card.title,
         h(
           "section",
           { className: "cb-tree-map" },
-          h("h2", { className: "cb-tree-heading" }, tr("treeView")),
+          h("h2", { className: "cb-tree-heading" }, tr("treeNodes")),
           h("div", { className: "cb-tree-rows", role: "tree", "aria-label": tr("treeView"), ref: navigation }, rows.map(renderRow))
         ),
         h(
@@ -2420,13 +2627,13 @@ ${card.body}` : card.title,
           h(
             "div",
             { className: "cb-tree-actions" },
-            !readOnly && h("button", { type: "button", className: "cb-btn cb-btn-primary", disabled: busy || Boolean(card.pendingDiscussion && !hasSession), onClick: () => {
+            !readOnly && h("button", { type: "button", className: "cb-btn cb-btn-primary", disabled: busy || Boolean(card.pendingDiscussion && !hasSession), onClick: (event) => {
               if (hasSession) {
                 clearError();
                 controller.openSession(selected.thread.sessionId);
-              } else editForm("chat");
+              } else editForm("chat", event.currentTarget);
             } }, tr(hasSession ? "treeResumeChat" : "treeStartChat")),
-            !readOnly && h("button", { type: "button", className: "cb-btn", disabled: busy, onClick: () => editForm("child") }, tr("treeAddChild")),
+            !readOnly && h("button", { type: "button", className: "cb-btn", disabled: busy, onClick: (event) => editForm("child", event.currentTarget) }, tr("treeAddChild")),
             !cardLocked && selected.thread && h(
               "button",
               {
@@ -2438,42 +2645,14 @@ ${card.body}` : card.title,
               tr(archived ? "treeRestoreNode" : "treeArchiveNode")
             )
           ),
-          showForm && h(
-            "form",
-            { key: form, className: "cb-tree-form", onSubmit: submit },
-            inputIsChat && h(
-              "p",
-              { className: "cb-tree-context" },
-              source ? tr("treeChatFrom").replace("{title}", () => source.title) : tr("treeChatNew")
-            ),
-            h(
-              "label",
-              null,
-              tr(inputIsChat ? "treeFirstMessage" : "treeChildTitle"),
-              h(inputIsChat ? "textarea" : "input", {
-                autoFocus: true,
-                value: text,
-                disabled: busy,
-                maxLength: inputIsChat ? MAX_MESSAGE : MAX_THREAD_TITLE,
-                onChange: (event) => setText(event.target.value),
-                onKeyDown: (event) => {
-                  if (event.nativeEvent?.isComposing) return;
-                  if (event.key === "Escape") {
-                    event.preventDefault();
-                    event.stopPropagation();
-                    if (!busy) editForm(null);
-                  }
-                  if (inputIsChat && event.key === "Enter" && (event.metaKey || event.ctrlKey)) void submit(event);
-                }
-              })
-            ),
-            h(
-              "div",
-              { className: "cb-tree-actions" },
-              h("button", { type: "submit", className: "cb-btn cb-btn-primary", disabled: busy || !text.trim() }, tr(inputIsChat ? "treeSend" : "treeSaveChild")),
-              h("button", { type: "button", className: "cb-btn", disabled: busy, onClick: () => editForm(null) }, tr("cancel"))
-            )
-          ),
+          showForm && h(NodeForm, {
+            key: selected.id + ":" + form,
+            chat: inputIsChat,
+            sourceTitle: source?.title,
+            busy,
+            onSave: submit,
+            onCancel: () => editForm(null)
+          }),
           (error || drawerError) && h("p", { className: "cb-drawer-error", role: "alert" }, error || drawerError),
           h(TurnHistory, {
             key: selected.id + ":" + (selected.thread?.sessionId ?? ""),
@@ -2531,15 +2710,23 @@ ${card.body}` : card.title,
         const startX = event.clientX;
         const pointerId = event.pointerId;
         let next = width;
+        let displayed = width;
         let frame = null;
         const percentageAt = (x) => boundedWidth(width + direction * (x - startX) * 100 / span);
+        function preview(value) {
+          if (value === displayed) return;
+          displayed = value;
+          parent.style.setProperty("--cb-primary-width", value + "%");
+          bar.setAttribute("aria-valuenow", String(value));
+          bar.setAttribute("aria-valuetext", value + "%");
+        }
         function move(e) {
           if (e.pointerId !== pointerId) return;
           next = percentageAt(e.clientX);
           if (frame !== null) return;
           frame = win.requestAnimationFrame(() => {
             frame = null;
-            setWidth(next);
+            preview(next);
           });
         }
         function cleanup() {
@@ -2556,7 +2743,7 @@ ${card.body}` : card.title,
         }
         function cancel() {
           cleanup();
-          setWidth(width);
+          preview(width);
         }
         function interrupted(e) {
           if (e.pointerId === pointerId) cancel();
@@ -2572,8 +2759,9 @@ ${card.body}` : card.title,
           if (!bar.getClientRects().length) return cancel();
           const final = percentageAt(e.clientX);
           cleanup();
+          preview(final);
           setWidth(final);
-          saveWidth(final);
+          if (final !== width) saveWidth(final);
         }
         event.preventDefault();
         bar.focus({ preventScroll: true });
@@ -2649,6 +2837,7 @@ ${card.body}` : card.title,
       treeOpen: "查看想法树",
       treeEmpty: "这里还没有根卡片",
       treeView: "想法树",
+      treeNodes: "节点",
       treePath: "节点路径",
       treeRoot: "根想法",
       treeChild: "子想法",
@@ -2720,7 +2909,9 @@ ${card.body}` : card.title,
       "kind.reminder": "提醒",
       "kind.reference": "参考",
       stick: "贴上",
-      empty: "白板还空着。按 N，或者直接在下面的框里写一句。",
+      empty: "白板还空着",
+      writeFirstNote: "写下第一张便签",
+      clearSearch: "清除搜索",
       noMatch: "没有匹配的便签",
       loading: "正在读取白板…",
       loadFailed: "白板数据没能加载。检查下面的错误，然后重试。",
@@ -2799,6 +2990,7 @@ ${card.body}` : card.title,
       treeOpen: "View idea tree",
       treeEmpty: "No root notes yet",
       treeView: "Idea tree",
+      treeNodes: "Nodes",
       treePath: "Node path",
       treeRoot: "Root idea",
       treeChild: "Sub-idea",
@@ -2870,7 +3062,9 @@ ${card.body}` : card.title,
       "kind.reminder": "Reminder",
       "kind.reference": "Reference",
       stick: "Stick",
-      empty: "The board is empty. Press N, or write in the box below.",
+      empty: "Your board is empty",
+      writeFirstNote: "Write your first note",
+      clearSearch: "Clear search",
       noMatch: "No notes match",
       loading: "Loading the board…",
       loadFailed: "The board could not be loaded. Check the error below, then retry.",
@@ -2929,6 +3123,14 @@ ${card.body}` : card.title,
   // src/client/board.css
   var board_default = `.cb-root {
   container: cardbench / inline-size;
+  --cb-gutter: clamp(14px, 2.5vw, 32px);
+  --cb-accent: var(--dsw-alias-link, var(--dsw-alias-brand-primary));
+  --cb-tonal: var(--dsw-alias-state-business-tertiary, var(--dsw-alias-bg-layer-2));
+  --cb-on-tonal: var(--dsw-alias-label-primary-bluish, var(--dsw-alias-label-primary));
+  --cb-action: color-mix(in srgb, var(--cb-accent) 80%, var(--cb-on-tonal));
+  --cb-canvas: color-mix(in srgb, var(--cb-accent) 4%, var(--dsw-alias-bg-base));
+  --cb-surface: var(--dsw-alias-bg-layer-1);
+  --cb-radius: 16px;
   position: relative;
   height: 100%;
   display: flex;
@@ -2936,131 +3138,133 @@ ${card.body}` : card.title,
   overflow: hidden;
   box-sizing: border-box;
   color: var(--dsw-alias-label-primary);
-  background: var(--dsw-alias-bg-base);
-  font: 13px/1.55 system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  background: var(--cb-canvas);
+  font: 14px/1.5 Roboto, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
 }
-.cb-tabs {
-  display: flex;
+.cb-glyph { flex: none; display: block; }
+.cb-root :where(button, select, a, input, textarea, [tabindex]):focus-visible {
+  outline: 2px solid var(--cb-accent);
+  outline-offset: 2px;
+}
+.cb-topbar {
   flex: none;
-  gap: 16px;
-  padding: var(--dsh-frame-top-clearance, 0px) 20px 0;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  padding: calc(var(--dsh-frame-top-clearance, 0px) + 6px) var(--cb-gutter) 6px;
   border-bottom: 1px solid var(--dsw-alias-border-l1);
+  background: var(--cb-surface);
 }
-.cb-tab {
-  padding: 9px 2px 7px;
+.cb-tabs, .cb-tools, .cb-views { display: flex; align-items: center; gap: 4px; }
+.cb-tools { margin-inline-start: auto; }
+.cb-tab, .cb-tool-btn, .cb-view-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 36px;
+  padding: 6px 14px;
   border: 0;
-  border-bottom: 2px solid transparent;
+  border-radius: 999px;
   color: var(--dsw-alias-label-secondary);
   background: transparent;
   font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.25;
   cursor: pointer;
 }
-.cb-tab[aria-selected="true"] {
-  border-bottom-color: var(--dsw-alias-brand-primary, currentColor);
-  color: var(--dsw-alias-label-primary);
-  font-weight: 650;
+.cb-tab:hover, .cb-tool-btn:hover, .cb-view-btn:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
+.cb-tab[aria-selected="true"], .cb-view-btn[aria-pressed="true"] {
+  background: var(--cb-tonal);
+  color: var(--cb-on-tonal);
+  font-weight: 600;
 }
-.cb-tab:focus-visible, .cb-root-picker select:focus-visible {
-  outline: 2px solid var(--dsw-alias-border-selected);
-  outline-offset: -2px;
+.cb-tool-btn { min-width: 36px; padding-inline: 10px; }
+.cb-refresh { padding: 0; }
+.cb-tool-btn:disabled { opacity: .55; cursor: progress; }
+.cb-head {
+  display: flex;
+  flex: none;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 12px;
+  padding: 20px var(--cb-gutter) 14px;
 }
+.cb-heading { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; margin-inline-end: auto; min-width: 0; }
+.cb-title { margin: 0; font-size: 24px; font-weight: 550; letter-spacing: -.035em; line-height: 1.25; }
+.cb-count { color: var(--dsw-alias-label-secondary); font-size: 12px; font-variant-numeric: tabular-nums; }
 .cb-root-picker { display: flex; align-items: center; gap: 8px; min-width: 0; color: var(--dsw-alias-label-secondary); }
 .cb-root-picker select {
   min-width: 0;
-  max-width: min(52cqw, 32rem);
-  padding: 5px 8px;
+  max-width: min(55cqw, 32rem);
+  min-height: 36px;
+  padding: 5px 10px;
   border: 1px solid var(--dsw-alias-border-l1);
-  border-radius: 7px;
-  background: var(--dsw-alias-bg-layer-1);
+  border-radius: 10px;
+  background: var(--cb-surface);
   color: var(--dsw-alias-label-primary);
   font: inherit;
   text-overflow: ellipsis;
 }
-.cb-head {
-  flex: none;
+.cb-search-box {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
-  padding: 14px 20px;
-  border-bottom: 1px solid var(--dsw-alias-border-l1);
-}
-.cb-scroll {
-  flex: 1 1 auto;
-  min-height: 0;
-  overflow-y: auto;
-  padding: 16px 20px;
-}
-.cb-heading { display: flex; align-items: baseline; gap: 8px; }
-.cb-title { margin: 0; font-size: 17px; font-weight: 650; letter-spacing: -0.025em; }
-.cb-count { color: var(--dsw-alias-label-secondary); font-size: 12px; font-variant-numeric: tabular-nums; }
-.cb-search-box { margin-left: auto; }
-.cb-search {
-  width: clamp(110px, 16vw, 220px);
+  gap: 8px;
+  min-width: 0;
   box-sizing: border-box;
-  padding: 5px 10px;
-  border-radius: 8px;
-  border: 1px solid var(--dsw-alias-border-l1);
-  background: var(--dsw-alias-bg-layer-1);
-  color: inherit;
-  font: inherit;
-}
-.cb-views {
-  display: inline-flex;
-  align-items: stretch;
-  gap: 2px;
-  padding: 2px;
-  background: var(--dsw-alias-bg-layer-1);
-  border: 1px solid var(--dsw-alias-border-l1);
-  border-radius: 9px;
-}
-.cb-view-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 4px 8px;
-  font: inherit;
-  font-size: 12px;
+  flex: 0 1 clamp(160px, 24cqw, 340px);
+  min-height: 38px;
+  padding-inline: 12px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background: var(--dsw-alias-interactive-bg-hover);
   color: var(--dsw-alias-label-secondary);
+  cursor: text;
+}
+.cb-search-box:focus-within, .cb-composer:focus-within {
+  outline: 2px solid var(--cb-accent);
+  outline-offset: -1px;
+}
+.cb-search {
+  flex: 1;
+  min-width: 0;
+  width: 100%;
+  padding: 5px 0;
   background: transparent;
+  color: var(--dsw-alias-label-primary);
   border: 0;
-  border-radius: 6px;
-  cursor: pointer;
+  font: inherit;
 }
-.cb-view-btn[aria-pressed="true"] { color: var(--dsw-alias-label-primary); background: var(--dsw-alias-bg-layer-2); box-shadow: inset 0 0 0 1px var(--dsw-alias-border-l2); }
-.cb-layout-icon { display: grid; width: 12px; height: 12px; box-sizing: border-box; border: 1px solid currentColor; border-radius: 2px; }
-.cb-layout-icon::before, .cb-layout-icon::after { content: ''; grid-area: 1 / 1; }
-.cb-layout-icon::before { justify-self: center; border-left: 1px solid currentColor; }
-.cb-layout-grid::after { align-self: center; border-top: 1px solid currentColor; }
-.cb-layout-split::before { justify-self: end; width: 3px; }
-.cb-search:focus-visible, .cb-btn:focus-visible, .cb-chip:focus-visible,
-.cb-icon-btn:focus-visible, .cb-toast-action:focus-visible, .cb-view-btn:focus-visible, .cb-link:focus-visible {
-  outline: 2px solid var(--dsw-alias-border-selected);
-  outline-offset: 1px;
+.cb-search:focus-visible, .cb-composer .cb-textarea:focus-visible { outline: none; }
+.cb-shortcut { padding: 0 5px; border: 1px solid var(--dsw-alias-border-l2); border-radius: 4px; font: 12px/18px system-ui, sans-serif; }
+.cb-views {
+  gap: 0;
+  padding: 2px;
+  border: 1px solid var(--dsw-alias-border-l1);
+  border-radius: 999px;
+  background: var(--cb-surface);
 }
-/* Text surfaces show focus through the composer border; a ring on the
-   textarea itself reads as a stray white line over a dark board. */
-.cb-textarea:focus-visible, .cb-edit-textarea:focus-visible { outline: none; }
-.cb-dock {
-  position: relative;
-  flex: none;
-  padding: 8px 20px 12px;
-  border-top: 1px solid var(--dsw-alias-border-l1);
-  background: var(--dsw-alias-bg-base);
-}
+.cb-view-btn { gap: 6px; min-height: 32px; padding: 5px 10px; font-size: 12px; }
+.cb-scroll { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 2px var(--cb-gutter) 16px; }
+.cb-dock { position: relative; flex: none; padding: 6px var(--cb-gutter) 14px; }
 .cb-toast-host { position: relative; flex: none; }
 .cb-composer {
-  border: 1px solid var(--dsw-alias-border-l1);
-  background: var(--dsw-alias-bg-layer-1);
-  border-radius: var(--dsw-radius-panel, 12px);
-  padding: 8px 12px;
-  margin-bottom: 0;
+  box-sizing: border-box;
+  max-width: 840px;
+  margin-inline: auto;
+  border: 1px solid var(--dsw-alias-border-l2);
+  background: var(--cb-surface);
+  border-radius: var(--cb-radius);
+  padding: 10px 14px;
+  box-shadow: 0 2px 6px var(--dsw-alias-border-l1);
 }
-.cb-composer:focus-within { border-color: var(--dsw-alias-border-selected); }
 .cb-textarea {
+  display: block;
   width: 100%;
   box-sizing: border-box;
-  min-height: 36px;
+  min-height: 38px;
   max-height: 140px;
   overflow-y: auto;
   resize: none;
@@ -3069,58 +3273,50 @@ ${card.body}` : card.title,
   background: transparent;
   color: inherit;
   font: inherit;
-  outline: none;
 }
-.cb-chips { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
-.cb-hint { color: var(--dsw-alias-label-secondary); font-size: 11px; margin-right: 2px; }
-.cb-chip {
-  font: inherit;
-  font-size: 12px;
-  padding: 3px 9px;
-  border-radius: 999px;
-  cursor: pointer;
-  color: var(--dsw-alias-label-secondary);
-  background: transparent;
-  border: 1px solid var(--dsw-alias-border-l1);
-}
-.cb-chip[aria-pressed="true"] {
-  color: var(--dsw-alias-label-primary);
-  border-color: var(--dsw-alias-border-selected);
-  background: var(--dsw-alias-bg-layer-2);
-}
-.cb-btn {
-  font: inherit;
-  font-size: 12px;
+.cb-textarea::placeholder, .cb-search::placeholder { color: var(--dsw-alias-label-secondary); opacity: 1; }
+.cb-chips { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
+.cb-hint { color: var(--dsw-alias-label-secondary); font-size: 12px; margin-inline-end: 2px; }
+.cb-chip, .cb-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 32px;
   padding: 4px 12px;
-  border-radius: 8px;
-  cursor: pointer;
-  color: var(--dsw-alias-label-primary);
-  background: var(--dsw-alias-bg-layer-2);
+  border-radius: 999px;
   border: 1px solid var(--dsw-alias-border-l1);
+  color: var(--dsw-alias-label-primary);
+  background: var(--cb-surface);
+  font-family: inherit;
+  font-weight: 500;
+  font-size: 13px;
+  line-height: 1.4;
+  cursor: pointer;
 }
-.cb-btn-primary {
-  color: var(--dsw-alias-bg-base);
-  background: var(--dsw-alias-brand-primary);
-  border-color: var(--dsw-alias-brand-primary);
-}
-.cb-btn:disabled { cursor: not-allowed; opacity: 0.5; }
-.cb-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 220px), 1fr)); gap: 10px; align-items: stretch; }
+.cb-chip { min-height: 28px; padding: 3px 10px; border-radius: 8px; font-size: 12px; }
+.cb-btn:hover:enabled, .cb-chip:hover { background: var(--dsw-alias-interactive-bg-hover); }
+.cb-chip[aria-pressed="true"] { color: var(--cb-on-tonal); background: var(--cb-tonal); border-color: var(--dsw-alias-border-selected); }
+.cb-btn-primary { color: var(--dsw-alias-bg-base); background: var(--cb-action); border-color: transparent; }
+.cb-btn-primary:hover:enabled { background: color-mix(in srgb, var(--cb-action) 85%, var(--cb-on-tonal)); }
+.cb-chips > .cb-btn-primary { margin-inline-start: auto; min-width: 64px; }
+.cb-btn:disabled { color: var(--dsw-alias-label-secondary); background: var(--dsw-alias-button-primary-dimmed); border-color: transparent; cursor: not-allowed; }
+.cb-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 232px), 1fr)); gap: 12px; align-items: stretch; }
 .cb-note {
   position: relative;
   display: flex;
   flex-direction: column;
   min-width: 0;
-  min-height: 126px;
+  min-height: 154px;
   box-sizing: border-box;
-  padding: 9px 12px 8px;
+  padding: 10px 14px 12px;
   border: 1px solid var(--dsw-alias-border-l1);
-  border-radius: var(--dsw-radius-panel, 12px);
+  border-radius: var(--cb-radius);
   background: var(--dsw-alias-bg-layer-1);
   cursor: pointer;
 }
-.cb-note:hover { border-color: var(--dsw-alias-border-l2); }
+.cb-note:hover { border-color: var(--dsw-alias-border-l2); box-shadow: 0 2px 5px var(--dsw-alias-border-l1); }
 .cb-note-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; min-height: 22px; margin-bottom: 5px; }
-.cb-note-title { margin: 0 0 4px; font-size: 14px; font-weight: 600; line-height: 1.4; word-break: break-word; }
+.cb-note-title { margin: 0 0 6px; font-size: 16px; font-weight: 600; line-height: 1.4; word-break: break-word; }
 .cb-note-open { padding: 0; border: 0; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
 .cb-note-open:focus-visible { outline: 2px solid var(--dsw-alias-border-selected); }
 .cb-drag-handle {
@@ -3131,7 +3327,7 @@ ${card.body}` : card.title,
   place-items: center;
   padding: 0;
   border: 0;
-  border-radius: 5px;
+  border-radius: 50%;
   background: transparent;
   color: var(--dsw-alias-label-secondary);
   cursor: grab;
@@ -3141,9 +3337,9 @@ ${card.body}` : card.title,
 .cb-drag-handle:hover, .cb-drag-handle:focus-visible { background: var(--dsw-alias-bg-layer-2); }
 .cb-drag-handle:active { cursor: grabbing; }
 .cb-note[data-cb-dragging] { opacity: .4; }
-.cb-note[data-cb-drop] { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: -2px; }
-.cb-note[data-cb-drop="before"] { box-shadow: inset 0 3px var(--dsw-alias-brand-primary); }
-.cb-note[data-cb-drop="after"] { box-shadow: inset 0 -3px var(--dsw-alias-brand-primary); }
+.cb-note[data-cb-drop] { outline: 2px solid var(--cb-accent); outline-offset: -2px; }
+.cb-note[data-cb-drop="before"] { box-shadow: inset 0 3px var(--cb-accent); }
+.cb-note[data-cb-drop="after"] { box-shadow: inset 0 -3px var(--cb-accent); }
 .cb-root .cb-drag-preview {
   position: absolute;
   z-index: 80;
@@ -3152,7 +3348,7 @@ ${card.body}` : card.title,
   user-select: none;
   overflow: hidden;
   will-change: transform;
-  border-color: var(--dsw-alias-brand-primary);
+  border-color: var(--cb-accent);
   background: var(--dsw-alias-bg-layer-1);
   box-shadow: var(--dsw-shadow-panel, 0 5px 16px var(--dsw-alias-border-l2));
 }
@@ -3194,12 +3390,23 @@ ${card.body}` : card.title,
   align-items: center;
   gap: 6px;
   margin-top: auto;
-  padding-top: 10px;
+  padding-top: 12px;
   color: var(--dsw-alias-label-secondary);
   font-size: 11px;
 }
-.cb-kind { display: inline-flex; gap: 5px; align-items: center; font-size: 11px; font-weight: 600; color: var(--dsw-alias-label-secondary); }
-.cb-kind::before { content: ''; width: 7px; height: 7px; flex: none; border-radius: 2px; background: var(--cb-kind, var(--dsw-alias-brand-primary)); }
+.cb-kind {
+  display: inline-flex;
+  align-items: center;
+  align-self: center;
+  gap: 6px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--cb-kind, var(--dsw-alias-brand-primary)) 10%, var(--cb-surface));
+  color: var(--dsw-alias-label-primary);
+  font-size: 12px;
+  font-weight: 500;
+}
+.cb-kind::before { content: ''; width: 6px; height: 6px; flex: none; border-radius: 50%; background: var(--cb-kind, var(--dsw-alias-brand-primary)); }
 .cb-actions { display: flex; gap: 2px; margin-left: auto; opacity: 0; transition: opacity 0.12s ease; }
 .cb-note:hover .cb-actions, .cb-note:focus-within .cb-actions, .cb-note:focus .cb-actions { opacity: 1; }
 .cb-actions-visible { opacity: 1; }
@@ -3225,17 +3432,36 @@ ${card.body}` : card.title,
   background: transparent;
   color: inherit;
   font: inherit;
-  outline: none;
+}
+.cb-edit-textarea:focus-visible, .cb-drawer-input:focus-visible {
+  outline: 2px solid var(--cb-accent);
+  outline-offset: 2px;
+  border-radius: 4px;
 }
 .cb-actions-edit { display: flex; gap: 6px; margin-left: auto; }
 .cb-empty {
-  margin-top: 8px;
-  padding: 28px 16px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  min-height: min(100%, 280px);
+  box-sizing: border-box;
+  padding: 20px 12px;
   text-align: center;
   color: var(--dsw-alias-label-secondary);
-  border: 1px dashed var(--dsw-alias-border-l1);
-  border-radius: var(--dsw-radius-panel, 12px);
 }
+.cb-empty-mark {
+  display: grid;
+  place-items: center;
+  width: 64px;
+  height: 64px;
+  border-radius: 22px;
+  color: var(--cb-on-tonal);
+  background: var(--cb-tonal);
+}
+.cb-empty p { margin: 0; font-size: 17px; font-weight: 500; color: var(--dsw-alias-label-primary); }
+.cb-empty .cb-btn { min-height: 36px; padding-inline: 18px; }
 .cb-error {
   display: flex;
   align-items: center;
@@ -3264,7 +3490,7 @@ ${card.body}` : card.title,
   color: var(--dsw-alias-label-primary);
   background: var(--dsw-alias-bg-overlay);
   border: 1px solid var(--dsw-alias-border-l2);
-  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.18);
+  box-shadow: 0 4px 12px var(--dsw-alias-border-l2);
 }
 .cb-toast-action {
   font: inherit;
@@ -3279,7 +3505,7 @@ ${card.body}` : card.title,
   position: absolute;
   inset: 0;
   z-index: 30;
-  background: rgba(0, 0, 0, 0.18);
+  background: var(--dsw-alias-bg-mask-1, var(--dsw-alias-border-l2));
 }
 .cb-drawer {
   position: absolute;
@@ -3287,25 +3513,26 @@ ${card.body}` : card.title,
   right: 0;
   bottom: 0;
   z-index: 31;
-  width: 420px;
+  width: clamp(420px, 42%, 560px);
+  border-radius: 20px 0 0 20px;
   max-width: 100%;
   display: flex;
   flex-direction: column;
   box-sizing: border-box;
   background: var(--dsw-alias-bg-base);
   border-left: 1px solid var(--dsw-alias-border-l1);
-  box-shadow: -10px 0 28px rgba(0, 0, 0, 0.18);
+  box-shadow: -4px 0 16px var(--dsw-alias-border-l2);
 }
 .cb-drawer-head {
   flex: none;
   display: flex;
   align-items: flex-start;
   gap: 8px;
-  padding: 14px 16px 10px;
+  padding: 18px 20px 14px;
   border-bottom: 1px solid var(--dsw-alias-border-l1);
 }
 .cb-drawer-titles { flex: 1; min-width: 0; }
-.cb-drawer-title { margin: 4px 0 0; font-size: 17px; font-weight: 600; line-height: 1.35; word-break: break-word; }
+.cb-drawer-title { margin: 4px 0 0; font-size: 21px; font-weight: 550; line-height: 1.35; word-break: break-word; }
 .cb-drawer-meta { display: flex; align-items: center; gap: 10px; color: var(--dsw-alias-label-secondary); font-size: 11px; }
 .cb-drawer-body {
   flex: 1 1 auto;
@@ -3314,16 +3541,14 @@ ${card.body}` : card.title,
   display: flex;
   flex-direction: column;
   gap: 18px;
-  padding: 14px 16px 18px;
+  padding: 16px 20px 20px;
 }
 .cb-drawer-text { margin: 0; white-space: pre-wrap; word-break: break-word; }
-.cb-drawer-actions { display: flex; gap: 8px; margin-top: 10px; }
+.cb-drawer-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
 .cb-section-title {
   margin: 0 0 8px;
-  font-size: 11px;
+  font-size: 13px;
   font-weight: 600;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
   color: var(--dsw-alias-label-secondary);
 }
 .cb-project-path {
@@ -3385,7 +3610,7 @@ ${card.body}` : card.title,
 }
 .cb-drawer-foot {
   flex: none;
-  padding: 10px 16px 12px;
+  padding: 12px 20px 16px;
   border-top: 1px solid var(--dsw-alias-border-l1);
 }
 .cb-drawer-foot-row { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
@@ -3407,7 +3632,7 @@ ${card.body}` : card.title,
   gap: 8px;
   margin-bottom: 8px;
   padding: 4px 8px;
-  border: 1px dashed var(--dsw-alias-border-l2);
+  border: 1px solid var(--dsw-alias-border-l2);
   border-radius: 8px;
   color: var(--dsw-alias-label-secondary);
   font-size: 12px;
@@ -3434,7 +3659,7 @@ ${card.body}` : card.title,
   flex: 1;
   min-height: 0;
 }
-.cb-scroll-split { display: flex; flex-direction: column; }
+.cb-scroll-split { container: cardbench-split / size; display: flex; flex-direction: column; }
 .cb-detail {
   grid-area: detail;
   min-width: 0;
@@ -3442,7 +3667,7 @@ ${card.body}` : card.title,
   display: flex;
   flex-direction: column;
   border: 1px solid var(--dsw-alias-border-l1);
-  border-radius: var(--dsw-radius-panel, 12px);
+  border-radius: var(--cb-radius);
   background: var(--dsw-alias-bg-layer-1);
   overflow: hidden;
 }
@@ -3456,11 +3681,10 @@ ${card.body}` : card.title,
 .cb-note-compact .cb-note-title { font-size: 13px; }
 .cb-note-compact .cb-note-body { -webkit-line-clamp: 1; font-size: 12px; }
 .cb-note-compact .cb-note-foot { padding-top: 4px; }
-.cb-note[data-current="true"] { border-color: var(--dsw-alias-border-selected); box-shadow: inset 3px 0 0 var(--dsw-alias-brand-primary); }
-.cb-archive-link { margin: 0; }
+.cb-note[data-current="true"] { border-color: var(--dsw-alias-border-selected); background: var(--cb-tonal); }
 @container cardbench (max-width: 660px) {
-  .cb-tabs { padding-inline: 12px; }
-  .cb-head { gap: 8px; padding: 10px 12px; }
+  .cb-head { padding: 12px var(--cb-gutter) 10px; }
+  .cb-title { font-size: 21px; }
   .cb-scroll { padding: 10px 12px; }
   .cb-dock { padding: 6px 12px 8px; }
   .cb-split { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(195px, 1fr); grid-template-areas: "rail" "detail"; gap: 8px; }
@@ -3475,14 +3699,33 @@ ${card.body}` : card.title,
   .cb-scroll-split { overflow-y: auto; }
 }
 @container cardbench (max-width: 520px) {
-  .cb-heading { flex: 1; }
-  .cb-archive-link { margin-left: auto; }
-  .cb-search-box { flex: 1; min-width: 45%; margin-left: 0; }
-  .cb-search { width: 100%; }
-  .cb-heading { min-width: 55%; }
+  .cb-head { gap: 8px; }
+  .cb-heading { flex: 1 1 100%; }
+  .cb-search-box { flex: 1; }
+  .cb-shortcut { display: none; }
   .cb-grid { grid-template-columns: 1fr; }
-  .cb-drawer { width: 100%; border-left: 0; }
+  .cb-drawer { width: 100%; border-left: 0; border-radius: 0; }
   .cb-drawer-backdrop { display: none; }
+  .cb-root-picker { flex: 1; }
+  .cb-root-picker select { flex: 1; max-width: none; }
+}
+/* If the dock and toolbar leave little reading room, let the whole detail
+   scroll with the panel. Its title and discussion box move with the body. */
+@container cardbench-split (max-height: 350px) {
+  .cb-split { flex: none; grid-template-rows: auto; }
+  .cb-detail .cb-drawer-body { flex: none; overflow: visible; }
+}
+@container cardbench-split (max-height: 350px) and (width > 660px) {
+  .cb-rail { position: sticky; top: 0; align-self: start; max-height: 100cqh; }
+}
+@container cardbench (max-width: 400px) {
+  .cb-tab, .cb-tool-btn { padding-inline: 10px; }
+  .cb-archive-link span, .cb-chips .cb-hint { display: none; }
+  .cb-refresh, .cb-archive-link { padding-inline: 0; }
+}
+@media (pointer: coarse) {
+  .cb-tab, .cb-tool-btn, .cb-view-btn, .cb-chip, .cb-btn, .cb-drag-handle, .cb-icon-btn { min-height: 44px; min-width: 44px; }
+  .cb-search-box, .cb-root-picker select { min-height: 44px; }
 }
 @media (prefers-reduced-motion: reduce) {
   .cb-actions { transition: none; }
@@ -3490,10 +3733,10 @@ ${card.body}` : card.title,
 `;
 
   // src/client/split-resizer.css
-  var split_resizer_default = '.cb-split-resizer { display: none; }\n@container cardbench (width > 660px) {\n  .cb-split {\n    grid-template-columns: minmax(0, var(--cb-primary-width, 65%)) 12px minmax(0, 1fr);\n    grid-template-areas: "detail resizer rail";\n    column-gap: 0;\n  }\n  .cb-split-resizer {\n    grid-area: resizer;\n    display: grid;\n    place-items: center;\n    cursor: col-resize;\n    touch-action: none;\n    user-select: none;\n    outline-offset: -2px;\n  }\n  .cb-split-resizer::after {\n    content: "";\n    width: 3px;\n    height: 32px;\n    border-radius: 3px;\n    background: var(--dsw-alias-border-l1);\n  }\n  .cb-split-resizer:is(:hover, :focus-visible, [data-dragging])::after {\n    background: var(--dsw-alias-brand-primary);\n  }\n  .cb-split-resizer:focus-visible { outline: 2px solid var(--dsw-alias-border-selected); }\n}\n';
+  var split_resizer_default = '.cb-split-resizer { display: none; }\n@container cardbench (width > 660px) {\n  .cb-split {\n    grid-template-columns: minmax(0, var(--cb-primary-width, 65%)) 12px minmax(0, 1fr);\n    grid-template-areas: "detail resizer rail";\n    column-gap: 0;\n  }\n  .cb-split-resizer {\n    grid-area: resizer;\n    display: grid;\n    place-items: center;\n    cursor: col-resize;\n    touch-action: none;\n    user-select: none;\n    outline-offset: -2px;\n  }\n  .cb-split-resizer::after {\n    content: "";\n    width: 3px;\n    height: 32px;\n    border-radius: 3px;\n    background: var(--dsw-alias-border-l1);\n  }\n  .cb-split-resizer:is(:hover, :focus-visible, [data-dragging])::after {\n    background: var(--cb-accent);\n  }\n  .cb-split-resizer:focus-visible { outline: 2px solid var(--dsw-alias-border-selected); }\n}\n';
 
   // src/client/idea-tree.css
-  var idea_tree_default = ".cb-idea-tree {\n  display: grid;\n  grid-template-columns: minmax(180px, .85fr) minmax(0, 1.65fr);\n  align-items: start;\n  gap: 12px;\n  min-width: 0;\n}\n.cb-tree-map, .cb-tree-detail {\n  min-width: 0;\n  box-sizing: border-box;\n  border: 1px solid var(--dsw-alias-border-l1);\n  border-radius: var(--dsw-radius-panel, 12px);\n  background: var(--dsw-alias-bg-layer-1);\n}\n.cb-tree-map { overflow: hidden; }\n.cb-tree-heading {\n  margin: 0;\n  padding: 11px 14px;\n  font-size: 13px;\n  font-weight: 600;\n  border-bottom: 1px solid var(--dsw-alias-border-l1);\n}\n.cb-tree-rows { padding: 6px; max-height: 65vh; overflow: auto; }\n.cb-tree-row {\n  position: relative;\n  display: flex;\n  align-items: center;\n  min-height: 32px;\n  padding-inline-start: calc(3px + var(--cb-tree-indent) * 13px);\n  gap: 2px;\n  border-radius: 6px;\n}\n.cb-tree-row:hover { background: var(--dsw-alias-bg-layer-2); }\n.cb-tree-row[data-selected] {\n  background: var(--dsw-alias-bg-layer-2);\n  box-shadow: inset 2px 0 0 var(--dsw-alias-brand-primary);\n}\n.cb-tree-row button, .cb-tree-path button {\n  color: inherit; font: inherit; background: transparent; border: 0; cursor: pointer;\n}\n.cb-tree-row button:focus-visible, .cb-tree-path button:focus-visible,\n.cb-tree-form :is(textarea, input):focus-visible {\n  outline: 2px solid var(--dsw-alias-border-selected); outline-offset: -1px;\n}\n.cb-tree-toggle, .cb-tree-leaf {\n  display: grid;\n  place-items: center;\n  width: 20px;\n  flex: 0 0 20px;\n  height: 27px;\n  box-sizing: border-box;\n}\n.cb-tree-toggle { padding: 0; border-radius: 5px; }\n.cb-tree-toggle:hover { box-shadow: inset 0 0 0 1px var(--dsw-alias-border-l2); }\n.cb-tree-leaf::before {\n  content: '';\n  width: 6px; height: 9px;\n  border-inline-start: 1px solid var(--dsw-alias-border-l2);\n  border-bottom: 1px solid var(--dsw-alias-border-l2);\n  transform: translateY(-2px);\n}\n.cb-tree-select {\n  flex: 1; min-width: 0;\n  display: flex; align-items: center; gap: 7px;\n  text-align: start; padding: 6px 8px 6px 0;\n  border-radius: 5px;\n}\n.cb-tree-row-title { min-width: 0; overflow-wrap: anywhere; }\n.cb-tree-row[data-selected] .cb-tree-row-title { font-weight: 600; }\n.cb-tree-tag {\n  flex: none; padding: 0 5px; color: var(--dsw-alias-label-secondary); font-size: 10px;\n  border-radius: 4px; border: 1px solid var(--dsw-alias-border-l1);\n}\n.cb-tree-session-icon {\n  position: relative; flex: none; width: 10px; height: 7px; border-radius: 3px;\n  border: 1px solid var(--dsw-alias-label-secondary); margin-inline-start: auto;\n}\n.cb-tree-session-icon::after {\n  content: ''; position: absolute; left: 2px; bottom: -3px; height: 3px;\n  border-inline-start: 1px solid var(--dsw-alias-label-secondary); transform: skew(-25deg);\n}\n.cb-tree-detail { padding: 14px 16px 16px; }\n.cb-tree-path { display: flex; flex-wrap: wrap; align-items: baseline; gap: 5px; margin-bottom: 16px; }\n.cb-tree-path, .cb-tree-meta { color: var(--dsw-alias-label-secondary); font-size: 11px; }\n.cb-tree-path button { padding: 0; text-decoration: underline; text-underline-offset: 2px; }\n.cb-tree-path > * { max-width: 100%; overflow-wrap: anywhere; }\n.cb-tree-meta { display: flex; gap: 8px; align-items: center; }\n.cb-tree-node-title { margin: 3px 0 12px; line-height: 1.3; font-size: 20px; font-weight: 600; overflow-wrap: anywhere; }\n.cb-tree-content { margin: 12px 0 16px; }\n.cb-tree-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }\n.cb-tree-actions .cb-link { margin: 0; }\n.cb-tree-form {\n  display: grid; gap: 9px; margin-top: 14px; padding-top: 12px;\n  border-top: 1px solid var(--dsw-alias-border-l1);\n}\n.cb-tree-form label { display: grid; gap: 4px; color: var(--dsw-alias-label-secondary); font-size: 12px; }\n.cb-tree-context { margin: 0; color: var(--dsw-alias-label-secondary); font-size: 12px; overflow-wrap: anywhere; }\n.cb-tree-form :is(input, textarea) {\n  box-sizing: border-box; width: 100%; padding: 7px 9px;\n  border: 1px solid var(--dsw-alias-border-l2); border-radius: 7px;\n  background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary); font: inherit;\n}\n.cb-tree-form textarea { resize: vertical; min-height: 68px; }\n.cb-tree-detail .cb-drawer-error { margin: 10px 0 0; overflow-wrap: anywhere; }\n.cb-turn-history { margin-top: 16px; padding-top: 11px; border-top: 1px solid var(--dsw-alias-border-l1); }\n.cb-turn-history header { display: flex; align-items: baseline; flex-wrap: wrap; gap: 10px; }\n.cb-turn-history h3 { margin: 0; font-size: 13px; }\n.cb-turn-history .cb-link { margin: 0; }\n.cb-turn-content { margin-top: 9px; }\n.cb-turn-meta { display: flex; flex-wrap: wrap; gap: 4px 9px; color: var(--dsw-alias-label-secondary); font-size: 12px; }\n.cb-turn-meta strong { color: var(--dsw-alias-label-primary); }\n.cb-turn-records h4 { margin: 12px 0 4px; font-size: 12px; color: var(--dsw-alias-label-secondary); }\n.cb-turn-text {\n  white-space: pre-wrap;\n  overflow-wrap: anywhere;\n  margin: 3px 0 7px;\n  padding-inline-start: 8px;\n  border-inline-start: 2px solid var(--dsw-alias-border-l2);\n}\n.cb-turn-empty { margin: 4px 0; font-size: 12px; color: var(--dsw-alias-label-secondary); }\n.cb-turn-error { margin: 5px 0; color: var(--dsw-alias-state-error-primary); overflow-wrap: anywhere; }\n.cb-turn-content > .cb-btn { margin-top: 5px; }\n@container cardbench (max-width: 650px) {\n  .cb-idea-tree { grid-template-columns: minmax(0, 1fr); align-content: start; gap: 8px; }\n  .cb-tree-rows { max-height: 34vh; }\n  .cb-tree-detail { padding: 11px 12px 12px; }\n  .cb-tree-path { margin-bottom: 9px; }\n}\n";
+  var idea_tree_default = ".cb-idea-tree {\n  display: grid;\n  grid-template-columns: minmax(188px, .85fr) minmax(0, 1.65fr);\n  align-items: start;\n  gap: clamp(12px, 1.6cqi, 24px);\n  min-width: 0;\n}\n.cb-tree-map, .cb-tree-detail {\n  min-width: 0;\n  box-sizing: border-box;\n  border: 1px solid var(--dsw-alias-border-l1);\n  border-radius: 16px;\n  background: var(--dsw-alias-bg-layer-1);\n}\n.cb-tree-map { overflow: hidden; background: var(--dsw-alias-bg-base); }\n.cb-tree-heading {\n  margin: 0;\n  padding: 16px 18px 6px;\n  font-size: 14px;\n  font-weight: 600;\n}\n.cb-tree-rows { padding: 6px; max-height: 65vh; overflow: auto; }\n.cb-tree-row {\n  position: relative;\n  display: flex;\n  align-items: center;\n  min-height: 40px;\n  padding-inline-start: calc(4px + var(--cb-tree-indent) * clamp(6px, .85cqi, 13px));\n  border-radius: 12px;\n}\n.cb-tree-row:hover { background: var(--dsw-alias-bg-layer-2); }\n.cb-tree-row[data-selected] {\n  background: var(--cb-tonal);\n  color: var(--cb-on-tonal);\n}\n.cb-tree-row button, .cb-tree-path button {\n  color: inherit; font: inherit; background: transparent; border: 0; cursor: pointer;\n}\n.cb-tree-row button:focus-visible, .cb-tree-path button:focus-visible,\n.cb-tree-form :is(textarea, input):focus-visible {\n  outline: 2px solid var(--dsw-alias-border-selected); outline-offset: -1px;\n}\n.cb-tree-toggle, .cb-tree-leaf {\n  display: grid;\n  place-items: center;\n  width: 28px;\n  flex: 0 0 28px;\n  height: 32px;\n  box-sizing: border-box;\n}\n.cb-tree-toggle { padding: 0; border-radius: 50%; }\n.cb-tree-toggle:hover { background: var(--dsw-alias-bg-layer-2); }\n.cb-tree-chevron {\n  width: 7px; height: 7px;\n  border: solid currentColor;\n  border-width: 0 1.5px 1.5px 0;\n  transform: rotate(-45deg);\n}\n.cb-tree-chevron[data-expanded] { transform: rotate(45deg) translate(-1px, -1px); }\n.cb-tree-leaf::before {\n  content: '';\n  width: 6px; height: 9px;\n  border-inline-start: 1px solid var(--dsw-alias-border-l2);\n  border-bottom: 1px solid var(--dsw-alias-border-l2);\n  transform: translateY(-2px);\n}\n.cb-tree-select {\n  flex: 1; min-width: 0;\n  display: flex; align-items: center; gap: 7px;\n  text-align: start; padding: 7px 10px 7px 2px; min-height: 36px;\n  border-radius: 8px;\n}\n.cb-tree-row-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n.cb-tree-row[data-selected] .cb-tree-row-title { font-weight: 600; }\n.cb-tree-tag {\n  flex: none; padding: 1px 7px; color: var(--dsw-alias-label-secondary); font-size: 12px;\n  border-radius: 999px; border: 1px solid var(--dsw-alias-border-l1);\n}\n.cb-tree-session-icon {\n  position: relative; flex: none; width: 10px; height: 7px; border-radius: 3px;\n  border: 1px solid var(--dsw-alias-label-secondary); margin-inline-start: auto;\n}\n.cb-tree-session-icon::after {\n  content: ''; position: absolute; left: 2px; bottom: -3px; height: 3px;\n  border-inline-start: 1px solid var(--dsw-alias-label-secondary); transform: skew(-25deg);\n}\n.cb-tree-detail { padding: clamp(16px, 2.2cqi, 32px); }\n.cb-tree-path { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 16px; }\n.cb-tree-path, .cb-tree-meta { color: var(--dsw-alias-label-secondary); font-size: 12px; }\n.cb-tree-path button { padding: 4px; border-radius: 6px; text-align: start; }\n.cb-tree-path button:hover { background: var(--dsw-alias-bg-layer-2); }\n.cb-tree-path > * { max-width: 100%; overflow-wrap: anywhere; }\n.cb-tree-meta { display: flex; gap: 8px; align-items: center; }\n.cb-tree-node-title { margin: 4px 0 16px; line-height: 1.3; font-size: clamp(20px, 2.2cqi, 26px); font-weight: 550; overflow-wrap: anywhere; }\n.cb-tree-content { margin: 12px 0 20px; }\n.cb-tree-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }\n.cb-tree-actions .cb-link { margin: 0; }\n.cb-tree-form {\n  display: grid; gap: 12px; margin-top: 16px; padding: 14px;\n  border-radius: 12px; background: var(--dsw-alias-bg-base);\n}\n.cb-tree-form label { display: grid; gap: 4px; color: var(--dsw-alias-label-secondary); font-size: 12px; }\n.cb-tree-context { margin: 0; color: var(--dsw-alias-label-secondary); font-size: 12px; overflow-wrap: anywhere; }\n.cb-tree-form :is(input, textarea) {\n  box-sizing: border-box; width: 100%; padding: 10px 12px;\n  border: 1px solid var(--dsw-alias-border-l2); border-radius: 10px;\n  background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); font: inherit; font-size: 14px;\n}\n.cb-tree-form textarea { resize: vertical; min-height: 68px; }\n.cb-tree-detail .cb-drawer-error { margin: 10px 0 0; overflow-wrap: anywhere; }\n.cb-turn-history { margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--dsw-alias-border-l1); }\n.cb-turn-history header { display: flex; align-items: baseline; flex-wrap: wrap; gap: 10px; }\n.cb-turn-history h3 { margin: 0; font-size: 14px; font-weight: 600; }\n.cb-turn-history .cb-link { margin: 0; }\n.cb-turn-content { margin-top: 9px; }\n.cb-turn-meta { display: flex; flex-wrap: wrap; gap: 4px 9px; color: var(--dsw-alias-label-secondary); font-size: 12px; }\n.cb-turn-meta strong { color: var(--dsw-alias-label-primary); }\n.cb-turn-records h4 { margin: 12px 0 4px; font-size: 12px; color: var(--dsw-alias-label-secondary); }\n.cb-turn-text {\n  white-space: pre-wrap;\n  overflow-wrap: anywhere;\n  margin: 3px 0 7px;\n  padding-inline-start: 8px;\n  border-inline-start: 2px solid var(--dsw-alias-border-l2);\n}\n.cb-turn-empty { margin: 4px 0; font-size: 12px; color: var(--dsw-alias-label-secondary); }\n.cb-turn-error { margin: 5px 0; color: var(--dsw-alias-state-error-primary); overflow-wrap: anywhere; }\n.cb-turn-content > .cb-btn { margin-top: 5px; }\n@container cardbench (max-width: 650px) {\n  .cb-idea-tree { grid-template-columns: minmax(0, 1fr); align-content: start; gap: 8px; }\n  .cb-tree-rows { max-height: 34vh; }\n  .cb-tree-detail { padding: 16px; }\n  .cb-tree-path { margin-bottom: 9px; }\n}\n@media (pointer: coarse) {\n  .cb-tree-toggle, .cb-tree-leaf { width: 44px; flex-basis: 44px; height: 44px; }\n  .cb-tree-select, .cb-tree-path button { min-height: 44px; }\n}\n";
 
   // src/client/entry.js
   window.__ModuleLoader__.load({

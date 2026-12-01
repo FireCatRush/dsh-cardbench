@@ -42,8 +42,17 @@ export function createSplitResizer(React) {
       const startX = event.clientX
       const pointerId = event.pointerId
       let next = width
+      let displayed = width
       let frame = null
       const percentageAt = x => boundedWidth(width + direction * (x - startX) * 100 / span)
+
+      function preview(value) {
+        if (value === displayed) return
+        displayed = value
+        parent.style.setProperty('--cb-primary-width', value + '%')
+        bar.setAttribute('aria-valuenow', String(value))
+        bar.setAttribute('aria-valuetext', value + '%')
+      }
 
       function move(e) {
         if (e.pointerId !== pointerId) return
@@ -51,7 +60,7 @@ export function createSplitResizer(React) {
         if (frame !== null) return
         frame = win.requestAnimationFrame(() => {
           frame = null
-          setWidth(next)
+          preview(next)
         })
       }
       function cleanup() {
@@ -68,7 +77,7 @@ export function createSplitResizer(React) {
       }
       function cancel() {
         cleanup()
-        setWidth(width)
+        preview(width)
       }
       function interrupted(e) {
         if (e.pointerId === pointerId) cancel()
@@ -84,8 +93,9 @@ export function createSplitResizer(React) {
         if (!bar.getClientRects().length) return cancel()
         const final = percentageAt(e.clientX)
         cleanup()
+        preview(final)
         setWidth(final)
-        saveWidth(final)
+        if (final !== width) saveWidth(final)
       }
 
       event.preventDefault()

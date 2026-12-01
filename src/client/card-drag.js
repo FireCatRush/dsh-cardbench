@@ -2,9 +2,8 @@
  * One pointer gesture. Keep its preview and hover target outside React.
  * Capturing on the handle allows touch and pen input to leave its bounds.
  */
-export function startCardDrag(event, onDrop) {
+export function startCardDrag(event, handle, onDrop) {
   if (!event.isPrimary || event.button !== 0) return
-  const handle = event.currentTarget
   const source = handle.closest('[data-cb-card]')
   const surface = source?.closest('[data-cb-arrangement]')
   const panel = surface?.closest('.cb-root')

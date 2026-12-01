@@ -7,7 +7,7 @@ Cardbench 是一个 DSH 插件。可以在白板上整理卡片，在想法树�
 ## 功能
 
 - **贴**：底部常驻输入框，`Enter` 贴上，`Shift+Enter` 换行；首行是标题，余下是正文
-- **看**：网格显示卡片预览。切到「并排」后，主窗显示当前卡片的正文、项目和讨论，侧列用来切换卡片。窄屏将侧列收成横向卡片带
+- **看**：顶栏切换白板和想法树，也能打开归档箱。白板支持搜索、网格预览和并排阅读。并排时主窗显示卡片正文、项目和讨论，窄屏将侧列收成横向卡片带
 - **排**：拖动卡片手柄调整顺序，或聚焦手柄后用方向键移动。默认按最近更新排列。布局、分隔条宽度和手动顺序由当前浏览器保存
 - **贴代码**：正文支持用三个反引号围住的代码块，保留缩进和换行。网格显示预览，详情可查看完整代码
 - **接数据**：详情里点「插入数据」可以粘贴任意 JSON。其他插件、Agent 和已获 DSH 授权的程序也能将带类型、版本与来源的数据贴进卡片，或原位更新它
@@ -39,7 +39,7 @@ dsh plugin --profile <profile-name> add "<path-to-this-repo>"
 要按版本测试升级，可在仓库运行 `npm pack`。关闭该测试实例，在**安装时的同一个 profile** 对新版压缩包再次执行 `add`，然后重新启动。以 Web profile 为例：
 
 ```powershell
-dsh plugin --profile web add "D:\packages\dsh-cardbench-0.0.5.tgz"
+dsh plugin --profile web add "D:\packages\dsh-cardbench-0.0.6.tgz"
 dsh plugin --profile web list --depth 0 --json
 ```
 

@@ -2,9 +2,10 @@ export function createNoteViews({ React, controller, tr, format, CardBody, DragH
   const h = React.createElement
   const {
     set, useStore, splitNote, createNote, openCard,
-    changeNoteStatus, elements, KIND_ORDER, getThreadsFor,
+    changeNoteStatus, elements, KIND_ORDER,
   } = controller
-  const { kindLabel, kindColor, relTime } = format
+  const { kindLabel, kindColor } = format
+  const NotePreview = React.memo(CardBody)
 
   function Composer() {
     const s = useStore()
@@ -56,45 +57,43 @@ export function createNoteViews({ React, controller, tr, format, CardBody, DragH
     )
   }
 
-  function NoteStatusButton({ card, className }) {
-    const s = useStore()
+  function NoteStatusButton({ card, className, busy, hasThreads }) {
     const action = card.pendingAction || (card.status === 'active' ? 'archive' : 'restore')
-    const hasThreads = getThreadsFor(card.id).length > 0
     const label = card.pendingAction
       ? tr(action === 'archive' ? 'retryArchive' : 'retryRestore')
       : tr(action === 'restore' ? 'restore' : (hasThreads ? 'tearWithSessions' : 'tear'))
     return h('button', {
       type: 'button',
       className,
-      disabled: s.busy || s.discussBusy || Boolean(card.pendingDiscussion),
+      disabled: busy || Boolean(card.pendingDiscussion),
       title: card.pendingDiscussion ? tr('pendingDiscussion') : undefined,
       onClick: () => void changeNoteStatus(card, action),
     }, label)
   }
 
-  function NoteStatusError({ card }) {
-    const s = useStore()
-    const message = s.noteErrors[card.id] || (card.pendingAction ? tr('syncPending') : '')
+  function NoteStatusError({ card, error }) {
+    const message = error || (card.pendingAction ? tr('syncPending') : '')
     return message ? h('p', { className: 'cb-note-error', role: 'alert' }, message) : null
   }
 
-  function NoteCard({ card, arrangement, compact = false, current = false }) {
-    const activeThreads = getThreadsFor(card.id).filter(thread => !thread.archivedAt).length
+  function NoteCard({ card, threads, busy, error, timeLabel, localeKey, compact = false, current = false }) {
+    const activeThreads = threads.filter(thread => !thread.archivedAt).length
 
     return h('article', {
-      ...arrangement.cardProps(card.id),
+      'data-cb-card': card.id,
       className: compact ? 'cb-note cb-note-compact' : 'cb-note',
       'data-current': current || undefined,
       style: { '--cb-kind': kindColor(card.kind) },
       'aria-label': card.title,
       onClick: (event) => {
-        if (event.target && typeof event.target.closest === 'function' && event.target.closest('button')) return
+        const control = event.target.closest('button, a, input, select, textarea, label, summary, [contenteditable], [role="button"], [role="link"], [tabindex]')
+        if (event.defaultPrevented || (control && event.currentTarget.contains(control))) return
         if (!current) openCard(card.id)
       },
     },
     h('div', { className: 'cb-note-head' },
       h('span', { className: 'cb-kind' }, kindLabel(card.kind)),
-      h(DragHandle, { ...arrangement.handleProps(card.id), label: tr('moveCard').replace('{title}', card.title) })),
+      h(DragHandle, { label: tr('moveCard').replace('{title}', card.title) })),
     h('h2', { className: 'cb-note-title' },
       h('button', {
         type: 'button',
@@ -102,18 +101,18 @@ export function createNoteViews({ React, controller, tr, format, CardBody, DragH
         'aria-current': current ? 'true' : undefined,
         onClick: () => { if (!current) openCard(card.id) },
       }, card.title)),
-    card.body || card.blocks?.length ? h(CardBody, { body: card.body, blocks: card.blocks, preview: true }) : null,
-    !compact && h(NoteStatusError, { card }),
+    card.body || card.blocks?.length ? h(NotePreview, { body: card.body, blocks: card.blocks, preview: true, localeKey }) : null,
+    !compact && h(NoteStatusError, { card, error }),
     h('div', { className: 'cb-note-foot' },
-      h('time', { dateTime: card.updatedAt }, relTime(card.updatedAt)),
+      h('time', { dateTime: card.updatedAt }, timeLabel),
       activeThreads > 0
         ? h('span', { className: 'cb-thread-count' }, tr('threadCount').replace('{n}', String(activeThreads)))
         : null,
       !compact && h('div', { className: card.pendingAction || card.status === 'archived' ? 'cb-actions cb-actions-visible' : 'cb-actions' },
-        h(NoteStatusButton, { card, className: 'cb-icon-btn' }),
+        h(NoteStatusButton, { card, className: 'cb-icon-btn', busy, hasThreads: threads.length > 0 }),
       ),
       compact && card.pendingAction ? h('span', { className: 'cb-note-error' }, tr('syncPending')) : null,
     ))
   }
-  return { Composer, NoteCard, NoteStatusButton, NoteStatusError }
+  return { Composer, NoteCard: React.memo(NoteCard), NoteStatusButton, NoteStatusError }
 }

@@ -1,0 +1,21 @@
+const paths = {
+  board: 'M4 4h7v9H4z M14 4h6v5h-6z M14 12h6v8h-6z M4 16h7v4H4z',
+  tree: 'M4 3.5h5v5H4z M15 10h5v5h-5z M15 17.5h5v5h-5z M6.5 8.5v9a2.5 2.5 0 0 0 2.5 2.5h6 M6.5 12.5H15',
+  archive: 'M3.5 4.5h17v4h-17z M5 8.5v10a1.5 1.5 0 0 0 1.5 1.5h11a1.5 1.5 0 0 0 1.5-1.5v-10 M10 12.5h4',
+  back: 'm10 5-7 7 7 7 M3 12h17',
+  refresh: 'M20 9a8 8 0 1 0 .2 5 M20 4.5V9h-4.5',
+  search: 'M15.5 15.5 21 21 M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 0 1 15 0z',
+  grid: 'M4 4h6.5v6.5H4z M13.5 4H20v6.5h-6.5z M4 13.5h6.5V20H4z M13.5 13.5H20V20h-6.5z',
+  split: 'M3 4.5h18v15H3z M14.5 4.5v15 M14.5 12H21',
+  note: 'M6 3.5h12A1.5 1.5 0 0 1 19.5 5v9.5l-6 6H6A1.5 1.5 0 0 1 4.5 19V5A1.5 1.5 0 0 1 6 3.5z M13.5 20v-4a1.5 1.5 0 0 1 1.5-1.5h4 M8 8h8 M8 11.5h5',
+}
+
+export function createBoardIcon(React) {
+  return function BoardIcon({ name, size = 18 }) {
+    return React.createElement('svg', {
+      className: 'cb-glyph', width: size, height: size, viewBox: '0 0 24 24',
+      fill: 'none', stroke: 'currentColor', strokeWidth: 1.7,
+      strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true,
+    }, React.createElement('path', { d: paths[name] }))
+  }
+}
