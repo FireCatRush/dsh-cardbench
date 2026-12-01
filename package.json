@@ -17,7 +17,8 @@
     "src/client/client.js",
     "src/locale",
     "src/cordis.patch.yml",
-    "src/icon.svg"
+    "src/icon.svg",
+    "!**/AGENTS.md"
   ],
   "engines": {
     "node": ">=22",

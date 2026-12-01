@@ -1,53 +1,33 @@
-# AGENTS.md · 在本项目里工作的规则
+# 在 Cardbench 仓库工作
 
-> 给任何接手本项目的 AI 会话。**先读完本文件再动手。** 人类可读的产品说明见 `README.md`。
-> 仓库根 = **可安装的插件包**；开发资料全部在 `.dev_content/`（不进发布包）。
+先读 [README](README.md) 了解用户怎样在 DSH 里贴卡、拆分想法和继续讨论，然后运行 `git status` 看当前分支及已有改动。
 
-## 0. 开工前必读（按顺序，5 分钟）
+## 按改动范围阅读
 
-1. `README.md` — 产品是什么、怎么装
-2. `.dev_content/README.md` — 开发工作区索引、源码布局、常用命令（本地目录，当前不入库）
-3. `.dev_content/docs/04-log.md` — **只看最新一条**，了解上次停在哪
-4. `.dev_content/docs/05-pitfalls.md` — **动手前逐条过一遍**，这些坑都是真实踩过的
-5. 只有需要改架构时才读 `.dev_content/docs/03-plan.md`；查 DSH API 结论看 `.dev_content/research/`
+本文件适用于整个仓库。进入子目录后，沿目标文件的路径逐层阅读 `AGENTS.md`。例如，改想法树界面要读源码规则、客户端规则，再读视图规则。
 
-## 1. 硬规则
+| 位置 | 何时读 |
+| --- | --- |
+| [src](src/AGENTS.md) | 改产品源码、共享协议、翻译、图标或插件清单 |
+| [src/host](src/host/AGENTS.md) | 改卡片存储、数据接入、会话绑定、归档或卸载逻辑 |
+| [src/client](src/client/AGENTS.md) | 改客户端装配、状态、刷新、拖动或渲染性能 |
+| [src/client/views](src/client/views/AGENTS.md) | 改页面、卡片、想法树、表单或键盘交互 |
 
-| 规则 | 原因 |
-|---|---|
-| 写任何文件用 **UTF-8 无 BOM** | PowerShell `Set-Content` 会写 GBK 或加 BOM，能把项目弄坏（见坑 P06/P07/P16） |
-| 客户端插件 **factory 必须 `return { inject, apply }`** | 用 `module.exports` 会抛 ReferenceError 且被静默吞掉（见坑 P01） |
-| 每个 UI 座位（slot）**单独注册、单独 try/catch** | 塞进同一个 `ctx.effect` 会让一个失败带走全部（见坑 P02） |
-| Host **零外部依赖**，客户端只 `require('react')` | link 安装的包目录没有 `node_modules`；Harness Client 包明令禁止（P13/官方 practices） |
-| 不要碰 `C:\Users\chenmx\.dsh\profiles\desktop` | v0 验收前只允许在隔离 DSH_HOME 里实验 |
-| 不要碰 `E:\workspace\dsh-dev\dsh-cardbench\.dev_content\local-home`（除非起实例） | 那是隔离实例的 profile 与数据 |
-| 改动前先 `git status`；提交前跑 `npm run check` | `main` 必须始终保持可验证 |
-| `.dev_content/` **整个目录当前不入库**（MVP 验证阶段） | 里面有研究、需求、日志、验证脚本和隔离实例（`local-home/`）；等有正式测试再决定怎么纳入 |
-| 产品源码只写 `src/`；仓库根只放清单（`package.json`）、`README.md`、`AGENTS.md`、`scripts/check.mjs` | 仓库干净、发布包可预测 |
+仓库根目录可以直接安装为 DSH 插件。产品代码放在 `src/`，仓库自检放在 `scripts/`。README 面向用户，接口细节随对应的集成文档维护。文本文件统一使用 UTF-8 无 BOM。
 
-## 2. 验证方式（不要只靠“看起来对”）
+## 开发和验证
 
-1. **仓库自检**：`npm run check`（UTF-8/BOM、JS 语法、JSON、Markdown 链接）
-2. **客户端契约**：`node .dev_content/scripts/client-smoke.mjs`（factory 返回值、两台座位、双语字典）
-3. **端到端**：`node .dev_content/scripts/verify-v0.mjs <baseUrl> <launchToken>`（鉴权、CRUD、并发、错误码）
-4. **GUI**：起隔离实例，人类点一次；无法自动化的部分要在日志里如实写明「未验证」
-5. 任何「通过」都要能指到证据（文件行号 / 命令输出 / 日志），**不要写“应该可以”**
+1. 从最新的 `main` 建主题分支，如 `feat/idea-tree` 或 `fix/session-archive`。一次完成一个能单独验证的改动。
+2. 使用 Node.js 22 或更高版本。首次构建运行 `npm ci`。客户端输入文件有改动时，运行 `npm run build` 并把生成的单文件一并提交。
+3. 提交前运行 `npm run check`。它检查编码、语法、JSON、文档链接，以及数据块、归档和会话导航的契约。涉及打包时运行 `npm pack --dry-run --json` 核对清单。
+4. 验收宿主行为用独立的 `DSH_HOME` 和测试 profile。在隔离实例验证 UI 时实际操作受影响的流程。实验数据只随对应的实例使用，保留日常桌面 profile 和已有测试数据。
+5. 用 `<type>: <summary>` 提交已验证的小步。合回前确认工作区干净，在版本里程碑打标签。推送后核对远端 `main`，已合入且没有开放 PR 的主题分支可以清理。交接时附上验证命令和结果，标明未验证的部分。
 
-## 3. 工作方式
+## 有本地开发资料时
 
-- 一次只推进一个竖切，做完在 `.dev_content/docs/04-log.md` 顶部加一条（日期 / 做了什么 / 结论 / 证据 / 下一步）
-- 每完成一个可验证的小步就 commit（`<type>: <summary>`），里程碑结束打 tag；不要把一周的改动攒成一次提交
-- 分支从 `main` 切：`feat/<topic>`、`fix/<topic>`、`docs/<topic>`；合回前 `git status` 必须干净、`npm run check` 必须过
-- 新踩的坑立刻进 `.dev_content/docs/05-pitfalls.md`，固定六段：**踩到时的场景 → 现象 → 排查过程（哪些没用 / 哪些有用）→ 根因 → 最终结果（解决 / 妥协 / 废弃）→ 规则**
-- 「结果」必须三选一并写代价：**解决**（根因消除）/ **妥协**（有硬限制，改用替代方案）/ **废弃**（放弃这条路，换别的）
-- 需求变更先进 `.dev_content/docs/02-requirements.md`，不要直接改代码
-- 架构决策变更先进 `.dev_content/docs/03-plan.md` 的 ADR，写清「原来怎么想 / 为什么改 / 证据」
-- 口头结论不算数：结论要落在上面这些文件里，否则新会话接不上
+`.dev_content/` 保存本机研究、测试脚本、日志和隔离数据，整目录由 Git 忽略。新克隆可直接使用上面的仓库命令。已有本地资料的工作区沿用以下交接方式。
 
-## 4. 项目边界
-
-- **只做** DSH 插件（Host 半 + Client 半），不另起服务、不嵌 iframe、不引第三方 UI 库
-- **复用宿主**：模型用 `ctx.llm`、会话用原生 session、定时用 `ctx.schedule`、后台用 `ctx.jobs`
-- **不做**：自己实现对话树引擎、自己写 cron、自己存凭据
-- 交付形态：Host 可读源码 + Client 单文件可读 bundle，`engines.dsh` 精确声明
-- M1 的 `spike/` 已于 2026-11-27 删除；可核实的结论都在 `.dev_content/docs/05-pitfalls.md` 与 `research/`，从 asar 重抽源码用 `.dev_content/scripts/research/extract.mjs`
+- 开工先读 `.dev_content/README.md`、`docs/04-log.md` 最新一条、`docs/05-pitfalls.md` 各条记录。此处的 `docs/` 与 `research/` 均相对于 `.dev_content/`。
+- 需求调整先记入 `docs/02-requirements.md`。架构改变时在 `docs/03-plan.md` 的 ADR 写清原方案、变更原因和证据。DSH API 的实测结论在 `research/`。
+- 按改动选择索引里的客户端契约或隔离端到端脚本。完成后在 `docs/04-log.md` 顶部记录日期、改动、结论、证据与下一步。
+- 新问题在 `docs/05-pitfalls.md` 按场景、现象、排查过程、根因、结果、规则六段记录。结果选「解决」「妥协」或「废弃」，说明代价。

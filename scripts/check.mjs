@@ -74,6 +74,9 @@ function checkMarkdownLinks(file, text) {
 }
 
 for (const file of walk(root)) {
+  const ext = extname(file).toLowerCase()
+  // Product screenshots are binary. Markdown links to them are still checked.
+  if (ext === '.png') continue
   const rel = toPosix(relative(root, file))
   const buf = readFileSync(file)
 
@@ -89,8 +92,6 @@ for (const file of walk(root)) {
     continue
   }
   fileCount++
-
-  const ext = extname(file).toLowerCase()
 
   if (SYNTAX_EXTS.has(ext)) {
     const result = spawnSync(process.execPath, ['--check', file], { encoding: 'utf8' })
