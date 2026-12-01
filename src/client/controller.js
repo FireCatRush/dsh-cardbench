@@ -384,23 +384,27 @@ export function createBoardController(React, tr, clientServices) {
   }
 
   function reportThreadError(error, thread, version) {
-    if (error?.code === 'stale_revision' && error.data?.thread) setThread(error.data.thread)
-    if (isCurrentDetail(version, thread.cardId)) set({ drawerError: messageOf(error) })
-    else showToast(messageOf(error), null, null)
+    if (error?.data?.thread?.id === thread.id) setThread(error.data.thread)
+    const reason = error?.data?.failedThreads?.find(failed => failed.id === thread.id)
+    const message = reason?.code === 'workspace/session-active' ? tr('sessionRunning') : messageOf(error)
+    if (isCurrentDetail(version, thread.cardId)) set({ drawerError: message })
+    else showToast(message, null, null)
   }
 
   async function changeThreadStatus(thread, verb) {
     const version = navigationVersion
     if (isCurrentDetail(version, thread.cardId) && state.drawerError) set({ drawerError: null })
+    const finishNavigation = verb === 'archiveThread' && thread.sessionId
+      ? keepBoardOnArchive(clientServices, [thread.sessionId]) : undefined
     try {
       const data = await send(verb, { id: thread.id }, thread.rev)
       setThread(data.thread)
       if (verb === 'archiveThread') {
-        showToast(tr('toastThreadArchived'), tr('undo'), () => changeThreadStatus(data.thread, 'restoreThread'))
+        showToast(tr(thread.sessionId ? 'toastThreadArchived' : 'toastDraftArchived'), tr('undo'), () => changeThreadStatus(data.thread, 'restoreThread'))
       }
     } catch (error) {
       reportThreadError(error, thread, version)
-    }
+    } finally { finishNavigation?.() }
   }
 
   function startFork(thread) {
@@ -450,21 +454,15 @@ export function createBoardController(React, tr, clientServices) {
     }
   }
 
-  async function openProject(card) {
-    const version = navigationVersion
-    const workspaces = clientServices.workspaces
-    const ui = clientServices.uiWorkspace
-    if (!workspaces || !ui) {
-      set({ drawerError: tr('errNoSessionService') })
-      return
-    }
-    if (!card.projectPath) return
-    try {
-      const view = await workspaces.create({ path: card.projectPath })
-      if (isCurrentDetail(version, card.id)) ui.openWorkspace(view.workspaceId)
-    } catch (error) {
-      if (isCurrentDetail(version, card.id)) set({ drawerError: String(error?.message ?? error) })
-    }
+  function openProject(card) {
+    // DSH openWorkspace starts or reuses a blank session. This entry is navigation only.
+    const archivedIds = clientServices.workspaces?.list?.getSnapshot().archivedSessionIds ?? []
+    const active = getThreadsFor(card.id).filter(thread => !thread.archivedAt && !archivedIds.includes(thread.sessionId))
+    const target = active.find(thread => thread.kind === 'root')
+      ?? active.find(thread => thread.kind === 'discussion' && !thread.parentThreadId && !thread.parentSessionId)
+      ?? active[0]
+    if (target) openSession(target.sessionId)
+    else set({ drawerError: tr('projectNoSession') })
   }
 
   const attemptKey = 'dsh-cardbench.discussion-attempt.v1'

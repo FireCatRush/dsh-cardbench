@@ -1,24 +1,13 @@
 import { ERRORS } from '../shared/protocol.js'
-import { checkRevision } from './errors.js'
+import { BoardError, checkRevision } from './errors.js'
 import { publicCard } from './discussion-journal.js'
 
 // Write the intent before calling the host. After an interrupted write the
 // next request can reconcile the session against DSH's durable archive set.
-async function syncCardSession(ctx, cards, cardId, action, sessionId) {
+async function syncNativeSession(ctx, sessionId, action, owned, setOwned) {
+  if (action === 'restore' && !owned) return
   const controller = ctx.get('workspaceController')
   if (!controller) throw new Error('DSH workspace controller is unavailable')
-
-  async function setOwned(owned) {
-    await cards.update(cardId, (card) => {
-      const ids = card.archiveOwnedSessionIds ?? []
-      if (ids.includes(sessionId) === owned) return card
-      return {
-        ...card,
-        archiveOwnedSessionIds: owned ? [...ids, sessionId] : ids.filter((id) => id !== sessionId),
-        rev: card.rev + 1,
-      }
-    })
-  }
 
   if (action === 'restore') {
     try {
@@ -33,7 +22,6 @@ async function syncCardSession(ctx, cards, cardId, action, sessionId) {
   const registry = ctx.get('workspaceRegistry')
   if (!Array.isArray(registry?.archivedSessionIds)) throw new Error('DSH session archive state is unavailable')
   if (registry.archivedSessionIds.includes(sessionId)) return
-  const owned = cards.get(cardId).archiveOwnedSessionIds?.includes(sessionId)
   if (!owned) {
     await setOwned(true)
     if (registry.archivedSessionIds.includes(sessionId)) {
@@ -51,6 +39,67 @@ async function syncCardSession(ctx, cards, cardId, action, sessionId) {
     }
     if (error?.code !== 'session/not-found') throw error
   }
+}
+
+function setThreadOwner(threads, threadId, owned) {
+  return threads.update(threadId, current => {
+    if (Boolean(current.nativeArchivedAt) === owned) return current
+    return { ...current, nativeArchivedAt: owned ? new Date().toISOString() : null, rev: current.rev + 1 }
+  })
+}
+
+function sessionFailure(thread, error) {
+  return {
+    id: thread.id, title: thread.title, sessionId: thread.sessionId,
+    code: error?.code ?? ERRORS.sessionSync, message: String(error?.message ?? error),
+  }
+}
+
+/** Synchronize just this node. A draft or an externally owned archive needs only the local update. */
+export async function syncThreadStatus(ctx, threads, thread, action) {
+  if (thread.sessionId) {
+    try {
+      await syncNativeSession(ctx, thread.sessionId, action, Boolean(thread.nativeArchivedAt),
+        owned => setThreadOwner(threads, thread.id, owned))
+    } catch (error) {
+      throw new BoardError(409, ERRORS.sessionSync, {
+        thread: threads.get(thread.id), failedThreads: [sessionFailure(thread, error)],
+        message: `Could not ${action} the linked session: ${error.message}`,
+      })
+    }
+  }
+  const current = threads.get(thread.id)
+  const archived = action === 'archive'
+  if (Boolean(current.archivedAt) === archived) return current
+  return threads.update(thread.id, row => ({
+    ...row, archivedAt: archived ? new Date().toISOString() : null, rev: row.rev + 1,
+  }))
+}
+
+async function syncCardSession(ctx, cards, threads, cardId, thread, action) {
+  const sessionId = thread.sessionId
+  const ownedByCard = Boolean(cards.get(cardId).archiveOwnedSessionIds?.includes(sessionId))
+  function setCardOwner(owned) {
+    return cards.update(cardId, card => {
+      const ids = card.archiveOwnedSessionIds ?? []
+      if (ids.includes(sessionId) === owned) return card
+      return {
+        ...card, rev: card.rev + 1,
+        archiveOwnedSessionIds: owned ? [...ids, sessionId] : ids.filter(id => id !== sessionId),
+      }
+    })
+  }
+  if (thread.archivedAt || thread.nativeArchivedAt) {
+    // v0.0.6 could claim a locally archived discussion when tearing off the
+    // card. Transfer that claim before releasing it, so a crash can be retried.
+    if (ownedByCard) {
+      await setThreadOwner(threads, thread.id, true)
+      await setCardOwner(false)
+    }
+    if (action === 'archive') await syncThreadStatus(ctx, threads, threads.get(thread.id), action)
+    return
+  }
+  await syncNativeSession(ctx, sessionId, action, ownedByCard, setCardOwner)
 }
 
 /** Apply or retry an archive transition while holding the board's lock for this card. */
@@ -84,15 +133,11 @@ export async function syncCardStatus(ctx, cards, threads, id, ifRev, action) {
   }
 
   const failedThreads = []
-  for (const { id: threadId, title, sessionId } of targets) {
+  for (const thread of targets) {
     try {
-      await syncCardSession(ctx, cards, id, action, sessionId)
+      await syncCardSession(ctx, cards, threads, id, thread, action)
     } catch (error) {
-      failedThreads.push({
-        id: threadId, title, sessionId,
-        code: error?.code ?? ERRORS.sessionSync,
-        message: String(error?.message ?? error),
-      })
+      failedThreads.push(error.details?.failedThreads?.[0] ?? sessionFailure(thread, error))
     }
   }
   if (failedThreads.length) {

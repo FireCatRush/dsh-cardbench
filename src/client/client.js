@@ -768,21 +768,26 @@ ${card.body}` : card.title,
       return data;
     }
     function reportThreadError(error, thread, version) {
-      if (error?.code === "stale_revision" && error.data?.thread) setThread(error.data.thread);
-      if (isCurrentDetail(version, thread.cardId)) set({ drawerError: messageOf(error) });
-      else showToast(messageOf(error), null, null);
+      if (error?.data?.thread?.id === thread.id) setThread(error.data.thread);
+      const reason = error?.data?.failedThreads?.find((failed) => failed.id === thread.id);
+      const message = reason?.code === "workspace/session-active" ? tr("sessionRunning") : messageOf(error);
+      if (isCurrentDetail(version, thread.cardId)) set({ drawerError: message });
+      else showToast(message, null, null);
     }
     async function changeThreadStatus(thread, verb) {
       const version = navigationVersion;
       if (isCurrentDetail(version, thread.cardId) && state.drawerError) set({ drawerError: null });
+      const finishNavigation = verb === "archiveThread" && thread.sessionId ? keepBoardOnArchive(clientServices, [thread.sessionId]) : void 0;
       try {
         const data = await send(verb, { id: thread.id }, thread.rev);
         setThread(data.thread);
         if (verb === "archiveThread") {
-          showToast(tr("toastThreadArchived"), tr("undo"), () => changeThreadStatus(data.thread, "restoreThread"));
+          showToast(tr(thread.sessionId ? "toastThreadArchived" : "toastDraftArchived"), tr("undo"), () => changeThreadStatus(data.thread, "restoreThread"));
         }
       } catch (error) {
         reportThreadError(error, thread, version);
+      } finally {
+        finishNavigation?.();
       }
     }
     function startFork(thread) {
@@ -826,21 +831,12 @@ ${card.body}` : card.title,
         return false;
       }
     }
-    async function openProject(card) {
-      const version = navigationVersion;
-      const workspaces = clientServices.workspaces;
-      const ui = clientServices.uiWorkspace;
-      if (!workspaces || !ui) {
-        set({ drawerError: tr("errNoSessionService") });
-        return;
-      }
-      if (!card.projectPath) return;
-      try {
-        const view = await workspaces.create({ path: card.projectPath });
-        if (isCurrentDetail(version, card.id)) ui.openWorkspace(view.workspaceId);
-      } catch (error) {
-        if (isCurrentDetail(version, card.id)) set({ drawerError: String(error?.message ?? error) });
-      }
+    function openProject(card) {
+      const archivedIds = clientServices.workspaces?.list?.getSnapshot().archivedSessionIds ?? [];
+      const active = getThreadsFor(card.id).filter((thread) => !thread.archivedAt && !archivedIds.includes(thread.sessionId));
+      const target = active.find((thread) => thread.kind === "root") ?? active.find((thread) => thread.kind === "discussion" && !thread.parentThreadId && !thread.parentSessionId) ?? active[0];
+      if (target) openSession(target.sessionId);
+      else set({ drawerError: tr("projectNoSession") });
     }
     const attemptKey = "dsh-cardbench.discussion-attempt.v1";
     let drawerAttempts = [];
@@ -2642,7 +2638,7 @@ ${card.body}` : card.title,
                 disabled: busy,
                 onClick: () => run(() => archived ? controller.restoreThread(selected.thread) : controller.archiveThread(selected.thread))
               },
-              tr(archived ? "treeRestoreNode" : "treeArchiveNode")
+              tr(archived ? "treeRestoreNode" : hasSession ? "archiveNodeSession" : "treeArchiveNode")
             )
           ),
           showForm && h(NodeForm, {
@@ -2856,6 +2852,7 @@ ${card.body}` : card.title,
       treeChatNew: "在这张卡片的工作区开始新会话，首条消息会附上当前节点路径。",
       treeSend: "发送并打开会话",
       treeArchiveNode: "归档节点",
+      archiveNodeSession: "归档此节点和会话",
       treeRestoreNode: "恢复节点",
       turnLatest: "最近一轮",
       turnShow: "查看原文",
@@ -2938,8 +2935,9 @@ ${card.body}` : card.title,
       close: "关闭",
       noBody: "暂无正文",
       project: "项目",
-      openProject: "打开项目",
-      projectHint: "会话在 DSH 工作区里管理",
+      openProject: "打开项目会话",
+      projectHint: "优先打开根会话",
+      projectNoSession: "这张卡还没有可打开的活动会话。可以开始新讨论，或先恢复已归档的讨论。",
       projectNotYet: "还不是项目。第一次讨论会把这张便签升级成一个独立项目（建文件夹 + 工作区），会话由 DSH 管理。",
       discussions: "讨论",
       noThreads: "还没有讨论。说说你想围绕这张便签聊什么。",
@@ -2955,6 +2953,7 @@ ${card.body}` : card.title,
       startDiscussion: "开始讨论",
       starting: "正在打开…",
       toastThreadArchived: "已归档一条讨论",
+      toastDraftArchived: "已归档草稿节点",
       threadCount: "讨论 {n}",
       errNoSessionService: "打不开会话：客户端服务不可用",
       discussionStarted: "讨论已创建",
@@ -3009,6 +3008,7 @@ ${card.body}` : card.title,
       treeChatNew: "Starts a new session in this card’s workspace. Your first message includes the path to this node.",
       treeSend: "Send and open session",
       treeArchiveNode: "Archive node",
+      archiveNodeSession: "Archive this node and session",
       treeRestoreNode: "Restore node",
       turnLatest: "Latest turn",
       turnShow: "View original",
@@ -3091,8 +3091,9 @@ ${card.body}` : card.title,
       close: "Close",
       noBody: "No body",
       project: "Project",
-      openProject: "Open project",
-      projectHint: "Sessions are managed in the DSH workspace",
+      openProject: "Open project session",
+      projectHint: "Opens the root session first",
+      projectNoSession: "This note has no active linked session. Start a discussion or restore an archived discussion.",
       projectNotYet: "Not a project yet. The first discussion turns this note into its own project (folder + workspace); DSH manages the sessions.",
       discussions: "Discussions",
       noThreads: "No discussions yet. Say what you want to explore around this note.",
@@ -3108,6 +3109,7 @@ ${card.body}` : card.title,
       startDiscussion: "Start discussion",
       starting: "Opening…",
       toastThreadArchived: "Discussion archived",
+      toastDraftArchived: "Draft node archived",
       threadCount: "{n} discussions",
       errNoSessionService: "Cannot open the session: client service unavailable",
       discussionStarted: "Discussion created",

@@ -281,7 +281,7 @@ export function createIdeaTreeView({ React, tr, controller, CardBody }) {
           !readOnly && h('button', { type: 'button', className: 'cb-btn', disabled: busy, onClick: event => editForm('child', event.currentTarget) }, tr('treeAddChild')),
           !cardLocked && selected.thread && h('button', { type: 'button', className: 'cb-link', disabled: busy,
             onClick: () => run(() => archived ? controller.restoreThread(selected.thread) : controller.archiveThread(selected.thread)) },
-            tr(archived ? 'treeRestoreNode' : 'treeArchiveNode'))),
+            tr(archived ? 'treeRestoreNode' : hasSession ? 'archiveNodeSession' : 'treeArchiveNode'))),
         showForm && h(NodeForm, { key: selected.id + ':' + form, chat: inputIsChat, sourceTitle: source?.title,
           busy, onSave: submit, onCancel: () => editForm(null) }),
         (error || drawerError) && h('p', { className: 'cb-drawer-error', role: 'alert' }, error || drawerError),

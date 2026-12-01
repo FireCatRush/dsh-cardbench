@@ -1,7 +1,7 @@
 import { DOMAIN, ERRORS, KINDS } from '../shared/protocol.js'
 import { checkRevision, BoardError, invalid } from './errors.js'
 import { editCard, newCard, normalizeThreadTitle, requireId, requireIfRev } from './records.js'
-import { syncCardStatus } from './archive.js'
+import { syncCardStatus, syncThreadStatus } from './archive.js'
 import { startDiscussion } from './discussions.js'
 import { renameNativeSession } from './session-start.js'
 import { recoveryRequired } from './discussion-journal.js'
@@ -51,24 +51,13 @@ export function createBoard(ctx, domain) {
     return withLock(id, () => writeBlock(cards, id, block, ifRev, mode))
   }
 
-  function updateThread(id, ifRev, patch) {
+  function withThread(id, ifRev, operation) {
     const thread = threads.get(id)
     if (!thread) throw new BoardError(404, ERRORS.notFound)
     return withLock(thread.cardId, async () => {
-      if (thread.kind !== 'discussion') writableCard(cards, thread.cardId)
-      const card = cards.get(thread.cardId)
-      if (patch.archivedAt && card?.pendingDiscussion?.nodeId === id) {
-        throw recoveryRequired(card, 'Resolve the unfinished discussion before archiving its node.')
-      }
-      const updated = await threads.update(id, (current) => {
-        checkRevision(current, ifRev, 'thread')
-        const original = current.kind === 'idea' && patch.title !== undefined && !current.createdTitle
-          ? { createdTitle: current.title } : {}
-        return { ...current, ...original, ...patch, rev: current.rev + 1 }
-      })
-      // Keep the native sidebar in the same revision order as the durable thread.
-      if (patch.title !== undefined && updated.sessionId) await renameNativeSession(ctx, updated.sessionId, updated.title)
-      return updated
+      const current = threads.get(id)
+      checkRevision(current, ifRev, 'thread')
+      return operation(current)
     })
   }
 
@@ -181,11 +170,17 @@ export function createBoard(ctx, domain) {
       return withLock(id, () => startDiscussion(ctx, cards, threads, id, input))
     },
 
-    /** Change a single discussion's visibility in the drawer. */
+    /** Archive or restore one bound DSH session and its node, leaving descendants alone. */
     setThreadArchived(id, ifRev, archived) {
       requireId(id)
       requireIfRev(ifRev)
-      return updateThread(id, ifRev, { archivedAt: archived ? new Date().toISOString() : null })
+      return withThread(id, ifRev, thread => {
+        const card = writableCard(cards, thread.cardId)
+        if (archived && card.pendingDiscussion?.nodeId === id) {
+          throw recoveryRequired(card, 'Resolve the unfinished discussion before archiving its node.')
+        }
+        return syncThreadStatus(ctx, threads, thread, archived ? 'archive' : 'restore')
+      })
     },
 
     /** Rename the saved discussion and propagate its title to DSH when available. */
@@ -193,7 +188,13 @@ export function createBoard(ctx, domain) {
       requireId(id)
       requireIfRev(ifRev)
       const title = normalizeThreadTitle(newTitle)
-      return updateThread(id, ifRev, { title })
+      return withThread(id, ifRev, async thread => {
+        if (thread.kind !== 'discussion') writableCard(cards, thread.cardId)
+        const original = thread.kind === 'idea' && !thread.createdTitle ? { createdTitle: thread.title } : {}
+        const updated = await threads.update(id, current => ({ ...current, ...original, title, rev: current.rev + 1 }))
+        if (updated.sessionId) await renameNativeSession(ctx, updated.sessionId, title)
+        return updated
+      })
     },
   }
 }

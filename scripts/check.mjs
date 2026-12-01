@@ -8,6 +8,7 @@
  *  3. every relative Markdown link resolves to an existing file
  *  4. every .json file parses
  *  5. external producers can safely attach and refresh a block on an older card
+ *  6. root and child archives preserve ownership of native sessions
  */
 import { readdirSync, readFileSync, existsSync } from 'node:fs'
 import { extname, join, dirname, resolve, relative, sep } from 'node:path'
@@ -15,6 +16,7 @@ import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import assert from 'node:assert/strict'
 import { createBoard } from '../src/host/board.js'
+import { createBoardController } from '../src/client/controller.js'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -121,14 +123,14 @@ if (errors.length > 0) {
 
 console.log('OK: UTF-8/no-BOM, syntax, JSON and Markdown links are clean')
 
-// Keep this producer contract runnable from a fresh checkout, without a DSH profile.
-async function checkProducerContract() {
+function memoryDomain() {
   const tables = new Map()
-  const board = createBoard({}, { table(name) {
+  return { table(name) {
     if (!tables.has(name)) tables.set(name, new Map())
     const rows = tables.get(name)
     return {
       get: id => rows.get(id),
+      entries: () => rows.entries(),
       put: (id, value) => rows.set(id, value),
       update(id, transform) {
         const value = transform(rows.get(id))
@@ -136,7 +138,12 @@ async function checkProducerContract() {
         return value
       },
     }
-  } })
+  } }
+}
+
+// These contracts also run from a fresh checkout without a DSH profile.
+async function checkProducerContract() {
+  const board = createBoard({}, memoryDomain())
   const { id, rev } = await board.createCard({ title: 'Legacy card', body: 'Old text', kind: 'reference' }, 'human')
   const block = { id: 'sample', type: 'example.reading', version: 2, data: { value: 7 } }
   const first = await board.insertBlock({ id, block, ifRev: rev })
@@ -152,3 +159,70 @@ async function checkProducerContract() {
 }
 await checkProducerContract()
 console.log('OK: external block insertion, replay and revision-checked replacement')
+
+async function checkNodeArchives() {
+  const archived = new Set(['external'])
+  const services = {
+    workspaceRegistry: { get archivedSessionIds() { return [...archived] } },
+    workspaceController: {
+      archiveSession({ sessionId }) { archived.add(sessionId) },
+      unarchiveSession({ sessionId }) { archived.delete(sessionId) },
+    },
+  }
+  const domain = memoryDomain()
+  const board = createBoard({ get: name => services[name] }, domain)
+  const card = await board.createCard({ title: 'Ideas' }, 'human')
+  const threads = domain.table('threads')
+  for (const [id, sessionId] of [[card.id, 'root'], ['child', 'child'], ['external', 'external'], ['draft', null]]) {
+    threads.put(id, {
+      id, cardId: card.id, kind: id === card.id ? 'root' : 'idea', sessionId,
+      ...(id === card.id ? {} : { parentThreadId: card.id }),
+      title: id, createdAt: card.createdAt, rev: 1,
+    })
+  }
+  const change = (id, archive) => board.setThreadArchived(id, threads.get(id).rev, archive)
+  await change(card.id, true)
+  assert.deepEqual(archived, new Set(['external', 'root']))
+  await change('draft', true)
+  await change('external', true)
+  await change('external', false)
+  assert.deepEqual(archived, new Set(['external', 'root']))
+  const torn = await board.changeCardStatus(card.id, card.rev, 'archive')
+  assert.equal(torn.ok, true)
+  assert.deepEqual(archived, new Set(['external', 'root', 'child']))
+  const restored = await board.changeCardStatus(card.id, torn.card.rev, 'restore')
+  assert.equal(restored.ok, true)
+  assert.deepEqual(archived, new Set(['external', 'root']))
+  assert.ok(threads.get(card.id).archivedAt)
+  assert.ok(threads.get('draft').archivedAt)
+  await change(card.id, false)
+  assert.deepEqual(archived, new Set(['external']))
+}
+await checkNodeArchives()
+console.log('OK: node and card archives preserve independent native session ownership')
+
+function checkProjectSessionNavigation() {
+  const opened = []
+  const archivedSessionIds = []
+  const ui = createBoardController(null, key => key, {
+    uiWorkspace: { openSession(id) { opened.push(id) } },
+    workspaces: { list: { getSnapshot: () => ({ archivedSessionIds }) } },
+  })
+  const card = { id: 'card', projectPath: 'project' }
+  const linked = (kind, sessionId) => ({ kind, sessionId, cardId: card.id })
+  const child = linked('idea', 'child')
+  const discussion = linked('discussion', 'main')
+  const root = linked('root', 'root')
+  ui.set({ threads: [child, discussion, root] })
+  ui.openProject(card)
+  archivedSessionIds.push('root')
+  ui.openProject(card)
+  ui.set({ threads: [child, { ...discussion, archivedAt: 'today' }, root] })
+  ui.openProject(card)
+  archivedSessionIds.push('child')
+  ui.openProject(card)
+  assert.equal(ui.getSnapshot().drawerError, 'projectNoSession')
+  assert.deepEqual(opened, ['root', 'main', 'child'])
+}
+checkProjectSessionNavigation()
+console.log('OK: opening a card project uses only its linked active sessions')
