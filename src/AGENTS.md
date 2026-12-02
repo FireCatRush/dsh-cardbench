@@ -18,4 +18,4 @@
 
 包内交付可读 Host 和共享模块、编译好的客户端单文件、语言包、图标及 Cordis patch。在 `package.json` 里维护 `exports`、`files` 与实测支持的 `engines.dsh`。调整入口或资源后，用 `npm pack --dry-run --json` 对照检查。
 
-交付新的安装包时提升版本，保留 `npm pack` 生成的带版本号文件名。验证升级用同一个隔离 profile，并核对安装后的版本和实际文件。DSH 可能缓存同版本、同路径的 tgz。
+开发快照使用根目录的 `npm run pack:beta`，把已提交的源码与客户端打进 `dist/`。保留生成的带时间和哈希的文件名，避免 DSH 的本地 tgz 缓存复用旧代码。验证升级用同一个隔离 profile，并核对安装后的版本和实际文件。

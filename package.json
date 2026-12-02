@@ -1,6 +1,6 @@
 {
   "name": "dsh-cardbench",
-  "version": "0.0.9",
+  "version": "0.0.1-beta",
   "private": true,
   "type": "module",
   "description": "Cardbench - a whiteboard of sticky notes for DeepSeek Harness.",
@@ -26,7 +26,8 @@
   },
   "scripts": {
     "build": "esbuild src/client/entry.js --bundle --format=iife --target=es2022 --charset=utf8 --loader:.css=text --outfile=src/client/client.js",
-    "check": "node scripts/check.mjs"
+    "check": "node scripts/check.mjs",
+    "pack:beta": "node scripts/pack-beta.mjs"
   },
   "dsh": {
     "bundle": {

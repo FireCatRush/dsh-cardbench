@@ -21,15 +21,18 @@ jobs:
       - run: npm run check
       - name: Load the packed plugin without development dependencies
         run: |
-          archive=$(npm pack --silent --pack-destination "$RUNNER_TEMP")
+          npm run pack:beta
           mkdir "$RUNNER_TEMP/cardbench"
-          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP/cardbench"
+          tar -xzf dist/dsh-cardbench-*.tgz -C "$RUNNER_TEMP/cardbench"
           cd "$RUNNER_TEMP/cardbench/package"
           node --input-type=module <<'JS'
           import assert from 'node:assert/strict'
-          import { accessSync } from 'node:fs'
+          import { accessSync, readFileSync } from 'node:fs'
           import { apply } from 'dsh-cardbench'
 
+          const { version } = JSON.parse(readFileSync('package.json', 'utf8'))
+          assert.match(version, /^0\.0\.1-beta\.\d{14}\.g[0-9a-f]{12}$/)
+          assert.equal(version.split('.').at(-1), 'g' + process.env.GITHUB_SHA.slice(0, 12))
           assert.equal(typeof apply, 'function')
           for (const entry of ['client', 'locale/en.json', 'locale/zh.json', 'icon']) {
             accessSync(new URL(import.meta.resolve('dsh-cardbench/' + entry)))
