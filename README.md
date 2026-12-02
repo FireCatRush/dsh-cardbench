@@ -25,7 +25,7 @@ Cardbench 是 DeepSeek Harness（DSH）的白板插件。把一个任务、问�
 
 </details>
 
-卡片正文支持代码块。脚本、Agent 和其他 DSH 插件也可以向卡片写入数据，并在原位置更新。[0.0.1 数据接入指南](https://github.com/FireCatRush/dsh-cardbench/blob/v0.0.1/docs/integrations.md) · [当前 Beta 数据接入指南](https://github.com/FireCatRush/dsh-cardbench/blob/ce1f559936b10d4a550beb52d7145e540f2084e6/docs/integrations.md)
+卡片正文支持代码块。脚本、Agent 和其他 DSH 插件也可以向卡片写入数据，并在原位置更新。[0.0.1 数据接入指南](https://github.com/FireCatRush/dsh-cardbench/blob/v0.0.1/docs/integrations.md) · [当前 Beta 数据接入指南](https://github.com/FireCatRush/dsh-cardbench/blob/098d16341011987aad92d4efaf7f2c3dfe975cec/docs/integrations.md)
 
 ## 按组看卡和自由摆放（当前 Beta）
 
@@ -99,7 +99,7 @@ dsh plugin --profile desktop remove dsh-cardbench
 
 </details>
 
-[版本变更日志](https://github.com/FireCatRush/dsh-cardbench/blob/ce1f559936b10d4a550beb52d7145e540f2084e6/CHANGELOG.md) · [本地开发指南](https://github.com/FireCatRush/dsh-cardbench/blob/ce1f559936b10d4a550beb52d7145e540f2084e6/AGENTS.md) · [架构与 UML](https://github.com/FireCatRush/dsh-cardbench/blob/ce1f559936b10d4a550beb52d7145e540f2084e6/docs/architecture.md)
+[版本变更日志](https://github.com/FireCatRush/dsh-cardbench/blob/098d16341011987aad92d4efaf7f2c3dfe975cec/CHANGELOG.md) · [本地开发指南](https://github.com/FireCatRush/dsh-cardbench/blob/098d16341011987aad92d4efaf7f2c3dfe975cec/AGENTS.md) · [架构与 UML](https://github.com/FireCatRush/dsh-cardbench/blob/098d16341011987aad92d4efaf7f2c3dfe975cec/docs/architecture.md)
 
 ## 许可
 
