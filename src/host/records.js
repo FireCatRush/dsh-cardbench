@@ -125,6 +125,9 @@ function validateThread(value) {
   }
   const thread = value
   if (thread.operationId !== undefined) requireNewId(thread.operationId, 'thread.operationId')
+  if (thread.startDismissed !== undefined && (thread.startDismissed !== true || !thread.operationId || !thread.sessionId)) {
+    throw new TypeError('thread.startDismissed requires a known discussion binding')
+  }
   if (typeof thread.id !== 'string' || !KEY_RE.test(thread.id)) throw new TypeError('thread.id is invalid')
   if (typeof thread.cardId !== 'string' || !KEY_RE.test(thread.cardId)) throw new TypeError('thread.cardId is invalid')
   const unboundNode = (thread.kind === 'idea' || thread.kind === 'root') && thread.sessionId === null

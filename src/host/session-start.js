@@ -162,16 +162,24 @@ export async function advanceDiscussion(ctx, cards, threads, card, action) {
   }
   const thread = await bindThread(threads, card, start)
   const sessionId = thread.sessionId
-  if (action === 'dismiss') return { card: await saveDiscussion(cards, card.id, null), thread, sessionId }
-  if (start.phase === 'binding') {
-    // A native attach may have failed after creation; the recorded child ID is authoritative.
-    if (start.needsAttachment) {
-      const workspace = ctx.get('workspaceRegistry')?.get?.(start.workspaceId)
-      if (!workspace) throw recoveryRequired(card, 'The original DSH workspace is unavailable.')
-      if (!workspace.sessionIds.includes(sessionId)) await workspace.attachSession(sessionId)
-    }
-    await renameNativeSession(ctx, sessionId, thread.title)
+  // Both resume and dismiss retain a known binding. Finish any outstanding
+  // workspace attachment before clearing the only durable record that can repair it.
+  if (start.phase === 'binding' && start.needsAttachment) {
+    const workspace = ctx.get('workspaceRegistry')?.get?.(start.workspaceId)
+    if (!workspace) throw recoveryRequired(card, 'The original DSH workspace is unavailable.')
+    if (!workspace.sessionIds.includes(sessionId)) await workspace.attachSession(sessionId)
   }
+  if (action === 'dismiss' || thread.startDismissed) {
+    // Keep the terminal outcome on its binding so promotion and permanent deletion
+    // carry it with the node. A crash before clearing the card cannot resend its prompt.
+    const saved = thread.startDismissed ? thread : await threads.update(thread.id, row => ({
+      ...row, startDismissed: true, rev: row.rev + 1,
+    }))
+    const cleared = await saveDiscussion(cards, card.id, null)
+    if (action !== 'dismiss') throw recoveryRequired(cleared, 'This start was dismissed. Refresh the card.')
+    return { card: cleared, thread: saved, sessionId }
+  }
+  if (start.phase === 'binding') await renameNativeSession(ctx, sessionId, thread.title)
   if (start.phase !== 'prompt') {
     start = { ...start, phase: 'prompt' }
     card = await saveDiscussion(cards, card.id, start)

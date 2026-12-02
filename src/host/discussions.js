@@ -149,15 +149,23 @@ export async function startDiscussion(ctx, cards, threads, cardId, input) {
   const operationId = input.operationId === undefined ? undefined : requireNewId(input.operationId, 'operationId')
   const completed = operationId && [...threads.entries()].find(([, row]) =>
     row.cardId === cardId && row.operationId === operationId)?.[1]
+  const pending = card.pendingDiscussion
+  const dismissed = completed?.startDismissed || (operationId && card.dismissedDiscussionIds?.includes(operationId))
   if (input.recovery !== undefined) {
     if (!['resume', 'dismiss'].includes(input.recovery) || !operationId ||
       input.message !== undefined || input.nodeId !== undefined || input.sourceThreadId !== undefined) invalid('invalid recovery command')
-    if (card.pendingDiscussion?.operationId === operationId) return runStart(ctx, cards, threads, card, input.recovery)
+    if (pending?.operationId === operationId) return runStart(ctx, cards, threads, card, input.recovery)
+    if (dismissed && input.recovery !== 'dismiss') throw recoveryRequired(card, 'This start was dismissed. Refresh the card.')
     if (completed) return { card, thread: completed, sessionId: completed.sessionId }
-    if (card.dismissedDiscussionIds?.includes(operationId) && input.recovery === 'dismiss') return { card }
+    if (dismissed) return { card }
     throw recoveryRequired(card, 'This start is no longer pending. Refresh the card.')
   }
-  if (operationId && card.dismissedDiscussionIds?.includes(operationId)) invalid('this start was dismissed; use a new operationId')
+  if (dismissed) invalid('this start was dismissed; use a new operationId')
+  // A binding is saved before attachment and first-message admission. An ordinary
+  // replay must not acknowledge the original start while either is unfinished.
+  if (pending && (pending.operationId === operationId || pending.nodeId === input.nodeId)) {
+    throw recoveryRequired(card, 'Resolve this unfinished start before opening its discussion.')
+  }
   if (completed) {
     const sameTarget = input.nodeId === undefined
       ? completed.kind === 'discussion' && completed.parentThreadId === input.sourceThreadId
