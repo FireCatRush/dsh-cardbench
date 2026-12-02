@@ -1,4 +1,5 @@
 import { pendingThreadAction } from '../shared/thread-status.js'
+import { buildNodeTree, nodePath as treePath } from '../shared/node-tree.js'
 
 // Storage IDs permit letters, digits, underscores and hyphens. A slash is an
 // unambiguous separator, including when a root and its card have the same ID.
@@ -8,7 +9,7 @@ export const headerHeight = 48
 
 /** Project the normalized outline into active graph endpoints. Archived nodes
  * may have active descendants. Keep their names in the path to those nodes. */
-export function buildNetwork(cards, threads, edges, folded, makeTree) {
+export function buildNetwork(cards, threads, edges, folded) {
   const byCard = new Map()
   for (const thread of threads) {
     if (!byCard.has(thread.cardId)) byCard.set(thread.cardId, [])
@@ -18,16 +19,16 @@ export function buildNetwork(cards, threads, edges, folded, makeTree) {
   const cardsInOrder = cards.filter(card => card.status === 'active' && !card.pendingAction)
     .sort((a, b) => (a.createdAt || '').localeCompare(b.createdAt || '') || a.id.localeCompare(b.id))
   const boxes = cardsInOrder.map(card => {
-    const root = makeTree(card, byCard.get(card.id) || []).root
+    const { root } = buildNodeTree(card, byCard.get(card.id) || [])
     const rows = []
-    const stack = [{ node: root, parent: null, visibleParent: null, depth: 0 }]
+    const stack = [{ node: root, parent: null, visibleParent: null }]
     while (stack.length) {
-      const { node, parent, visibleParent, depth } = stack.pop()
+      const { node, parent, visibleParent } = stack.pop()
       const pending = pendingThreadAction(node.thread)
       const archived = node !== root && Boolean(node.thread?.archivedAt) && !pending
       const endpoint = { cardId: card.id, nodeId: node.id }
       const key = endpointKey(endpoint)
-      const row = { key, endpoint, parent, title: node.title, depth, index: rows.length, writable: !node.thread?.archivedAt && !pending,
+      const row = { key, endpoint, node, parent, title: node.title, depth: node.depth, index: rows.length, writable: !node.thread?.archivedAt && !pending,
         representative: visibleParent || key, hiddenEdges: new Set(), connections: [], hasChildren: false }
       let nextVisibleParent = visibleParent
       if (!archived) {
@@ -41,8 +42,7 @@ export function buildNetwork(cards, threads, edges, folded, makeTree) {
         if (folded.has(key)) nextVisibleParent ||= key
       }
       for (let i = node.children.length - 1; i >= 0; i--) {
-        stack.push({ node: node.children[i], parent: row, visibleParent: nextVisibleParent,
-          depth: archived ? depth : depth + 1 })
+        stack.push({ node: node.children[i], parent: row, visibleParent: nextVisibleParent })
       }
     }
     return { card, rows }
@@ -64,9 +64,7 @@ export function buildNetwork(cards, threads, edges, folded, makeTree) {
 }
 
 export function nodePath(row) {
-  const names = []
-  for (let node = row; node; node = node.parent) names.push(node.title)
-  return names.reverse().join(' › ')
+  return treePath(row.node).map(node => node.title).join(' › ')
 }
 
 // Per-client layout, independent of card revisions, session IDs and board order.

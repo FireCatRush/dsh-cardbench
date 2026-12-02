@@ -39,6 +39,10 @@ async function dispatch(board, request) {
   const { verb, ifRev } = body
   const payload = body.payload ?? {}
   switch (verb) {
+    case 'planNodeDeletion':
+      return json(200, { ok: true, plan: await board.planNodeDeletion(payload) })
+    case 'deleteNode':
+      return json(200, { ok: true, ...await board.deleteNode(payload) })
     case 'createGroup':
     case 'renameGroup':
     case 'deleteGroup':

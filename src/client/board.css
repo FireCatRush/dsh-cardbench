@@ -490,6 +490,21 @@
 .cb-archive-dialog h3 { margin: 0; font-size: 18px; }
 .cb-archive-dialog p { margin: 10px 0 20px; }
 .cb-confirm-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; }
+.cb-delete-trigger, .cb-btn.cb-delete-confirm { color: var(--dsw-alias-state-error-primary, var(--dsw-alias-label-primary)); }
+.cb-btn.cb-delete-confirm { border-color: currentColor; }
+.cb-delete-dialog { width: min(440px, calc(100vw - 24px)); }
+.cb-delete-dialog fieldset { display: grid; gap: 2px; margin: 14px 0 10px; padding: 8px 12px; border: 1px solid var(--dsw-alias-border-l1); border-radius: 8px; }
+.cb-delete-dialog legend { padding-inline: 4px; }
+.cb-delete-dialog label { display: flex; align-items: center; gap: 8px; min-height: 36px; cursor: pointer; }
+.cb-delete-dialog input { flex: none; margin: 0; accent-color: var(--cb-accent); }
+.cb-delete-dialog p { margin: 10px 0; }
+.cb-delete-counts { margin: 12px 0; }
+.cb-delete-counts div { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+.cb-delete-counts dd { margin: 0; font-variant-numeric: tabular-nums; font-weight: 600; }
+.cb-delete-dialog .cb-confirm-actions { margin-top: 18px; }
+.cb-delete-notices { flex: none; overflow-y: auto; max-height: min(25vh, 180px); }
+.cb-delete-pending { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; padding: 8px var(--cb-gutter); background: var(--cb-surface); border-bottom: 1px solid var(--dsw-alias-border-l1); }
+.cb-delete-pending span { min-width: 0; overflow-wrap: anywhere; }
 .cb-detail-threads, .cb-drawer-body > .cb-project-actions { border-top: 1px solid var(--dsw-alias-border-l1); padding-top: 14px; }
 .cb-section-title {
   margin: 0 0 8px;

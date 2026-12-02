@@ -1,3 +1,5 @@
+import { cardRoot } from '../../shared/node-tree.js'
+
 export function createNoteViews({ React, controller, tr, format, CardBody, DragHandle, GroupPicker }) {
   const h = React.createElement
   const {
@@ -68,18 +70,19 @@ export function createNoteViews({ React, controller, tr, format, CardBody, DragH
   }
 
   function NoteCard({ card, threads, busy, error, timeLabel, localeKey, groupId, groupName, compact = false, canvas = false, current = false }) {
-    const activeThreads = threads.filter(thread => !thread.archivedAt).length
+    const node = cardRoot(card, threads.find(thread => thread.id === card.id))
+    const activeThreads = threads.filter(thread => thread.sessionId && !thread.archivedAt).length
 
     return h('article', {
-      'data-cb-card': card.id,
+      'data-cb-card': node.id,
       className: compact ? 'cb-note cb-note-compact' : 'cb-note',
       'data-current': current || undefined,
       style: { '--cb-kind': kindColor(groupId) },
-      'aria-label': card.title,
+      'aria-label': node.title,
       onClick: (event) => {
         const control = event.target.closest('button, a, input, select, textarea, label, summary, [contenteditable], [role="button"], [role="link"], [tabindex]')
         if (event.defaultPrevented || (control && event.currentTarget.contains(control))) return
-        if (!current) openCard(card.id)
+        if (!current) openCard(node.id)
       },
     },
     h('div', { className: 'cb-note-head' },
@@ -88,8 +91,8 @@ export function createNoteViews({ React, controller, tr, format, CardBody, DragH
           type: 'button',
           className: 'cb-note-open',
           'aria-current': current ? 'true' : undefined,
-          onClick: () => { if (!current) openCard(card.id) },
-        }, card.title)),
+          onClick: () => { if (!current) openCard(node.id) },
+        }, node.title)),
       (!canvas || (card.status === 'active' && !card.pendingAction)) && h(DragHandle, {
         canvas, label: tr(canvas ? 'canvasMove' : 'moveCard').replace('{title}', () => card.title),
       })),

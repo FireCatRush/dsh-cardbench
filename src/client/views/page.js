@@ -3,12 +3,14 @@ import { ALL_GROUPS, cardGroupId } from '../../shared/groups.js'
 import { createBoardIcon } from './board-icon.js'
 import { createFreeCanvas } from './free-canvas.js'
 import { createNetworkView } from './network.js'
+import { createNodeDeletionView } from './node-deletion.js'
 
 export function createBoardViews({ React, controller, tr, format, notes, Drawer, IdeaTree, useArrangement, stylesheet, SplitResizer }) {
   const h = React.createElement
   const Icon = createBoardIcon(React)
   const FreeCanvas = createFreeCanvas({ React, tr, controller })
   const Network = createNetworkView({ React, controller, tr, format })
+  const NodeDeletion = createNodeDeletionView({ React, controller, tr })
   const {
     changeView, getSnapshot, set, useStore, load,
     focusComposer, findCard, openCard, closeDrawer, elements,
@@ -165,7 +167,7 @@ export function createBoardViews({ React, controller, tr, format, notes, Drawer,
       return h(NoteCard, {
         groupId, groupName: groupLabel(groupId, s.groups),
         key: card.id, card, compact: split, canvas, current: split && card.id === selectedId,
-        threads: controller.getThreadsFor(card.id), error: s.noteErrors[card.id],
+        threads: controller.getNodesFor(card.id), error: s.noteErrors[card.id],
         busy: s.busy || s.discussBusy, timeLabel: relTime(card.updatedAt), localeKey,
       })
     }
@@ -234,6 +236,7 @@ export function createBoardViews({ React, controller, tr, format, notes, Drawer,
             },
           }, h(Icon, { name: inArchive ? 'back' : 'archive' }),
           h('span', null, archiveLabel)))),
+      h(NodeDeletion),
       h('header', { className: 'cb-head' },
         h('div', { className: 'cb-heading' },
           h('h1', { className: 'cb-title' }, tr(inArchive ? 'archiveBox' : graph ? 'treeNetwork' : tree ? 'treeView' : 'title')),

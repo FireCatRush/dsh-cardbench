@@ -60,6 +60,8 @@ export function createBoardController(React, tr, clientServices) {
     threads: [],
     positions: [],
     edges: [],
+    deletions: [],
+    deleteTarget: null,
     archivedSessionIds: new Set(),
     kinds: KIND_ORDER.slice(),
     groups: DEFAULT_GROUPS,
@@ -145,6 +147,7 @@ export function createBoardController(React, tr, clientServices) {
   // The host unmounts the panel on navigation but keeps this controller and its drafts.
   function leavePage() {
     navigationVersion++
+    if (state.deleteTarget) set({ deleteTarget: null })
   }
 
   function isCurrentDetail(version, cardId) {
@@ -260,17 +263,22 @@ export function createBoardController(React, tr, clientServices) {
         return
       }
       const { data } = result
-      if (!Array.isArray(data?.cards) || ['threads', 'groups', 'positions', 'edges'].some(
+      if (!Array.isArray(data?.cards) || ['threads', 'groups', 'positions', 'edges', 'deletions'].some(
         field => data[field] !== undefined && !Array.isArray(data[field]))) {
         throw new Error(tr('errBoardFormat'))
       }
+      const cards = sortCards(reconcileRead(data.cards, initial.cards, state.cards))
+      const lostOpenCard = state.openCardId && !cards.some(card => card.id === state.openCardId)
+      if (lostOpenCard) navigationVersion++
       set({
         phase: 'ready',
         ...(state.phase === 'error' ? { error: null } : {}),
-        cards: sortCards(reconcileRead(data.cards, initial.cards, state.cards)),
+        ...(lostOpenCard ? { openCardId: null, drawerEdit: null, drawerError: null } : {}),
+        cards,
         threads: reconcileRead(data.threads ?? [], initial.threads, state.threads),
         positions: reconcileRead(data.positions ?? [], initial.positions, state.positions),
         edges: reconcileRead(data.edges ?? [], initial.edges, state.edges),
+        deletions: data.deletions ?? [],
         kinds: Array.isArray(data?.kinds) && data.kinds.length > 0 ? data.kinds : KIND_ORDER.slice(),
         ...groupState(reconcileRead(data.groups ?? DEFAULT_GROUPS, initial.groups, state.groups)),
       })
@@ -298,6 +306,57 @@ export function createBoardController(React, tr, clientServices) {
       pendingWrites--
       if (pendingWrites === 0) set({ busy: false })
     }
+  }
+
+  function rememberDeletion(plan) {
+    set({ deletions: [...state.deletions.filter(row => row.cardId !== plan.cardId), plan] })
+  }
+
+  async function planNodeDeletion({ cardId, nodeId }, mode, signal) {
+    const data = await api(API.dispatch, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, signal,
+      body: JSON.stringify({ verb: 'planNodeDeletion', payload: { cardId, nodeId, mode } }),
+    })
+    if (!data?.ok || data.plan?.cardId !== cardId || data.plan.nodeId !== nodeId || data.plan.mode !== mode ||
+      typeof data.plan.title !== 'string' || typeof data.plan.token !== 'string' || !data.plan.token ||
+      !['directChildren', 'nodeCount', 'sessionCount', 'sharedSessionCount', 'edgeCount'].every(
+        field => Number.isSafeInteger(data.plan[field]) && data.plan[field] >= 0)) throw new Error(tr('errIncompleteResponse'))
+    if (data.plan.pending && !signal?.aborted) rememberDeletion(data.plan)
+    return data.plan
+  }
+
+  async function deleteNode(plan) {
+    const { cardId, nodeId, mode, token } = plan
+    let data
+    try {
+      data = await send('deleteNode', { cardId, nodeId, mode, token })
+      if (!data?.ok || data.cardId !== cardId || data.nodeId !== nodeId || !Array.isArray(data.deletedNodeIds)) {
+        throw new Error(tr('errIncompleteResponse'))
+      }
+    } catch (error) {
+      if (error.code === 'stale_revision') {
+        set({ deletions: state.deletions.filter(row => row.token !== token) })
+      } else if (error.data?.plan?.pending) rememberDeletion(error.data.plan)
+      void load({ background: true })
+      throw error
+    }
+    const ids = new Set(data.deletedNodeIds)
+    const removed = end => end.cardId === cardId && (data.deletedCard || ids.has(end.nodeId))
+    // Invalidate older reads before pruning confirmed removals. The fresh board also
+    // provides promoted roots, updated parent links and rewritten graph endpoints.
+    latestRead++
+    boardETag = undefined
+    set({
+      cards: data.deletedCard ? state.cards.filter(card => card.id !== cardId) : state.cards,
+      threads: state.threads.filter(row => row.cardId !== cardId || (!data.deletedCard && !ids.has(row.id))),
+      positions: data.deletedCard ? state.positions.filter(row => row.id !== cardId) : state.positions,
+      edges: state.edges.filter(row => !removed(row.a) && !removed(row.b)),
+      deletions: state.deletions.filter(row => row.token !== token),
+    })
+    if (data.deletedCard && state.openCardId === cardId) closeDrawer()
+    showToast(tr('nodeDeleted').replace('{title}', () => plan.title), null, null)
+    await load()
+    return data
   }
 
   function mergePosition(position) {
@@ -784,6 +843,7 @@ export function createBoardController(React, tr, clientServices) {
     changeView, changeBoardStatus, showBoard, openIdeaTree, leavePage,
     changeEdge,
     createIdeaNode, chatWithNode, readLatestTurn, getNodesFor, getSnapshot, set, useStore, load,
+    planNodeDeletion, deleteNode,
     splitNote, focusComposer, createNote, findCard, openCard, moveCard,
     closeDrawer, beginDrawerEdit, changeDrawerEdit, cancelDrawerEdit, saveDrawerEdit,
     archiveThread: thread => changeThreadStatus(thread, 'archiveThread'),

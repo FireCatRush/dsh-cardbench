@@ -47,7 +47,7 @@ function dshHome() {
   return fromEnv && fromEnv.length > 0 ? fromEnv : path.join(os.homedir(), '.dsh')
 }
 
-function projectPathFor(cardId) {
+export function projectPathFor(cardId) {
   return path.join(dshHome(), 'cardbench', 'projects', cardId)
 }
 
@@ -57,38 +57,49 @@ function projectPathFor(cardId) {
  * of being overwritten.
  */
 async function ensureProjectDir(card) {
+  const ownerId = card.projectOwnerId ?? card.id
   const dir = typeof card.projectPath === 'string' && card.projectPath.length > 0
     ? card.projectPath
-    : projectPathFor(card.id)
+    : projectPathFor(ownerId)
   await fs.mkdir(dir, { recursive: true })
 
   const manifestPath = path.join(dir, '.cardbench.json')
-  let raw = null
-  try {
-    raw = await fs.readFile(manifestPath, 'utf8')
-  } catch (error) {
-    if (error?.code !== 'ENOENT') throw error
-  }
-
-  if (raw !== null) {
-    let manifest = null
+  async function checkOwner() {
+    const raw = await fs.readFile(manifestPath, 'utf8')
+    let manifest
     try {
       manifest = JSON.parse(raw)
     } catch {
       throw new Error(`project manifest is unreadable: ${manifestPath}`)
     }
-    if (manifest?.cardId !== card.id) {
+    if (manifest?.cardId !== ownerId) {
       throw new Error(`project directory belongs to another card: ${dir}`)
     }
-    return dir
   }
-
-  await fs.writeFile(manifestPath, `${JSON.stringify({
-    schemaVersion: 1,
-    cardId: card.id,
-    title: card.title,
-    createdAt: new Date().toISOString(),
-  }, null, 2)}\n`, 'utf8')
+  try {
+    await checkOwner()
+    return dir
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error
+  }
+  // Two promoted roots can start their first discussion in the same project concurrently.
+  // Publish a complete ownership marker without overwriting the other starter's marker.
+  const pending = path.join(dir, `.cardbench-${randomUUID()}.tmp`)
+  await fs.writeFile(pending, JSON.stringify({ schemaVersion: 1, cardId: ownerId }) + '\n', { flag: 'wx' })
+  try {
+    await fs.link(pending, manifestPath)
+  } catch (error) {
+    if (error.code === 'EEXIST') await checkOwner()
+    else if (['ENOTSUP', 'EOPNOTSUPP', 'EPERM', 'ENOSYS'].includes(error.code)) {
+      // Filesystems without hard links can still create the marker exclusively.
+      try { await fs.copyFile(pending, manifestPath, fs.constants.COPYFILE_EXCL) } catch (copyError) {
+        if (copyError.code !== 'EEXIST') throw copyError
+        await checkOwner()
+      }
+    } else throw error
+  } finally {
+    await fs.unlink(pending)
+  }
   return dir
 }
 

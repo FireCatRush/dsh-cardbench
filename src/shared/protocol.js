@@ -8,12 +8,12 @@
 /** Card kinds accepted by the Host and available in the composer. */
 export const KINDS = ['idea', 'reminder', 'reference']
 
-/** Lifecycle of a note: sticky notes are archived, never hard-deleted in v0. */
+/** Lifecycle states of notes still present on the board. */
 export const STATUSES = ['active', 'archived']
 
 /** Write verbs accepted by `dispatch`. */
 export const VERBS = ['create', 'update', 'createNode', 'insertBlock', 'replaceBlock', 'archive', 'restore', 'archiveThread', 'restoreThread', 'restoreNativeSession', 'renameThread',
-  'createGroup', 'renameGroup', 'deleteGroup', 'addEdge', 'removeEdge', 'moveCard']
+  'createGroup', 'renameGroup', 'deleteGroup', 'addEdge', 'removeEdge', 'moveCard', 'planNodeDeletion', 'deleteNode']
 
 /** Maximum text lengths in UTF-16 code units (JavaScript String.length). */
 export const MAX_TITLE = 200
@@ -39,7 +39,7 @@ export const ERRORS = {
 /** The single domain declared by this plugin. */
 export const DOMAIN = {
   name: 'cardbench',
-  version: 2,
+  version: 3,
   table: 'cards',
   threads: 'threads',
 }

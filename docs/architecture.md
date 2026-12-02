@@ -17,6 +17,7 @@ flowchart LR
     Routes --> Board
     Board -->|卡片与绑定| Store["cards / threads"]
     Board -->|分组、跨节点关联、自由画布坐标| BoardData["groups / edges / positions"]
+    Board -->|已确认的删除及重试记录| Deletion["deletions / retired"]
     Board -->|开聊、归档、历史| Native["DSH 工作区与会话服务"]
     UI -->|打开已绑定会话| Nav["DSH 会话界面"]
 ```
@@ -65,6 +66,10 @@ sequenceDiagram
 ```
 
 ## 数据实际落在哪里
+
+卡片的 ID 同时是根节点 ID。共享树用父节点 ID 构建包含深度、直接父项、子项和可选讨论绑定的模型，旧讨论也能通过父会话 ID 找到层级。白板投影根节点，大纲和关系图消费同一棵树。标题、层级变化后可以重新生成路径，无需改写依赖路径字符串的索引。[节点模型](../src/shared/node-tree.js)
+
+永久删除先按当前树生成预览，确认令牌绑定目标、范围和受影响记录。执行记录保存在第 3 版存储域，允许在磁盘删除中断后继续。成功后删除执行记录，仅留不可逆摘要作为过期请求的防重放凭据。晋升成卡的节点保留原项目路径及其 manifest 所属 ID。删除会话时根据 DSH 返回的持久标识、项目位置和独占写锁核实 JSONL 文件，并清理相应会话登记。[删除计划](../src/host/node-delete-plan.js) · [执行与重试](../src/host/node-delete.js) · [原生会话清理](../src/host/session-delete.js)
 
 | 数据 | 归属与位置 |
 | --- | --- |

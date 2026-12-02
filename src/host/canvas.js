@@ -8,6 +8,12 @@ function digest(value) {
   return createHash('sha256').update(value).digest('hex')
 }
 
+export function edgeIdentity(a, b) {
+  const keys = [a, b].map(p => JSON.stringify([p.cardId, p.nodeId]))
+  const ordered = keys[0] < keys[1] ? [a, b] : [b, a]
+  return { id: digest(JSON.stringify(keys.sort())), a: ordered[0], b: ordered[1] }
+}
+
 function checkBaseRevision(current, expected, field) {
   if (!Number.isSafeInteger(expected) || expected < 0) invalid('invalid starting revision')
   if ((current?.rev ?? 0) !== expected) {
@@ -32,17 +38,16 @@ export function createCanvas(domain, cards, threads, withLock) {
   function changeEdge(input, deleted) {
     const a = endpoint(input?.a)
     const b = endpoint(input?.b)
-    const keys = [a, b].map(p => JSON.stringify([p.cardId, p.nodeId]))
-    if (keys[0] === keys[1]) invalid('choose two different endpoints')
-    const ordered = keys[0] < keys[1] ? [a, b] : [b, a]
-    const id = digest(JSON.stringify(keys.sort()))
+    if (a.cardId === b.cardId && a.nodeId === b.nodeId) invalid('choose two different endpoints')
+    const identity = edgeIdentity(a, b)
+    const { id } = identity
     async function write() {
       checkEndpoint(a)
       checkEndpoint(b)
       const current = edges.get(id)
       if ((current?.deleted ?? true) === deleted) return { edge: current ?? null, changed: false }
       if (input.ifRev !== undefined) checkBaseRevision(current, input.ifRev, 'edge')
-      const edge = { id, a: ordered[0], b: ordered[1], rev: (current?.rev ?? 0) + 1, deleted }
+      const edge = { ...identity, rev: (current?.rev ?? 0) + 1, deleted }
       await edges.put(id, edge)
       return { edge, changed: true }
     }

@@ -347,7 +347,10 @@ export function createDetailView({ React, controller, tr, format, CardBody, note
                 !readOnly && h('button', { type: 'button', className: 'cb-btn', disabled: s.busy, onClick: () => beginDrawerEdit(card, 'body') }, tr('edit')),
                 noteAction === 'archive'
                   ? h(ArchiveNoteButton, { key: card.id, card, busy: s.busy || s.discussBusy, hasSessions: threads.some(thread => thread.sessionId) })
-                  : h(RestoreNoteButton, { card, className: 'cb-btn', busy: s.busy || s.discussBusy }))),
+                  : h(RestoreNoteButton, { card, className: 'cb-btn', busy: s.busy || s.discussBusy }),
+                h('button', { type: 'button', className: 'cb-btn cb-delete-trigger', disabled: s.busy || s.discussBusy,
+                  'aria-haspopup': 'dialog', onClick: () => set({ deleteTarget: { cardId: card.id, nodeId: card.id, title: card.title } }) },
+                tr('permanentDelete')))),
           h(NoteStatusError, { card, error: s.noteErrors[card.id] }),
           card.pendingDiscussion && h(Recovery, { key: card.pendingDiscussion.operationId, card }),
           threads.length > 0 && h('section', { className: 'cb-detail-threads' },

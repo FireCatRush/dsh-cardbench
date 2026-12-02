@@ -26,6 +26,8 @@ import { watchExternalSessionArchives } from '../src/client/archive-navigation.j
 import { checkGroups } from './check-groups.mjs'
 import { checkCanvas } from './check-canvas.mjs'
 import { checkArchiveOwnership } from './check-archive-ownership.mjs'
+import { checkNodeDeletion } from './check-node-delete.mjs'
+import { checkSessionDeletion } from './check-session-delete.mjs'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -364,6 +366,9 @@ await checkNodeArchives()
 console.log('OK: node and card archives preserve independent native session ownership')
 await checkArchiveOwnership()
 await import('./check-node-recovery.mjs')
+await import('./check-node-tree.mjs')
+await checkNodeDeletion()
+await checkSessionDeletion()
 
 // A DSH sidebar archive can finish during workspace registration, after the initial source check.
 async function checkArchiveBeforeFork() {

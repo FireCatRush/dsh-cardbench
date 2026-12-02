@@ -1,7 +1,6 @@
 import { cardGroupId } from '../../shared/groups.js'
 import { buildNetwork, endpointKey, layoutNetwork, nodePath, portPoint, wirePath } from '../network-model.js'
 import { watchNetworkPointers } from '../network-gestures.js'
-import { buildIdeaTree } from './idea-tree.js'
 import styles from '../network.css'
 
 const positionKey = 'dsh-cardbench.network.positions.v1'
@@ -47,7 +46,7 @@ export function createNetworkView({ React, controller, tr, format }) {
     const [busy, setBusy] = useState(false)
     const map = useRef(null), menu = useRef(null), handlers = useRef(null)
     const live = useRef(false), lock = useRef(false), focusAfter = useRef(null)
-    const graph = useMemo(() => buildNetwork(cards, threads, edges, folded, buildIdeaTree), [cards, threads, edges, folded])
+    const graph = useMemo(() => buildNetwork(cards, threads, edges, folded), [cards, threads, edges, folded])
     const layout = useMemo(() => layoutNetwork(graph.boxes, width, positions), [graph.boxes, width, positions])
     const scene = useMemo(() => {
       if (!motion || !layout.boxes.has(motion.id)) return layout

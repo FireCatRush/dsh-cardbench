@@ -613,6 +613,8 @@
       threads: [],
       positions: [],
       edges: [],
+      deletions: [],
+      deleteTarget: null,
       archivedSessionIds: /* @__PURE__ */ new Set(),
       kinds: KINDS.slice(),
       groups: DEFAULT_GROUPS,
@@ -688,6 +690,7 @@
     let navigationVersion = 0;
     function leavePage() {
       navigationVersion++;
+      if (state.deleteTarget) set({ deleteTarget: null });
     }
     function isCurrentDetail(version, cardId) {
       const currentCard = state.section === "tree" ? state.treeCardId : state.openCardId;
@@ -787,18 +790,23 @@
           return;
         }
         const { data } = result;
-        if (!Array.isArray(data?.cards) || ["threads", "groups", "positions", "edges"].some(
+        if (!Array.isArray(data?.cards) || ["threads", "groups", "positions", "edges", "deletions"].some(
           (field) => data[field] !== void 0 && !Array.isArray(data[field])
         )) {
           throw new Error(tr("errBoardFormat"));
         }
+        const cards = sortCards(reconcileRead(data.cards, initial.cards, state.cards));
+        const lostOpenCard = state.openCardId && !cards.some((card) => card.id === state.openCardId);
+        if (lostOpenCard) navigationVersion++;
         set({
           phase: "ready",
           ...state.phase === "error" ? { error: null } : {},
-          cards: sortCards(reconcileRead(data.cards, initial.cards, state.cards)),
+          ...lostOpenCard ? { openCardId: null, drawerEdit: null, drawerError: null } : {},
+          cards,
           threads: reconcileRead(data.threads ?? [], initial.threads, state.threads),
           positions: reconcileRead(data.positions ?? [], initial.positions, state.positions),
           edges: reconcileRead(data.edges ?? [], initial.edges, state.edges),
+          deletions: data.deletions ?? [],
           kinds: Array.isArray(data?.kinds) && data.kinds.length > 0 ? data.kinds : KINDS.slice(),
           ...groupState(reconcileRead(data.groups ?? DEFAULT_GROUPS, initial.groups, state.groups))
         });
@@ -825,6 +833,53 @@
         pendingWrites--;
         if (pendingWrites === 0) set({ busy: false });
       }
+    }
+    function rememberDeletion(plan) {
+      set({ deletions: [...state.deletions.filter((row) => row.cardId !== plan.cardId), plan] });
+    }
+    async function planNodeDeletion({ cardId, nodeId }, mode, signal) {
+      const data = await api(ROUTES.dispatch, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        signal,
+        body: JSON.stringify({ verb: "planNodeDeletion", payload: { cardId, nodeId, mode } })
+      });
+      if (!data?.ok || data.plan?.cardId !== cardId || data.plan.nodeId !== nodeId || data.plan.mode !== mode || typeof data.plan.title !== "string" || typeof data.plan.token !== "string" || !data.plan.token || !["directChildren", "nodeCount", "sessionCount", "sharedSessionCount", "edgeCount"].every(
+        (field) => Number.isSafeInteger(data.plan[field]) && data.plan[field] >= 0
+      )) throw new Error(tr("errIncompleteResponse"));
+      if (data.plan.pending && !signal?.aborted) rememberDeletion(data.plan);
+      return data.plan;
+    }
+    async function deleteNode(plan) {
+      const { cardId, nodeId, mode, token } = plan;
+      let data;
+      try {
+        data = await send("deleteNode", { cardId, nodeId, mode, token });
+        if (!data?.ok || data.cardId !== cardId || data.nodeId !== nodeId || !Array.isArray(data.deletedNodeIds)) {
+          throw new Error(tr("errIncompleteResponse"));
+        }
+      } catch (error) {
+        if (error.code === "stale_revision") {
+          set({ deletions: state.deletions.filter((row) => row.token !== token) });
+        } else if (error.data?.plan?.pending) rememberDeletion(error.data.plan);
+        void load({ background: true });
+        throw error;
+      }
+      const ids = new Set(data.deletedNodeIds);
+      const removed = (end) => end.cardId === cardId && (data.deletedCard || ids.has(end.nodeId));
+      latestRead++;
+      boardETag = void 0;
+      set({
+        cards: data.deletedCard ? state.cards.filter((card) => card.id !== cardId) : state.cards,
+        threads: state.threads.filter((row) => row.cardId !== cardId || !data.deletedCard && !ids.has(row.id)),
+        positions: data.deletedCard ? state.positions.filter((row) => row.id !== cardId) : state.positions,
+        edges: state.edges.filter((row) => !removed(row.a) && !removed(row.b)),
+        deletions: state.deletions.filter((row) => row.token !== token)
+      });
+      if (data.deletedCard && state.openCardId === cardId) closeDrawer();
+      showToast(tr("nodeDeleted").replace("{title}", () => plan.title), null, null);
+      await load();
+      return data;
     }
     function mergePosition(position) {
       const prior = state.positions.find((record) => record.id === position.id);
@@ -1281,6 +1336,8 @@
       set,
       useStore,
       load,
+      planNodeDeletion,
+      deleteNode,
       splitNote,
       focusComposer,
       createNote,
@@ -1432,6 +1489,101 @@
     };
   }
 
+  // src/shared/node-tree.js
+  function cardRoot(card, thread = null) {
+    return {
+      id: card.id,
+      cardId: card.id,
+      kind: "root",
+      title: card.title,
+      card,
+      thread,
+      parent: null,
+      children: [],
+      depth: 0
+    };
+  }
+  function buildNodeTree(card, threads) {
+    const root = cardRoot(card);
+    const nodes = /* @__PURE__ */ new Map([[root.id, root]]);
+    const bySession = /* @__PURE__ */ new Map();
+    for (const thread of threads) {
+      if (thread.cardId !== card.id) continue;
+      let node;
+      if (thread.id === root.id) {
+        node = root;
+        root.thread = thread;
+        if (thread.kind !== "root" || thread.parentThreadId !== void 0) root.parentIssue = "invalidRoot";
+      } else {
+        node = {
+          id: thread.id,
+          cardId: card.id,
+          kind: thread.kind,
+          title: thread.title,
+          card: null,
+          thread,
+          parent: null,
+          children: [],
+          depth: 0
+        };
+        nodes.set(node.id, node);
+      }
+      if (thread.sessionId) {
+        bySession.set(thread.sessionId, bySession.has(thread.sessionId) ? null : node);
+      }
+    }
+    for (const node of nodes.values()) {
+      if (node === root) continue;
+      const { parentThreadId, parentSessionId } = node.thread;
+      const explicit = nodes.get(parentThreadId);
+      const legacy = bySession.get(parentSessionId);
+      if (parentThreadId !== void 0 && !explicit) node.parentIssue = "missing";
+      else if (!explicit && legacy === null) node.parentIssue = "ambiguousSession";
+      node.parent = explicit || legacy || root;
+    }
+    const resolved = /* @__PURE__ */ new Set([root]);
+    for (const node of nodes.values()) {
+      if (resolved.has(node)) continue;
+      const visiting = /* @__PURE__ */ new Set();
+      let cursor = node;
+      while (!resolved.has(cursor)) {
+        if (visiting.has(cursor)) {
+          let first = cursor;
+          for (let member = cursor.parent; member !== cursor; member = member.parent) {
+            if (member.id < first.id) first = member;
+          }
+          first.parent = root;
+          first.parentIssue = "cycle";
+          break;
+        }
+        visiting.add(cursor);
+        cursor = cursor.parent;
+      }
+      for (const visited of visiting) resolved.add(visited);
+    }
+    for (const node of nodes.values()) node.parent?.children.push(node);
+    for (const node of nodes.values()) {
+      node.children.sort((a, b) => (a.thread.createdAt || "").localeCompare(b.thread.createdAt || "") || a.id.localeCompare(b.id));
+    }
+    for (const node of walkSubtree(root)) if (node.parent) node.depth = node.parent.depth + 1;
+    return { root, nodes };
+  }
+  function nodePath(node) {
+    const path = [];
+    for (let ancestor = node; ancestor; ancestor = ancestor.parent) path.push(ancestor);
+    return path.reverse();
+  }
+  function* walkSubtree(node, collapsed) {
+    const stack = [node];
+    while (stack.length) {
+      const current = stack.pop();
+      yield current;
+      if (!collapsed?.has(current.id)) {
+        for (let i = current.children.length - 1; i >= 0; i--) stack.push(current.children[i]);
+      }
+    }
+  }
+
   // src/client/views/notes.js
   function createNoteViews({ React, controller, tr, format, CardBody, DragHandle, GroupPicker }) {
     const h = React.createElement;
@@ -1505,19 +1657,20 @@
       return message ? h("p", { className: "cb-note-error", role: "alert" }, message) : null;
     }
     function NoteCard({ card, threads, busy, error, timeLabel, localeKey, groupId, groupName, compact = false, canvas = false, current = false }) {
-      const activeThreads = threads.filter((thread) => !thread.archivedAt).length;
+      const node = cardRoot(card, threads.find((thread) => thread.id === card.id));
+      const activeThreads = threads.filter((thread) => thread.sessionId && !thread.archivedAt).length;
       return h(
         "article",
         {
-          "data-cb-card": card.id,
+          "data-cb-card": node.id,
           className: compact ? "cb-note cb-note-compact" : "cb-note",
           "data-current": current || void 0,
           style: { "--cb-kind": kindColor(groupId) },
-          "aria-label": card.title,
+          "aria-label": node.title,
           onClick: (event) => {
             const control = event.target.closest('button, a, input, select, textarea, label, summary, [contenteditable], [role="button"], [role="link"], [tabindex]');
             if (event.defaultPrevented || control && event.currentTarget.contains(control)) return;
-            if (!current) openCard(card.id);
+            if (!current) openCard(node.id);
           }
         },
         h(
@@ -1531,9 +1684,9 @@
               className: "cb-note-open",
               "aria-current": current ? "true" : void 0,
               onClick: () => {
-                if (!current) openCard(card.id);
+                if (!current) openCard(node.id);
               }
-            }, card.title)
+            }, node.title)
           ),
           (!canvas || card.status === "active" && !card.pendingAction) && h(DragHandle, {
             canvas,
@@ -2068,7 +2221,18 @@
                 { className: "cb-drawer-actions cb-note-tools" },
                 h("button", { type: "button", className: "cb-btn", onClick: () => controller.openIdeaTree(card.id) }, tr("treeOpen")),
                 !readOnly && h("button", { type: "button", className: "cb-btn", disabled: s.busy, onClick: () => beginDrawerEdit(card, "body") }, tr("edit")),
-                noteAction === "archive" ? h(ArchiveNoteButton, { key: card.id, card, busy: s.busy || s.discussBusy, hasSessions: threads.some((thread) => thread.sessionId) }) : h(RestoreNoteButton, { card, className: "cb-btn", busy: s.busy || s.discussBusy })
+                noteAction === "archive" ? h(ArchiveNoteButton, { key: card.id, card, busy: s.busy || s.discussBusy, hasSessions: threads.some((thread) => thread.sessionId) }) : h(RestoreNoteButton, { card, className: "cb-btn", busy: s.busy || s.discussBusy }),
+                h(
+                  "button",
+                  {
+                    type: "button",
+                    className: "cb-btn cb-delete-trigger",
+                    disabled: s.busy || s.discussBusy,
+                    "aria-haspopup": "dialog",
+                    onClick: () => set({ deleteTarget: { cardId: card.id, nodeId: card.id, title: card.title } })
+                  },
+                  tr("permanentDelete")
+                )
               )
             ),
             h(NoteStatusError, { card, error: s.noteErrors[card.id] }),
@@ -2799,7 +2963,7 @@
   var endpointKey = ({ cardId, nodeId }) => cardId + "/" + nodeId;
   var rowHeight = 44;
   var headerHeight = 48;
-  function buildNetwork(cards, threads, edges, folded, makeTree) {
+  function buildNetwork(cards, threads, edges, folded) {
     const byCard = /* @__PURE__ */ new Map();
     for (const thread of threads) {
       if (!byCard.has(thread.cardId)) byCard.set(thread.cardId, []);
@@ -2808,11 +2972,11 @@
     const nodes = /* @__PURE__ */ new Map();
     const cardsInOrder = cards.filter((card) => card.status === "active" && !card.pendingAction).sort((a, b) => (a.createdAt || "").localeCompare(b.createdAt || "") || a.id.localeCompare(b.id));
     const boxes = cardsInOrder.map((card) => {
-      const root = makeTree(card, byCard.get(card.id) || []).root;
+      const { root } = buildNodeTree(card, byCard.get(card.id) || []);
       const rows = [];
-      const stack = [{ node: root, parent: null, visibleParent: null, depth: 0 }];
+      const stack = [{ node: root, parent: null, visibleParent: null }];
       while (stack.length) {
-        const { node, parent, visibleParent, depth } = stack.pop();
+        const { node, parent, visibleParent } = stack.pop();
         const pending = pendingThreadAction(node.thread);
         const archived = node !== root && Boolean(node.thread?.archivedAt) && !pending;
         const endpoint = { cardId: card.id, nodeId: node.id };
@@ -2820,9 +2984,10 @@
         const row = {
           key,
           endpoint,
+          node,
           parent,
           title: node.title,
-          depth,
+          depth: node.depth,
           index: rows.length,
           writable: !node.thread?.archivedAt && !pending,
           representative: visibleParent || key,
@@ -2842,12 +3007,7 @@
           if (folded.has(key)) nextVisibleParent ||= key;
         }
         for (let i = node.children.length - 1; i >= 0; i--) {
-          stack.push({
-            node: node.children[i],
-            parent: row,
-            visibleParent: nextVisibleParent,
-            depth: archived ? depth : depth + 1
-          });
+          stack.push({ node: node.children[i], parent: row, visibleParent: nextVisibleParent });
         }
       }
       return { card, rows };
@@ -2867,10 +3027,8 @@
     }
     return { nodes, boxes, links };
   }
-  function nodePath(row) {
-    const names = [];
-    for (let node = row; node; node = node.parent) names.push(node.title);
-    return names.reverse().join(" › ");
+  function nodePath2(row) {
+    return nodePath(row.node).map((node) => node.title).join(" › ");
   }
   function layoutNetwork(boxes, width, positions) {
     const narrow = width < 600;
@@ -3053,548 +3211,6 @@
     };
   }
 
-  // src/client/views/turn-history.js
-  var endReasons = /* @__PURE__ */ new Map([
-    ["completed", "turnCompleted"],
-    ["aborted", "turnAborted"],
-    ["interrupted", "turnInterrupted"],
-    ["blocked", "turnBlocked"],
-    ["error", "turnFailed"],
-    ["max-tokens", "turnMaxTokens"],
-    ["forked", "turnForked"]
-  ]);
-  function createTurnHistoryView({ React, tr, controller }) {
-    const h = React.createElement;
-    function endStatus(reason) {
-      if (reason === null) return tr("turnNotEnded");
-      if (!reason || reason === "unknown") return tr("turnUnknown");
-      const key = endReasons.get(reason);
-      return key ? tr(key) : tr("turnOtherReason").replace("{reason}", () => reason);
-    }
-    function readError(error) {
-      if (error?.status === 401) return tr("errAuth");
-      switch (error?.code) {
-        case "history_unavailable":
-          return tr("turnUnavailable");
-        case "session_missing":
-          return tr("turnSessionMissing");
-        case "not_found":
-          return tr("turnNodeMissing");
-        case "history_limit":
-          return tr("turnLimit");
-        case "history_invalid":
-          return tr("turnInvalid");
-        case "storage_unavailable":
-          return tr("errStorage");
-        default:
-          return tr(error?.cause ? "errNetwork" : "turnReadError");
-      }
-    }
-    function TurnText({ record }) {
-      return h("p", { className: "cb-turn-text", "data-event-seq": record.seq }, record.text);
-    }
-    function HistoryResult({ data }) {
-      if (data.state !== "turn") {
-        const label = data.state === "unbound" ? "turnUnbound" : data.inherited ? "turnInheritedOnly" : "turnEmpty";
-        return h("p", { className: "cb-turn-empty" }, tr(label));
-      }
-      const { turn } = data;
-      return h(
-        React.Fragment,
-        null,
-        h(
-          "div",
-          { className: "cb-turn-meta" },
-          h("strong", null, tr("turnNumber").replace("{n}", String(turn.number))),
-          h("span", null, endStatus(turn.endReason))
-        ),
-        h(
-          "div",
-          { className: "cb-turn-records" },
-          h("h4", null, tr("turnQuestion")),
-          turn.questions.length ? turn.questions.map((record) => h(TurnText, { key: record.seq, record })) : h("p", { className: "cb-turn-empty" }, tr("turnNoQuestion")),
-          h("h4", null, tr("turnAnswer")),
-          turn.answer ? h(TurnText, { record: turn.answer }) : h("p", { className: "cb-turn-empty" }, tr("turnNoAnswer"))
-        )
-      );
-    }
-    return function TurnHistory({ cardId, nodeId, hasSession }) {
-      const [view, setView] = React.useState(null);
-      const current = React.useRef(null);
-      React.useEffect(() => () => current.current?.abort(), []);
-      function close() {
-        current.current?.abort();
-        current.current = null;
-        setView(null);
-      }
-      async function read2() {
-        current.current?.abort();
-        const request = new AbortController();
-        current.current = request;
-        setView({ phase: "loading" });
-        try {
-          const data = await controller.readLatestTurn(cardId, nodeId, request.signal);
-          if (request.signal.aborted) return;
-          setView({ phase: "ready", data });
-        } catch (error) {
-          if (!request.signal.aborted) setView({ phase: "error", message: readError(error) });
-        }
-      }
-      const expanded = view !== null;
-      const contentId = "cb-turn-history-" + nodeId;
-      return h(
-        "section",
-        { className: "cb-turn-history", "aria-label": tr("turnLatest") },
-        h(
-          "header",
-          null,
-          h("h3", null, tr("turnLatest")),
-          hasSession && h("button", {
-            type: "button",
-            className: "cb-link",
-            "aria-expanded": expanded,
-            "aria-controls": expanded ? contentId : void 0,
-            onClick: expanded ? close : read2
-          }, tr(expanded ? "turnHide" : "turnShow"))
-        ),
-        !hasSession && h("p", { className: "cb-turn-empty" }, tr("turnUnbound")),
-        expanded && h(
-          "div",
-          { className: "cb-turn-content", id: contentId },
-          view.phase === "loading" && h("p", { role: "status", className: "cb-turn-empty" }, tr("turnLoading")),
-          view.phase === "error" && h("p", { role: "alert", className: "cb-turn-error" }, view.message),
-          view.phase === "ready" && h(HistoryResult, { data: view.data }),
-          h(
-            "button",
-            { type: "button", className: "cb-btn", onClick: read2 },
-            tr(view.phase === "error" ? "retry" : "turnRefresh")
-          )
-        )
-      );
-    };
-  }
-
-  // src/client/views/idea-tree.js
-  function buildIdeaTree(card, threads) {
-    const root = { id: card.id, title: card.title, parent: null, children: [], thread: null };
-    const nodes = /* @__PURE__ */ new Map([[root.id, root]]);
-    const sessions = /* @__PURE__ */ new Map();
-    for (const thread of threads) {
-      if (thread.cardId !== card.id) continue;
-      if (thread.id === root.id) {
-        root.thread = thread;
-      } else {
-        nodes.set(thread.id, { id: thread.id, title: thread.title, parent: null, children: [], thread });
-      }
-      if (thread.sessionId) sessions.set(thread.sessionId, thread.id);
-    }
-    for (const node of nodes.values()) {
-      if (node === root) continue;
-      const parent = nodes.get(node.thread.parentThreadId) || nodes.get(sessions.get(node.thread.parentSessionId));
-      node.parent = parent && parent !== node ? parent : root;
-    }
-    const resolved = /* @__PURE__ */ new Set([root]);
-    for (const node of nodes.values()) {
-      const path = /* @__PURE__ */ new Set();
-      let cursor = node;
-      while (!resolved.has(cursor)) {
-        if (path.has(cursor)) {
-          cursor.parent = root;
-          break;
-        }
-        path.add(cursor);
-        cursor = cursor.parent;
-      }
-      for (const visited of path) resolved.add(visited);
-    }
-    for (const node of nodes.values()) node.parent?.children.push(node);
-    for (const node of nodes.values()) {
-      node.children.sort((a, b) => a.thread.createdAt.localeCompare(b.thread.createdAt) || a.id.localeCompare(b.id));
-    }
-    return { root, nodes };
-  }
-  function visibleNodes(root, collapsed) {
-    const rows = [];
-    const stack = [{ node: root, level: 1 }];
-    while (stack.length) {
-      const row = stack.pop();
-      rows.push(row);
-      if (!collapsed.has(row.node.id)) {
-        for (let index = row.node.children.length - 1; index >= 0; index--) {
-          stack.push({ node: row.node.children[index], level: row.level + 1 });
-        }
-      }
-    }
-    return rows;
-  }
-  function selectionKey(cardId) {
-    return "dsh-cardbench.tree.selection.v1." + cardId;
-  }
-  function createIdeaTreeView({ React, tr, controller, CardBody }) {
-    const Recovery = createDiscussionRecovery({ React, tr, controller });
-    const ThreadRecovery = createThreadRecovery({ React, tr });
-    const h = React.createElement;
-    const { useState, useMemo, useRef } = React;
-    const TurnHistory = createTurnHistoryView({ React, tr, controller });
-    function NodeForm({ chat, sourceTitle, sourceBlocked, busy, onSave, onCancel }) {
-      const [text, setText] = useState("");
-      function submit(event) {
-        event.preventDefault();
-        const value = text.trim();
-        if (value && !busy && !sourceBlocked) void onSave(value);
-      }
-      return h(
-        "form",
-        { className: "cb-tree-form", onSubmit: submit },
-        chat && h("p", { className: "cb-tree-context", role: "status" }, sourceBlocked ? tr(sourceBlocked) : sourceTitle ? tr("treeChatFrom").replace("{title}", () => sourceTitle) : tr("treeChatNew")),
-        h(
-          "label",
-          null,
-          tr(chat ? "treeFirstMessage" : "treeChildTitle"),
-          h(chat ? "textarea" : "input", {
-            autoFocus: true,
-            value: text,
-            disabled: busy,
-            maxLength: chat ? MAX_MESSAGE : MAX_THREAD_TITLE,
-            onChange: (event) => setText(event.target.value),
-            onKeyDown: (event) => {
-              if (event.nativeEvent?.isComposing) return;
-              if (event.key === "Escape") {
-                event.preventDefault();
-                event.stopPropagation();
-                onCancel();
-              } else if (chat && event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
-                submit(event);
-              }
-            }
-          })
-        ),
-        h(
-          "div",
-          { className: "cb-tree-actions" },
-          h(
-            "button",
-            { type: "submit", className: "cb-btn cb-btn-primary", disabled: busy || Boolean(sourceBlocked) || !text.trim() },
-            tr(chat ? "treeSend" : "treeSaveChild")
-          ),
-          h("button", { type: "button", className: "cb-btn", disabled: busy, onClick: onCancel }, tr("cancel"))
-        )
-      );
-    }
-    function Tree({ card, threads, initialTarget, onTargetRead }) {
-      const { drawerError, archivedSessionIds, busy: writing } = controller.useStore();
-      const { root, nodes } = useMemo(() => buildIdeaTree(card, threads), [card, threads]);
-      const [selectedId, setSelected] = useState(() => {
-        if (initialTarget && nodes.has(initialTarget.nodeId)) return initialTarget.nodeId;
-        try {
-          return window.sessionStorage.getItem(selectionKey(card.id)) || card.id;
-        } catch {
-          return card.id;
-        }
-      });
-      const [collapsed, setCollapsed] = useState(() => /* @__PURE__ */ new Set());
-      const [form, setForm] = useState(initialTarget?.addChild ? "child" : null);
-      const [error, setError] = useState("");
-      const [operation, setOperation] = useState(null);
-      const busy = operation !== null;
-      const lock = useRef(false);
-      const attempt = useRef(null);
-      const navigation = useRef(null);
-      const keyboardTarget = useRef(null);
-      const formTrigger = useRef(null);
-      const mounted = useRef(false);
-      React.useEffect(() => {
-        mounted.current = true;
-        if (initialTarget) {
-          try {
-            window.sessionStorage.setItem(selectionKey(card.id), selectedId);
-          } catch {
-          }
-          onTargetRead?.();
-        }
-        return () => {
-          mounted.current = false;
-        };
-      }, []);
-      const selected = nodes.get(selectedId) || root;
-      const currentNodeId = useRef(selected.id);
-      currentNodeId.current = selected.id;
-      const trail = [];
-      for (let cursor = selected; cursor; cursor = cursor.parent) trail.push(cursor);
-      trail.reverse();
-      const rows = useMemo(() => visibleNodes(root, collapsed), [root, collapsed]);
-      React.useEffect(() => {
-        if (keyboardTarget.current !== selected.id) return;
-        const item = navigation.current?.querySelector('[data-node-id="' + CSS.escape(selected.id) + '"]');
-        if (item) {
-          keyboardTarget.current = null;
-          item.focus();
-        }
-      }, [selected, rows]);
-      const cardLocked = card.status !== "active" || Boolean(card.pendingAction);
-      const archived = Boolean(selected.thread?.archivedAt);
-      const pending = pendingThreadAction(selected.thread);
-      const readOnly = cardLocked || archived || Boolean(pending);
-      const hasSession = Boolean(selected.thread?.sessionId);
-      const sessionArchived = archivedSessionIds?.has(selected.thread?.sessionId);
-      const inputIsChat = form === "chat";
-      let source = inputIsChat ? selected.parent : null;
-      while (source && !source.thread?.sessionId) source = source.parent;
-      function clearError() {
-        setError("");
-        if (controller.getSnapshot().drawerError) controller.set({ drawerError: null });
-      }
-      function select(node, focus = false) {
-        if (lock.current) return;
-        keyboardTarget.current = focus ? node.id : null;
-        setSelected(node.id);
-        try {
-          window.sessionStorage.setItem(selectionKey(card.id), node.id);
-        } catch {
-        }
-        setCollapsed((previous) => {
-          if (previous.size === 0) return previous;
-          const next = new Set(previous);
-          for (let cursor = node.parent; cursor; cursor = cursor.parent) next.delete(cursor.id);
-          return next.size === previous.size ? previous : next;
-        });
-        setForm(null);
-        attempt.current = null;
-        clearError();
-      }
-      function toggle(node) {
-        if (lock.current) return;
-        if (!collapsed.has(node.id) && selected !== node && trail.includes(node)) select(node);
-        setCollapsed((previous) => {
-          const next = new Set(previous);
-          if (next.has(node.id)) next.delete(node.id);
-          else next.add(node.id);
-          return next;
-        });
-      }
-      function onTreeKey(event, index) {
-        const { node } = rows[index];
-        let target;
-        switch (event.key) {
-          case "ArrowUp":
-            target = rows[Math.max(0, index - 1)].node;
-            break;
-          case "ArrowDown":
-            target = rows[Math.min(rows.length - 1, index + 1)].node;
-            break;
-          case "Home":
-            target = root;
-            break;
-          case "End":
-            target = rows[rows.length - 1].node;
-            break;
-          case "ArrowLeft":
-            if (node.children.length && !collapsed.has(node.id)) toggle(node);
-            else target = node.parent;
-            break;
-          case "ArrowRight":
-            if (node.children.length && collapsed.has(node.id)) toggle(node);
-            else target = node.children[0];
-            break;
-          default:
-            return;
-        }
-        event.preventDefault();
-        event.stopPropagation();
-        if (target && target !== selected) select(target, true);
-      }
-      function editForm(next, trigger) {
-        if (form === next || lock.current) return;
-        if (trigger) formTrigger.current = trigger;
-        else formTrigger.current?.focus();
-        setForm(next);
-        attempt.current = null;
-        clearError();
-      }
-      async function run(action, name = "edit") {
-        if (lock.current) return;
-        lock.current = true;
-        setOperation(name);
-        clearError();
-        try {
-          return await action();
-        } catch (failure) {
-          if (mounted.current) setError(failure?.message || tr("errGeneric"));
-        } finally {
-          lock.current = false;
-          if (mounted.current) setOperation(null);
-        }
-      }
-      async function submit(value) {
-        if (readOnly || lock.current) return;
-        if (form === "child") {
-          const created = await run(() => {
-            if (attempt.current?.title !== value) {
-              const id = newRequestId();
-              attempt.current = { title: value, id };
-            }
-            return controller.createIdeaNode(card.id, selected.id, value, attempt.current.id);
-          });
-          if (created && mounted.current) select({ id: created.id, parent: selected }, true);
-        } else if (form === "chat" && !hasSession) {
-          const sourceSession = source?.thread?.sessionId;
-          if (sourceSession && controller.isSessionArchived(sourceSession)) return;
-          await run(() => controller.chatWithNode(
-            card.id,
-            selected.id,
-            value,
-            () => mounted.current && currentNodeId.current === selected.id
-          ));
-        }
-      }
-      function renderRow({ node, level }, index) {
-        const active = node === selected;
-        const branch = node.children.length > 0;
-        const expanded = branch && !collapsed.has(node.id);
-        const action = pendingThreadAction(node.thread);
-        const archiveLabel = action ? tr(action === "archive" ? "nodeArchivePending" : "nodeRestorePending") : node.thread?.archivedAt ? tr("treeArchived") : archivedSessionIds?.has(node.thread?.sessionId) ? tr("nativeSessionArchived") : void 0;
-        return h(
-          "div",
-          {
-            key: node.id,
-            role: "none",
-            className: "cb-tree-row",
-            "data-selected": active || void 0,
-            style: { "--cb-tree-indent": Math.min(level - 1, 8) }
-          },
-          branch ? h(
-            "button",
-            {
-              type: "button",
-              className: "cb-tree-toggle",
-              tabIndex: -1,
-              disabled: busy,
-              onClick: () => toggle(node),
-              "aria-label": tr(expanded ? "treeCollapse" : "treeExpand").replace("{title}", node.title)
-            },
-            h("span", { className: "cb-tree-chevron", "data-expanded": expanded || void 0, "aria-hidden": true })
-          ) : h("span", { className: "cb-tree-leaf", "aria-hidden": true }),
-          h(
-            "button",
-            {
-              type: "button",
-              role: "treeitem",
-              className: "cb-tree-select",
-              "data-node-id": node.id,
-              "aria-label": node.title,
-              "aria-description": archiveLabel,
-              title: node.title,
-              "aria-level": level,
-              "aria-expanded": branch ? expanded : void 0,
-              "aria-selected": active,
-              tabIndex: active ? 0 : -1,
-              onClick: () => {
-                if (!active) select(node);
-              },
-              onKeyDown: (event) => onTreeKey(event, index)
-            },
-            h("span", { className: "cb-tree-row-title" }, node.title),
-            archiveLabel ? h("span", { className: "cb-tree-tag" }, archiveLabel) : node.thread?.sessionId ? h("span", { className: "cb-tree-session-icon", title: tr("treeHasChat"), "aria-hidden": true }) : null
-          )
-        );
-      }
-      const showForm = !readOnly && (form === "child" || inputIsChat && !hasSession && !card.pendingDiscussion);
-      const chatLabel = hasSession ? "treeResumeChat" : "treeStartChat";
-      const sessionAction = sessionArchived ? "restoreNativeSession" : chatLabel;
-      return h(
-        "div",
-        { className: "cb-idea-tree" },
-        h(
-          "section",
-          { className: "cb-tree-map" },
-          h("h2", { className: "cb-tree-heading" }, tr("treeNodes")),
-          h("div", { className: "cb-tree-rows", role: "tree", "aria-label": tr("treeView"), ref: navigation }, rows.map(renderRow))
-        ),
-        h(
-          "section",
-          { className: "cb-tree-detail", "aria-label": selected.title },
-          h(
-            "nav",
-            { className: "cb-tree-path", "aria-label": tr("treePath") },
-            trail.map((node, index) => h(
-              React.Fragment,
-              { key: node.id },
-              index > 0 && h("span", { "aria-hidden": true }, "›"),
-              node === selected ? h("span", { "aria-current": "page" }, node.title) : h("button", { type: "button", disabled: busy, onClick: () => select(node) }, node.title)
-            ))
-          ),
-          h(
-            "div",
-            { className: "cb-tree-meta" },
-            tr(selected === root ? "treeRoot" : selected.thread?.kind === "discussion" ? "treeDiscussion" : "treeChild"),
-            !pending && (archived || card.status === "archived" || sessionArchived) && h(
-              "span",
-              { className: "cb-tree-tag", role: "status" },
-              tr(archived || card.status === "archived" ? "treeArchived" : "nativeSessionArchived")
-            ),
-            card.pendingAction ? h("span", null, tr("syncPending")) : null
-          ),
-          h("h2", { className: "cb-tree-node-title" }, selected.title),
-          card.pendingDiscussion && h(Recovery, { key: card.pendingDiscussion.operationId, card }),
-          selected === root && (card.body || card.blocks?.length) ? h("div", { className: "cb-tree-content" }, h(CardBody, { body: card.body, blocks: card.blocks })) : null,
-          !cardLocked && pending && h(ThreadRecovery, {
-            action: pending,
-            busy: busy || writing,
-            onArchive: () => run(() => controller.archiveThread(selected.thread)),
-            onRestore: () => run(() => controller.restoreThread(selected.thread))
-          }),
-          h(
-            "div",
-            { className: "cb-tree-actions" },
-            !readOnly && h("button", {
-              type: "button",
-              className: "cb-btn cb-btn-primary",
-              disabled: busy || Boolean(card.pendingDiscussion && !hasSession),
-              "aria-busy": operation === "restore" || void 0,
-              onClick: (event) => {
-                if (sessionArchived) void run(() => controller.restoreNativeSession(selected.thread), "restore");
-                else if (hasSession) {
-                  clearError();
-                  controller.openSession(selected.thread.sessionId);
-                } else editForm("chat", event.currentTarget);
-              }
-            }, tr(operation === "restore" ? "restoringNativeSession" : sessionAction)),
-            !readOnly && h("button", { type: "button", className: "cb-btn", disabled: busy, onClick: (event) => editForm("child", event.currentTarget) }, tr("treeAddChild")),
-            !cardLocked && !pending && selected.thread && h(
-              "button",
-              {
-                type: "button",
-                className: "cb-link",
-                disabled: busy,
-                onClick: () => run(() => archived ? controller.restoreThread(selected.thread) : controller.archiveThread(selected.thread))
-              },
-              tr(archived ? "treeRestoreNode" : hasSession ? "archiveNodeSession" : "treeArchiveNode")
-            )
-          ),
-          showForm && h(NodeForm, {
-            key: selected.id + ":" + form,
-            chat: inputIsChat,
-            sourceTitle: source?.title,
-            sourceBlocked: forkBlockReason(source?.thread, archivedSessionIds?.has(source?.thread?.sessionId)),
-            busy,
-            onSave: submit,
-            onCancel: () => editForm(null)
-          }),
-          (error || drawerError) && h("p", { className: "cb-drawer-error", role: "alert" }, error || drawerError),
-          h(TurnHistory, {
-            key: selected.id + ":" + (selected.thread?.sessionId ?? ""),
-            cardId: card.id,
-            nodeId: selected.id,
-            hasSession
-          })
-        )
-      );
-    }
-    return function IdeaTree(props) {
-      return h(Tree, { ...props, key: props.card.id });
-    };
-  }
-
   // src/client/network.css
   var network_default = ".cb-network { position: relative; min-width: 0; }\n.cb-network-tools, .cb-network-actions, .cb-network-link {\n  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;\n}\n.cb-network-tools { justify-content: flex-end; margin-bottom: 8px; }\n.cb-network-map {\n  position: relative; isolation: isolate; overflow: hidden; border: 1px solid var(--dsw-alias-border-l1);\n  border-radius: 14px; background: radial-gradient(var(--dsw-alias-border-l1) 1px, transparent 1px) 0 0/16px 16px, var(--cb-canvas);\n}\n.cb-network-wires { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }\n.cb-wire { fill: none; stroke: var(--cb-accent); stroke-width: 2px; stroke-linejoin: round; }\n.cb-wire[data-emphasis] { stroke-width: 3.5px; }\n.cb-wire[data-muted] { opacity: .46; }\n.cb-wire[data-proxy], .cb-wire-preview { stroke-dasharray: 5 4; }\n.cb-wire-hit { fill: none; stroke: transparent; stroke-width: 14px; pointer-events: stroke; cursor: pointer; }\n.cb-network-card {\n  position: absolute; box-sizing: border-box; border-radius: 10px;\n  background: var(--cb-surface); box-shadow: 0 0 0 1px var(--dsw-alias-border-l2), 0 2px 6px var(--dsw-alias-border-l1);\n}\n.cb-network-card:focus-within { z-index: 1; }\n.cb-net-row {\n  box-sizing: border-box; position: relative; display: flex; align-items: center; gap: 3px;\n  height: 44px; padding: 0 15px 0 calc(13px + var(--cb-depth) * 8px); border-top: 1px solid var(--dsw-alias-border-l1);\n}\n.cb-net-row:first-child { height: 48px; border: 0; border-radius: 10px 10px 0 0; background: var(--cb-tonal); box-shadow: inset 0 3px var(--cb-net-kind); }\n.cb-net-row:only-child { border-radius: 10px; }\n.cb-net-row[data-selected] { box-shadow: inset 0 -2px var(--cb-accent); }\n.cb-net-row button { background: transparent; border: 0; color: inherit; font: inherit; padding: 0; cursor: pointer; }\n.cb-net-fold, .cb-net-branch { flex: 0 0 20px; color: var(--dsw-alias-label-secondary); text-align: center; }\n.cb-net-fold, .cb-net-title { min-height: 32px; }\n.cb-net-title { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; text-align: start; }\n.cb-net-row .cb-net-title[data-grip] { font-weight: 600; cursor: grab; touch-action: none; }\n.cb-net-group { max-width: 34%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--dsw-alias-label-secondary); }\n.cb-net-count { color: var(--cb-on-tonal); white-space: nowrap; }\n.cb-net-row .cb-net-port {\n  position: absolute; right: -13px; top: 50%; transform: translateY(-50%); width: 26px; height: 40px;\n  display: grid; place-items: center; cursor: crosshair; touch-action: none;\n}\n.cb-network-card[data-left] .cb-net-port { left: -13px; right: auto; }\n.cb-net-port::after { content: ''; width: 10px; height: 10px; border: 2px solid var(--cb-accent); border-radius: 50%; background: var(--cb-surface); }\n.cb-net-port[data-wired]::after { background: var(--cb-accent); box-shadow: inset 0 0 0 2px var(--cb-surface); }\n.cb-net-port[data-existing]::after { outline: 2px dashed var(--cb-accent); outline-offset: 2px; }\n.cb-net-port[aria-pressed=true]::after, .cb-net-port:hover::after { outline: 2px solid var(--cb-accent); outline-offset: 2px; }\n.cb-network-actions { padding: 10px 0; }\n.cb-network-actions p { margin: 0 auto 0 0; overflow-wrap: anywhere; color: var(--dsw-alias-label-secondary); }\n.cb-network-links { margin-bottom: 10px; max-height: 260px; overflow: auto; }\n.cb-network-link { padding: 5px 0; border-bottom: 1px solid var(--dsw-alias-border-l1); }\n.cb-network-link .cb-link { margin: 0; text-align: start; overflow-wrap: anywhere; }\n.cb-network-link .cb-btn { margin-inline-start: auto; }\n.cb-network-menu {\n  position: absolute; z-index: 10; box-sizing: border-box; width: min(320px, calc(100% - 8px));\n  display: grid; overflow: auto; gap: 4px; padding: 10px; border: 1px solid var(--dsw-alias-border-l2); border-radius: 10px;\n  background: var(--cb-surface); box-shadow: 0 5px 16px var(--dsw-alias-border-l1);\n}\n.cb-network-menu .cb-btn { white-space: normal; text-align: start; overflow-wrap: anywhere; }\n@media (pointer: coarse) {\n  .cb-net-row .cb-net-port { width: 38px; height: 44px; right: -19px; }\n  .cb-network-card[data-left] .cb-net-port { left: -19px; right: auto; }\n  .cb-net-fold, .cb-net-title, .cb-network-menu .cb-btn { min-height: 44px; }\n}\n";
 
@@ -3618,7 +3234,7 @@
     } catch {
     }
   }
-  var edgeName = (link) => nodePath(link.a) + " ↔ " + nodePath(link.b);
+  var edgeName = (link) => nodePath2(link.a) + " ↔ " + nodePath2(link.b);
   function createNetworkView({ React, controller, tr, format }) {
     const h = React.createElement;
     const { useState, useMemo, useRef, useLayoutEffect, useEffect } = React;
@@ -3643,7 +3259,7 @@
       const [busy, setBusy] = useState(false);
       const map = useRef(null), menu = useRef(null), handlers = useRef(null);
       const live = useRef(false), lock = useRef(false), focusAfter = useRef(null);
-      const graph = useMemo(() => buildNetwork(cards, threads, edges, folded, buildIdeaTree), [cards, threads, edges, folded]);
+      const graph = useMemo(() => buildNetwork(cards, threads, edges, folded), [cards, threads, edges, folded]);
       const layout2 = useMemo(() => layoutNetwork(graph.boxes, width, positions), [graph.boxes, width, positions]);
       const scene = useMemo(() => {
         if (!motion || !layout2.boxes.has(motion.id)) return layout2;
@@ -3732,7 +3348,7 @@
             setNotice(tr(verb === "removeEdge" ? "netAlreadyRemoved" : "netExists"));
             return;
           }
-          setNotice(tr(verb === "removeEdge" ? "netRemoved" : "netAdded") + " · " + nodePath(a) + " ↔ " + nodePath(b));
+          setNotice(tr(verb === "removeEdge" ? "netRemoved" : "netAdded") + " · " + nodePath2(a) + " ↔ " + nodePath2(b));
           setUndo(verb === "removeEdge" ? receipt.edge : null);
         } catch (error) {
           if (live.current) setNotice(error?.message || tr("errGeneric"));
@@ -3915,7 +3531,7 @@
                 className: "cb-net-title",
                 "data-select": row.key,
                 "data-grip": root ? card.id : void 0,
-                title: root ? tr("netMoveTitle") : nodePath(row),
+                title: root ? tr("netMoveTitle") : nodePath2(row),
                 onKeyDown: root ? (e) => {
                   const delta = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key];
                   if (delta) {
@@ -3935,7 +3551,7 @@
                 className: "cb-net-port",
                 "data-port": row.key,
                 disabled: busy || !row.writable,
-                "aria-label": tr("netPort") + " · " + nodePath(row) + (linkedTarget ? " · " + tr("netExists") : ""),
+                "aria-label": tr("netPort") + " · " + nodePath2(row) + (linkedTarget ? " · " + tr("netExists") : ""),
                 "aria-pressed": row.key === pending,
                 "data-existing": linkedTarget || void 0,
                 "data-wired": row.connections.length > 0 || void 0
@@ -3964,9 +3580,9 @@
           graph.links.map((link) => h(
             "div",
             { key: link.edge.id, className: "cb-network-link" },
-            action(nodePath(link.a), () => focus(link.a), { className: "cb-link" }),
+            action(nodePath2(link.a), () => focus(link.a), { className: "cb-link" }),
             "↔",
-            action(nodePath(link.b), () => focus(link.b), { className: "cb-link" }),
+            action(nodePath2(link.b), () => focus(link.b), { className: "cb-link" }),
             action(tr("netRemove"), () => write("removeEdge", link.a, link.b), {
               disabled: busy,
               "aria-label": tr("netRemove") + " · " + edgeName(link)
@@ -3987,7 +3603,7 @@
         h(
           "div",
           { className: "cb-network-actions" },
-          h("p", { role: "status" }, notice || (source ? tr("netLinking").replace("{title}", () => nodePath(source)) : activeLink ? edgeName(activeLink) : selected ? nodePath(selected) : tr("netHint"))),
+          h("p", { role: "status" }, notice || (source ? tr("netLinking").replace("{title}", () => nodePath2(source)) : activeLink ? edgeName(activeLink) : selected ? nodePath2(selected) : tr("netHint"))),
           source ? action(tr("cancel"), cancel) : activeLink ? action(tr("netRemove"), () => write("removeEdge", activeLink.a, activeLink.b), { disabled: busy }) : selected && h(
             React.Fragment,
             null,
@@ -4020,12 +3636,241 @@
     };
   }
 
+  // src/client/views/node-deletion.js
+  function createNodeDeletionView({ React, controller, tr }) {
+    const h = React.createElement;
+    const count = (key, value) => tr(key).replace("{n}", String(value));
+    const button = (label, onClick, props) => h("button", { type: "button", className: "cb-btn", onClick, ...props }, label);
+    function DeletionDialog({ target, journal }) {
+      const modal = React.useRef(null);
+      const cancel = React.useRef(null);
+      const executing = React.useRef(false);
+      const [mode, setMode] = React.useState(journal?.mode || "node");
+      const [preview, setPreview] = React.useState(null);
+      const [revision, setRevision] = React.useState(0);
+      const [error, setError] = React.useState("");
+      const [loading, setLoading] = React.useState(true);
+      const [working, setWorking] = React.useState(false);
+      const [gone, setGone] = React.useState(false);
+      const [unconfirmed, setUnconfirmed] = React.useState(null);
+      const [hasChildren, setHasChildren] = React.useState(false);
+      const plan = journal || unconfirmed || preview?.mode === mode && preview;
+      const root = target.nodeId === target.cardId;
+      const active = () => controller.getSnapshot().deleteTarget === target;
+      const close = () => controller.set({ deleteTarget: null });
+      React.useLayoutEffect(() => {
+        const dialog = modal.current;
+        dialog.showModal();
+        cancel.current.focus();
+        return () => dialog.close();
+      }, []);
+      function describe(failure) {
+        const nativeReason = failure.data?.reason || failure.code;
+        if (nativeReason === "node_delete_session_busy") return tr("deleteSessionBusy");
+        if (nativeReason === "node_delete_session_unavailable") return tr("deleteSessionUnsupported");
+        if (failure.code === "stale_revision") return tr("deleteScopeChanged");
+        if (failure.code === "not_found") return tr("deleteTargetGone");
+        if (failure.code === "node_delete_pending") {
+          const pending = failure.data?.plan;
+          const hint = tr(pending?.pending ? "deleteUnfinished" : "deleteBlocked");
+          return failure.data?.message ? hint + " " + failure.data.message : hint;
+        }
+        return failure.message || tr("errGeneric");
+      }
+      React.useEffect(() => {
+        if (journal) {
+          setPreview(null);
+          setUnconfirmed(null);
+          return;
+        }
+        if (gone || unconfirmed || executing.current) return;
+        const request = new AbortController();
+        setLoading(true);
+        controller.planNodeDeletion(target, mode, request.signal).then((next) => {
+          if (request.signal.aborted) return;
+          setPreview(next);
+          setHasChildren(next.directChildren > 0);
+        }).catch((failure) => {
+          if (request.signal.aborted) return;
+          setError(describe(failure));
+          if (failure.data?.plan?.pending) void controller.load({ background: true });
+          if (failure.code === "not_found") {
+            setGone(true);
+            void controller.load({ background: true });
+          }
+        }).finally(() => {
+          if (!request.signal.aborted) setLoading(false);
+        });
+        return () => request.abort();
+      }, [target, mode, revision, journal?.token, gone, unconfirmed]);
+      function choose(next) {
+        setPreview(null);
+        setError("");
+        setLoading(true);
+        setMode(next);
+      }
+      function retryPreview() {
+        setError("");
+        setPreview(null);
+        setLoading(true);
+        setRevision((value) => value + 1);
+      }
+      async function confirm() {
+        if (!plan || gone || executing.current) return;
+        executing.current = true;
+        setWorking(true);
+        setError("");
+        try {
+          await controller.deleteNode(plan);
+          if (!active()) return;
+          const panel = modal.current.closest(".cb-root");
+          close();
+          requestAnimationFrame(() => {
+            if (!panel?.isConnected || !panel.ownerDocument.hasFocus()) return;
+            const tree = panel.querySelector(".cb-tree-rows");
+            const parent = target.parentId && tree?.querySelector('[data-node-id="' + CSS.escape(target.parentId) + '"]');
+            if (parent) {
+              parent.click();
+              parent.focus();
+              return;
+            }
+            const next = tree?.querySelector('[aria-selected="true"]') || panel.querySelector('.cb-note-open, .cb-search, [role="tab"][aria-selected="true"]');
+            next?.focus({ preventScroll: true });
+          });
+        } catch (failure) {
+          if (!active()) return;
+          cancel.current?.focus();
+          const stale = failure.code === "stale_revision";
+          setError(stale && (journal || failure.data?.reason === "node_delete_session_changed") ? tr("deletePendingScopeChanged") : describe(failure));
+          setPreview(null);
+          setUnconfirmed(!failure.status || failure.status >= 500 ? plan : null);
+          if (failure.code === "not_found") setGone(true);
+          else if (stale) {
+            setMode(plan.mode);
+            setRevision((value) => value + 1);
+          }
+        } finally {
+          executing.current = false;
+          if (active()) setWorking(false);
+        }
+      }
+      const title = tr("deleteNodeQuestion").replace("{title}", () => plan?.title || target.title);
+      const path = Array.isArray(plan?.path) ? plan.path.join(" › ") : target.path;
+      const scope = journal?.mode || mode;
+      const metric = (label, value) => h("div", null, h("dt", null, tr(label)), h("dd", null, String(value)));
+      const radio = (value, label) => h("label", null, h("input", {
+        type: "radio",
+        name: "cb-delete-scope",
+        checked: mode === value,
+        disabled: working,
+        onChange: () => choose(value)
+      }), tr(label));
+      function modalKey(event) {
+        event.stopPropagation();
+        if (event.key !== "Tab") return;
+        const controls = event.currentTarget.querySelectorAll("input:checked:enabled,button:enabled");
+        const first = controls[0], last = controls[controls.length - 1];
+        if (event.shiftKey && event.target === first) {
+          event.preventDefault();
+          last.focus();
+        } else if (!event.shiftKey && event.target === last) {
+          event.preventDefault();
+          first.focus();
+        }
+      }
+      return h(
+        "dialog",
+        {
+          ref: modal,
+          className: "cb-archive-dialog cb-delete-dialog",
+          role: "alertdialog",
+          "aria-label": title,
+          "aria-describedby": "cb-delete-effect",
+          onKeyDown: modalKey,
+          onCancel: (event) => {
+            event.preventDefault();
+            close();
+          }
+        },
+        h("h3", null, title),
+        !root && path && h("p", { className: "cb-muted", "aria-label": tr("treePath") }, path),
+        !journal && !unconfirmed && hasChildren && h(
+          "fieldset",
+          null,
+          h("legend", null, tr("deleteScope")),
+          radio("node", "deleteOnlyNode"),
+          radio("subtree", "deleteWholeSubtree")
+        ),
+        h(
+          "div",
+          { id: "cb-delete-effect", "aria-live": "polite" },
+          journal && h("p", null, tr("deleteResumeHint")),
+          unconfirmed && !journal && h("p", null, tr("deleteLostReply")),
+          plan && h(
+            React.Fragment,
+            null,
+            root && h("p", null, tr("deleteCardContent")),
+            plan.directChildren > 0 && h("p", null, scope === "subtree" ? tr("deleteSubtreeEffect") : count(root ? "deletePromoteCards" : "deletePromoteChildren", plan.directChildren)),
+            h(
+              "dl",
+              { className: "cb-delete-counts" },
+              metric("deleteNodeCount", plan.nodeCount),
+              metric("deleteSessionCount", plan.sessionCount),
+              metric("deleteEdgeCount", plan.edgeCount),
+              plan.missingSessionCount > 0 && metric("deleteMissingSessions", plan.missingSessionCount),
+              plan.sharedSessionCount > 0 && metric("deleteSharedSessions", plan.sharedSessionCount),
+              plan.rewiredEdgeCount > 0 && metric("deleteRewiredEdges", plan.rewiredEdgeCount)
+            ),
+            h("p", null, tr("deletePermanentHint"))
+          ),
+          !journal && loading && h("p", { role: "status" }, tr("deletePreviewLoading"))
+        ),
+        error && h("p", { className: "cb-drawer-error", role: "alert" }, error),
+        h(
+          "div",
+          { className: "cb-confirm-actions" },
+          button(tr(journal || unconfirmed || working || gone ? "close" : "cancel"), close, { ref: cancel }),
+          !plan && !loading && !gone && button(tr("deleteRefreshPreview"), retryPreview),
+          plan && !gone && button(
+            tr(working ? "deletingNode" : journal || unconfirmed ? "resumeDeletion" : "confirmPermanentDelete"),
+            confirm,
+            { className: "cb-btn cb-delete-confirm", disabled: working, "aria-busy": working || void 0 }
+          )
+        )
+      );
+    }
+    return function NodeDeletion() {
+      const target = controller.useStore((s) => s.deleteTarget);
+      const deletions = controller.useStore((s) => s.deletions);
+      return h(
+        React.Fragment,
+        null,
+        deletions.length > 0 && h(
+          "div",
+          { className: "cb-delete-notices" },
+          deletions.map((plan) => h(
+            "section",
+            { key: plan.token, className: "cb-delete-pending", "aria-label": tr("deletePendingTitle") },
+            h("span", null, tr("deletePendingFor").replace("{title}", () => plan.title)),
+            button(tr("reviewDeletion"), () => controller.set({ deleteTarget: { cardId: plan.cardId, nodeId: plan.nodeId, title: plan.title } }))
+          ))
+        ),
+        target && h(DeletionDialog, {
+          key: target.cardId + "/" + target.nodeId,
+          target,
+          journal: deletions.find((plan) => plan.cardId === target.cardId && plan.nodeId === target.nodeId)
+        })
+      );
+    };
+  }
+
   // src/client/views/page.js
   function createBoardViews({ React, controller, tr, format, notes, Drawer, IdeaTree, useArrangement, stylesheet, SplitResizer }) {
     const h = React.createElement;
     const Icon = createBoardIcon(React);
     const FreeCanvas = createFreeCanvas({ React, tr, controller });
     const Network = createNetworkView({ React, controller, tr, format });
+    const NodeDeletion = createNodeDeletionView({ React, controller, tr });
     const {
       changeView,
       getSnapshot,
@@ -4213,7 +4058,7 @@
           compact: split,
           canvas,
           current: split && card.id === selectedId,
-          threads: controller.getThreadsFor(card.id),
+          threads: controller.getNodesFor(card.id),
           error: s.noteErrors[card.id],
           busy: s.busy || s.discussBusy,
           timeLabel: relTime(card.updatedAt),
@@ -4319,6 +4164,7 @@
             )
           )
         ),
+        h(NodeDeletion),
         h(
           "header",
           { className: "cb-head" },
@@ -4433,6 +4279,511 @@
       );
     }
     return { WhiteboardPage, SidebarIcon };
+  }
+
+  // src/client/views/turn-history.js
+  var endReasons = /* @__PURE__ */ new Map([
+    ["completed", "turnCompleted"],
+    ["aborted", "turnAborted"],
+    ["interrupted", "turnInterrupted"],
+    ["blocked", "turnBlocked"],
+    ["error", "turnFailed"],
+    ["max-tokens", "turnMaxTokens"],
+    ["forked", "turnForked"]
+  ]);
+  function createTurnHistoryView({ React, tr, controller }) {
+    const h = React.createElement;
+    function endStatus(reason) {
+      if (reason === null) return tr("turnNotEnded");
+      if (!reason || reason === "unknown") return tr("turnUnknown");
+      const key = endReasons.get(reason);
+      return key ? tr(key) : tr("turnOtherReason").replace("{reason}", () => reason);
+    }
+    function readError(error) {
+      if (error?.status === 401) return tr("errAuth");
+      switch (error?.code) {
+        case "history_unavailable":
+          return tr("turnUnavailable");
+        case "session_missing":
+          return tr("turnSessionMissing");
+        case "not_found":
+          return tr("turnNodeMissing");
+        case "history_limit":
+          return tr("turnLimit");
+        case "history_invalid":
+          return tr("turnInvalid");
+        case "storage_unavailable":
+          return tr("errStorage");
+        default:
+          return tr(error?.cause ? "errNetwork" : "turnReadError");
+      }
+    }
+    function TurnText({ record }) {
+      return h("p", { className: "cb-turn-text", "data-event-seq": record.seq }, record.text);
+    }
+    function HistoryResult({ data }) {
+      if (data.state !== "turn") {
+        const label = data.state === "unbound" ? "turnUnbound" : data.inherited ? "turnInheritedOnly" : "turnEmpty";
+        return h("p", { className: "cb-turn-empty" }, tr(label));
+      }
+      const { turn } = data;
+      return h(
+        React.Fragment,
+        null,
+        h(
+          "div",
+          { className: "cb-turn-meta" },
+          h("strong", null, tr("turnNumber").replace("{n}", String(turn.number))),
+          h("span", null, endStatus(turn.endReason))
+        ),
+        h(
+          "div",
+          { className: "cb-turn-records" },
+          h("h4", null, tr("turnQuestion")),
+          turn.questions.length ? turn.questions.map((record) => h(TurnText, { key: record.seq, record })) : h("p", { className: "cb-turn-empty" }, tr("turnNoQuestion")),
+          h("h4", null, tr("turnAnswer")),
+          turn.answer ? h(TurnText, { record: turn.answer }) : h("p", { className: "cb-turn-empty" }, tr("turnNoAnswer"))
+        )
+      );
+    }
+    return function TurnHistory({ cardId, nodeId, hasSession }) {
+      const [view, setView] = React.useState(null);
+      const current = React.useRef(null);
+      React.useEffect(() => () => current.current?.abort(), []);
+      function close() {
+        current.current?.abort();
+        current.current = null;
+        setView(null);
+      }
+      async function read2() {
+        current.current?.abort();
+        const request = new AbortController();
+        current.current = request;
+        setView({ phase: "loading" });
+        try {
+          const data = await controller.readLatestTurn(cardId, nodeId, request.signal);
+          if (request.signal.aborted) return;
+          setView({ phase: "ready", data });
+        } catch (error) {
+          if (!request.signal.aborted) setView({ phase: "error", message: readError(error) });
+        }
+      }
+      const expanded = view !== null;
+      const contentId = "cb-turn-history-" + nodeId;
+      return h(
+        "section",
+        { className: "cb-turn-history", "aria-label": tr("turnLatest") },
+        h(
+          "header",
+          null,
+          h("h3", null, tr("turnLatest")),
+          hasSession && h("button", {
+            type: "button",
+            className: "cb-link",
+            "aria-expanded": expanded,
+            "aria-controls": expanded ? contentId : void 0,
+            onClick: expanded ? close : read2
+          }, tr(expanded ? "turnHide" : "turnShow"))
+        ),
+        !hasSession && h("p", { className: "cb-turn-empty" }, tr("turnUnbound")),
+        expanded && h(
+          "div",
+          { className: "cb-turn-content", id: contentId },
+          view.phase === "loading" && h("p", { role: "status", className: "cb-turn-empty" }, tr("turnLoading")),
+          view.phase === "error" && h("p", { role: "alert", className: "cb-turn-error" }, view.message),
+          view.phase === "ready" && h(HistoryResult, { data: view.data }),
+          h(
+            "button",
+            { type: "button", className: "cb-btn", onClick: read2 },
+            tr(view.phase === "error" ? "retry" : "turnRefresh")
+          )
+        )
+      );
+    };
+  }
+
+  // src/client/views/idea-tree.js
+  function selectionKey(cardId) {
+    return "dsh-cardbench.tree.selection.v1." + cardId;
+  }
+  function createIdeaTreeView({ React, tr, controller, CardBody }) {
+    const Recovery = createDiscussionRecovery({ React, tr, controller });
+    const ThreadRecovery = createThreadRecovery({ React, tr });
+    const h = React.createElement;
+    const { useState, useMemo, useRef } = React;
+    const TurnHistory = createTurnHistoryView({ React, tr, controller });
+    function NodeForm({ chat, sourceTitle, sourceBlocked, busy, onSave, onCancel }) {
+      const [text, setText] = useState("");
+      function submit(event) {
+        event.preventDefault();
+        const value = text.trim();
+        if (value && !busy && !sourceBlocked) void onSave(value);
+      }
+      return h(
+        "form",
+        { className: "cb-tree-form", onSubmit: submit },
+        chat && h("p", { className: "cb-tree-context", role: "status" }, sourceBlocked ? tr(sourceBlocked) : sourceTitle ? tr("treeChatFrom").replace("{title}", () => sourceTitle) : tr("treeChatNew")),
+        h(
+          "label",
+          null,
+          tr(chat ? "treeFirstMessage" : "treeChildTitle"),
+          h(chat ? "textarea" : "input", {
+            autoFocus: true,
+            value: text,
+            disabled: busy,
+            maxLength: chat ? MAX_MESSAGE : MAX_THREAD_TITLE,
+            onChange: (event) => setText(event.target.value),
+            onKeyDown: (event) => {
+              if (event.nativeEvent?.isComposing) return;
+              if (event.key === "Escape") {
+                event.preventDefault();
+                event.stopPropagation();
+                onCancel();
+              } else if (chat && event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+                submit(event);
+              }
+            }
+          })
+        ),
+        h(
+          "div",
+          { className: "cb-tree-actions" },
+          h(
+            "button",
+            { type: "submit", className: "cb-btn cb-btn-primary", disabled: busy || Boolean(sourceBlocked) || !text.trim() },
+            tr(chat ? "treeSend" : "treeSaveChild")
+          ),
+          h("button", { type: "button", className: "cb-btn", disabled: busy, onClick: onCancel }, tr("cancel"))
+        )
+      );
+    }
+    function Tree({ card, threads, initialTarget, onTargetRead }) {
+      const { drawerError, archivedSessionIds, busy: writing } = controller.useStore();
+      const { root, nodes } = useMemo(() => buildNodeTree(card, threads), [card, threads]);
+      const [selectedId, setSelected] = useState(() => {
+        if (initialTarget && nodes.has(initialTarget.nodeId)) return initialTarget.nodeId;
+        try {
+          return window.sessionStorage.getItem(selectionKey(card.id)) || card.id;
+        } catch {
+          return card.id;
+        }
+      });
+      const [collapsed, setCollapsed] = useState(() => /* @__PURE__ */ new Set());
+      const [form, setForm] = useState(initialTarget?.addChild ? "child" : null);
+      const [error, setError] = useState("");
+      const [operation, setOperation] = useState(null);
+      const busy = operation !== null;
+      const lock = useRef(false);
+      const attempt = useRef(null);
+      const navigation = useRef(null);
+      const keyboardTarget = useRef(null);
+      const formTrigger = useRef(null);
+      const mounted = useRef(false);
+      React.useEffect(() => {
+        mounted.current = true;
+        if (initialTarget) {
+          try {
+            window.sessionStorage.setItem(selectionKey(card.id), selectedId);
+          } catch {
+          }
+          onTargetRead?.();
+        }
+        return () => {
+          mounted.current = false;
+        };
+      }, []);
+      const selected = nodes.get(selectedId) || root;
+      const currentNodeId = useRef(selected.id);
+      currentNodeId.current = selected.id;
+      const trail = nodePath(selected);
+      const rows = useMemo(() => [...walkSubtree(root, collapsed)], [root, collapsed]);
+      React.useEffect(() => {
+        if (keyboardTarget.current !== selected.id) return;
+        const item = navigation.current?.querySelector('[data-node-id="' + CSS.escape(selected.id) + '"]');
+        if (item) {
+          keyboardTarget.current = null;
+          item.focus();
+        }
+      }, [selected, rows]);
+      const cardLocked = card.status !== "active" || Boolean(card.pendingAction);
+      const archived = Boolean(selected.thread?.archivedAt);
+      const pending = pendingThreadAction(selected.thread);
+      const readOnly = cardLocked || archived || Boolean(pending);
+      const hasSession = Boolean(selected.thread?.sessionId);
+      const sessionArchived = archivedSessionIds?.has(selected.thread?.sessionId);
+      const inputIsChat = form === "chat";
+      let source = inputIsChat ? selected.parent : null;
+      while (source && !source.thread?.sessionId) source = source.parent;
+      function clearError() {
+        setError("");
+        if (controller.getSnapshot().drawerError) controller.set({ drawerError: null });
+      }
+      function select(node, focus = false) {
+        if (lock.current) return;
+        keyboardTarget.current = focus ? node.id : null;
+        setSelected(node.id);
+        try {
+          window.sessionStorage.setItem(selectionKey(card.id), node.id);
+        } catch {
+        }
+        setCollapsed((previous) => {
+          if (previous.size === 0) return previous;
+          const next = new Set(previous);
+          for (let cursor = node.parent; cursor; cursor = cursor.parent) next.delete(cursor.id);
+          return next.size === previous.size ? previous : next;
+        });
+        setForm(null);
+        attempt.current = null;
+        clearError();
+      }
+      function toggle(node) {
+        if (lock.current) return;
+        if (!collapsed.has(node.id) && selected !== node && trail.includes(node)) select(node);
+        setCollapsed((previous) => {
+          const next = new Set(previous);
+          if (next.has(node.id)) next.delete(node.id);
+          else next.add(node.id);
+          return next;
+        });
+      }
+      function onTreeKey(event, index) {
+        const node = rows[index];
+        let target;
+        switch (event.key) {
+          case "ArrowUp":
+            target = rows[Math.max(0, index - 1)];
+            break;
+          case "ArrowDown":
+            target = rows[Math.min(rows.length - 1, index + 1)];
+            break;
+          case "Home":
+            target = root;
+            break;
+          case "End":
+            target = rows[rows.length - 1];
+            break;
+          case "ArrowLeft":
+            if (node.children.length && !collapsed.has(node.id)) toggle(node);
+            else target = node.parent;
+            break;
+          case "ArrowRight":
+            if (node.children.length && collapsed.has(node.id)) toggle(node);
+            else target = node.children[0];
+            break;
+          default:
+            return;
+        }
+        event.preventDefault();
+        event.stopPropagation();
+        if (target && target !== selected) select(target, true);
+      }
+      function editForm(next, trigger) {
+        if (form === next || lock.current) return;
+        if (trigger) formTrigger.current = trigger;
+        else formTrigger.current?.focus();
+        setForm(next);
+        attempt.current = null;
+        clearError();
+      }
+      async function run(action, name = "edit") {
+        if (lock.current) return;
+        lock.current = true;
+        setOperation(name);
+        clearError();
+        try {
+          return await action();
+        } catch (failure) {
+          if (mounted.current) setError(failure?.message || tr("errGeneric"));
+        } finally {
+          lock.current = false;
+          if (mounted.current) setOperation(null);
+        }
+      }
+      async function submit(value) {
+        if (readOnly || lock.current) return;
+        if (form === "child") {
+          const created = await run(() => {
+            if (attempt.current?.title !== value) {
+              const id = newRequestId();
+              attempt.current = { title: value, id };
+            }
+            return controller.createIdeaNode(card.id, selected.id, value, attempt.current.id);
+          });
+          if (created && mounted.current) select({ id: created.id, parent: selected }, true);
+        } else if (form === "chat" && !hasSession) {
+          const sourceSession = source?.thread?.sessionId;
+          if (sourceSession && controller.isSessionArchived(sourceSession)) return;
+          await run(() => controller.chatWithNode(
+            card.id,
+            selected.id,
+            value,
+            () => mounted.current && currentNodeId.current === selected.id
+          ));
+        }
+      }
+      function renderRow(node, index) {
+        const active = node === selected;
+        const branch = node.children.length > 0;
+        const expanded = branch && !collapsed.has(node.id);
+        const action = pendingThreadAction(node.thread);
+        const archiveLabel = action ? tr(action === "archive" ? "nodeArchivePending" : "nodeRestorePending") : node.thread?.archivedAt ? tr("treeArchived") : archivedSessionIds?.has(node.thread?.sessionId) ? tr("nativeSessionArchived") : void 0;
+        return h(
+          "div",
+          {
+            key: node.id,
+            role: "none",
+            className: "cb-tree-row",
+            "data-selected": active || void 0,
+            style: { "--cb-tree-indent": Math.min(node.depth, 8) }
+          },
+          branch ? h(
+            "button",
+            {
+              type: "button",
+              className: "cb-tree-toggle",
+              tabIndex: -1,
+              disabled: busy,
+              onClick: () => toggle(node),
+              "aria-label": tr(expanded ? "treeCollapse" : "treeExpand").replace("{title}", node.title)
+            },
+            h("span", { className: "cb-tree-chevron", "data-expanded": expanded || void 0, "aria-hidden": true })
+          ) : h("span", { className: "cb-tree-leaf", "aria-hidden": true }),
+          h(
+            "button",
+            {
+              type: "button",
+              role: "treeitem",
+              className: "cb-tree-select",
+              "data-node-id": node.id,
+              "aria-label": node.title,
+              "aria-description": archiveLabel,
+              title: node.title,
+              "aria-level": node.depth + 1,
+              "aria-expanded": branch ? expanded : void 0,
+              "aria-selected": active,
+              tabIndex: active ? 0 : -1,
+              onClick: () => {
+                if (!active) select(node);
+              },
+              onKeyDown: (event) => onTreeKey(event, index)
+            },
+            h("span", { className: "cb-tree-row-title" }, node.title),
+            archiveLabel ? h("span", { className: "cb-tree-tag" }, archiveLabel) : node.thread?.sessionId ? h("span", { className: "cb-tree-session-icon", title: tr("treeHasChat"), "aria-hidden": true }) : null
+          )
+        );
+      }
+      const showForm = !readOnly && (form === "child" || inputIsChat && !hasSession && !card.pendingDiscussion);
+      const chatLabel = hasSession ? "treeResumeChat" : "treeStartChat";
+      const sessionAction = sessionArchived ? "restoreNativeSession" : chatLabel;
+      return h(
+        "div",
+        { className: "cb-idea-tree" },
+        h(
+          "section",
+          { className: "cb-tree-map" },
+          h("h2", { className: "cb-tree-heading" }, tr("treeNodes")),
+          h("div", { className: "cb-tree-rows", role: "tree", "aria-label": tr("treeView"), ref: navigation }, rows.map(renderRow))
+        ),
+        h(
+          "section",
+          { className: "cb-tree-detail", "aria-label": selected.title },
+          h(
+            "nav",
+            { className: "cb-tree-path", "aria-label": tr("treePath") },
+            trail.map((node, index) => h(
+              React.Fragment,
+              { key: node.id },
+              index > 0 && h("span", { "aria-hidden": true }, "›"),
+              node === selected ? h("span", { "aria-current": "page" }, node.title) : h("button", { type: "button", disabled: busy, onClick: () => select(node) }, node.title)
+            ))
+          ),
+          h(
+            "div",
+            { className: "cb-tree-meta" },
+            tr(selected.kind === "root" ? "treeRoot" : selected.kind === "discussion" ? "treeDiscussion" : "treeChild"),
+            !pending && (archived || card.status === "archived" || sessionArchived) && h(
+              "span",
+              { className: "cb-tree-tag", role: "status" },
+              tr(archived || card.status === "archived" ? "treeArchived" : "nativeSessionArchived")
+            ),
+            card.pendingAction ? h("span", null, tr("syncPending")) : null
+          ),
+          h("h2", { className: "cb-tree-node-title" }, selected.title),
+          card.pendingDiscussion && h(Recovery, { key: card.pendingDiscussion.operationId, card }),
+          selected.card && (selected.card.body || selected.card.blocks?.length) ? h(
+            "div",
+            { className: "cb-tree-content" },
+            h(CardBody, { body: selected.card.body, blocks: selected.card.blocks })
+          ) : null,
+          !cardLocked && pending && h(ThreadRecovery, {
+            action: pending,
+            busy: busy || writing,
+            onArchive: () => run(() => controller.archiveThread(selected.thread)),
+            onRestore: () => run(() => controller.restoreThread(selected.thread))
+          }),
+          h(
+            "div",
+            { className: "cb-tree-actions" },
+            !readOnly && h("button", {
+              type: "button",
+              className: "cb-btn cb-btn-primary",
+              disabled: busy || Boolean(card.pendingDiscussion && !hasSession),
+              "aria-busy": operation === "restore" || void 0,
+              onClick: (event) => {
+                if (sessionArchived) void run(() => controller.restoreNativeSession(selected.thread), "restore");
+                else if (hasSession) {
+                  clearError();
+                  controller.openSession(selected.thread.sessionId);
+                } else editForm("chat", event.currentTarget);
+              }
+            }, tr(operation === "restore" ? "restoringNativeSession" : sessionAction)),
+            !readOnly && h("button", { type: "button", className: "cb-btn", disabled: busy, onClick: (event) => editForm("child", event.currentTarget) }, tr("treeAddChild")),
+            !cardLocked && !pending && selected.thread && h(
+              "button",
+              {
+                type: "button",
+                className: "cb-link",
+                disabled: busy,
+                onClick: () => run(() => archived ? controller.restoreThread(selected.thread) : controller.archiveThread(selected.thread))
+              },
+              tr(archived ? "treeRestoreNode" : hasSession ? "archiveNodeSession" : "treeArchiveNode")
+            ),
+            h("button", {
+              type: "button",
+              className: "cb-link cb-delete-trigger",
+              disabled: busy || writing,
+              "aria-haspopup": "dialog",
+              onClick: () => controller.set({ deleteTarget: {
+                cardId: card.id,
+                nodeId: selected.id,
+                title: selected.title,
+                parentId: selected.parent?.id,
+                path: selected === root ? void 0 : trail.map((node) => node.title).join(" › ")
+              } })
+            }, tr("permanentDelete"))
+          ),
+          showForm && h(NodeForm, {
+            key: selected.id + ":" + form,
+            chat: inputIsChat,
+            sourceTitle: source?.title,
+            sourceBlocked: forkBlockReason(source?.thread, archivedSessionIds?.has(source?.thread?.sessionId)),
+            busy,
+            onSave: submit,
+            onCancel: () => editForm(null)
+          }),
+          (error || drawerError) && h("p", { className: "cb-drawer-error", role: "alert" }, error || drawerError),
+          h(TurnHistory, {
+            key: selected.id + ":" + (selected.thread?.sessionId ?? ""),
+            cardId: card.id,
+            nodeId: selected.id,
+            hasSession
+          })
+        )
+      );
+    }
+    return function IdeaTree(props) {
+      return h(Tree, { ...props, key: props.card.id });
+    };
   }
 
   // src/client/split-resizer.js
@@ -4580,6 +4931,40 @@
   // src/client/labels.js
   var labels = {
     zh: {
+      permanentDelete: "永久删除",
+      confirmPermanentDelete: "确认永久删除",
+      deletingNode: "正在删除…",
+      deleteNodeQuestion: "永久删除「{title}」？",
+      deleteScope: "删除范围",
+      deleteOnlyNode: "只删除当前节点",
+      deleteWholeSubtree: "删除整个子树",
+      deletePromoteCards: "{n} 个直接子节点将分别成为独立卡片，各自保留其后代。",
+      deletePromoteChildren: "{n} 个直接子节点将移到当前节点的上一级，各自保留其后代。",
+      deleteSubtreeEffect: "将删除当前节点和它的所有后代。",
+      deleteCardContent: "这张卡片的正文和数据块也会删除。",
+      deleteNodeCount: "删除的节点",
+      deleteSessionCount: "删除的独占 DSH 会话",
+      deleteEdgeCount: "删除的关联",
+      deleteSharedSessions: "保留的共享 DSH 会话",
+      deleteRewiredEdges: "随节点迁移的关联",
+      deleteMissingSessions: "清理的失效会话绑定",
+      deletePermanentHint: "删除后无法撤销或从归档箱恢复。工作区和共享项目文件会保留。",
+      deleteScopeChanged: "内容或关联已变化。请核对更新后的范围，再确认删除。",
+      deletePendingScopeChanged: "上次确认后数据已变化。已经删除的记录无法找回。请核对剩余影响，再确认删除。",
+      deleteTargetGone: "该节点已不存在。",
+      deletePreviewLoading: "正在核对删除范围…",
+      deleteRefreshPreview: "重新核对范围",
+      deleteBlocked: "请先处理未完成的操作，再重新核对范围。",
+      deleteSessionBusy: "DSH 仍在使用会话。请等任务结束后重试；若会话一直被占用，请重启 DSH 后继续。",
+      deleteSessionUnsupported: "DSH 无法确认会话的身份或安全删除其存储文件。请核对会话及项目路径后重试。",
+      deletePendingTitle: "未完成的删除",
+      deletePendingFor: "「{title}」的永久删除尚未完成。",
+      deleteResumeHint: "上次确认的删除尚未完成。继续会处理同一范围内的剩余记录。",
+      deleteLostReply: "尚未收到完整结果。继续会按上次确认的范围重试；已完成的删除只会返回结果。",
+      deleteUnfinished: "删除尚未完成。若会话正在使用，请等它空闲后继续。",
+      resumeDeletion: "继续永久删除",
+      reviewDeletion: "查看删除进度",
+      nodeDeleted: "已永久删除「{title}」",
       netAlreadyRemoved: "这条关联已被解除。",
       netUndoExpired: "这条关联已再次更改，先前的撤销已失效。",
       treeOutline: "大纲",
@@ -4791,6 +5176,40 @@
       forkHint: "继承这条讨论到当前为止的上下文"
     },
     en: {
+      permanentDelete: "Delete permanently",
+      confirmPermanentDelete: "Confirm permanent deletion",
+      deletingNode: "Deleting…",
+      deleteNodeQuestion: "Permanently delete “{title}”?",
+      deleteScope: "Deletion scope",
+      deleteOnlyNode: "Delete only this node",
+      deleteWholeSubtree: "Delete the entire subtree",
+      deletePromoteCards: "Each of the {n} direct children will become a separate card and keep its descendants.",
+      deletePromoteChildren: "The {n} direct children will move up one level and keep their descendants.",
+      deleteSubtreeEffect: "This will delete the selected node and every descendant.",
+      deleteCardContent: "This also deletes the card body and its data blocks.",
+      deleteNodeCount: "Nodes to delete",
+      deleteSessionCount: "Exclusively linked DSH sessions to delete",
+      deleteEdgeCount: "Connections to delete",
+      deleteSharedSessions: "Shared DSH sessions to keep",
+      deleteRewiredEdges: "Connections to move with surviving nodes",
+      deleteMissingSessions: "Links to missing sessions to clear",
+      deletePermanentHint: "This cannot be undone or recovered from the archive. The workspace and shared project files are kept.",
+      deleteScopeChanged: "The contents or connections changed. Review the updated scope before confirming.",
+      deletePendingScopeChanged: "The data changed after confirmation. Earlier removals cannot be undone. Review the remaining impact before confirming.",
+      deleteTargetGone: "The node no longer exists.",
+      deletePreviewLoading: "Checking what will be deleted…",
+      deleteRefreshPreview: "Refresh deletion preview",
+      deleteBlocked: "Resolve the unfinished operation, then check the scope again.",
+      deleteSessionBusy: "DSH is still using the session. Wait for its work to finish. If it stays open, restart DSH before retrying.",
+      deleteSessionUnsupported: "DSH could not verify the session or safely remove its stored files. Check the session and project path before retrying.",
+      deletePendingTitle: "Unfinished deletion",
+      deletePendingFor: "Permanent deletion of “{title}” is unfinished.",
+      deleteResumeHint: "The previous deletion is unfinished. Continue to process the remaining records in the confirmed scope.",
+      deleteLostReply: "The result could not be confirmed. Continue to retry the same deletion or retrieve its result if it already finished.",
+      deleteUnfinished: "Deletion is unfinished. If a session is in use, wait for it to become idle before continuing.",
+      resumeDeletion: "Continue permanent deletion",
+      reviewDeletion: "Review deletion progress",
+      nodeDeleted: "Permanently deleted “{title}”",
       netAlreadyRemoved: "This connection was already removed.",
       netUndoExpired: "The connection changed again. The earlier removal can no longer be undone.",
       treeOutline: "Outline",
@@ -5496,6 +5915,21 @@
 .cb-archive-dialog h3 { margin: 0; font-size: 18px; }
 .cb-archive-dialog p { margin: 10px 0 20px; }
 .cb-confirm-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; }
+.cb-delete-trigger, .cb-btn.cb-delete-confirm { color: var(--dsw-alias-state-error-primary, var(--dsw-alias-label-primary)); }
+.cb-btn.cb-delete-confirm { border-color: currentColor; }
+.cb-delete-dialog { width: min(440px, calc(100vw - 24px)); }
+.cb-delete-dialog fieldset { display: grid; gap: 2px; margin: 14px 0 10px; padding: 8px 12px; border: 1px solid var(--dsw-alias-border-l1); border-radius: 8px; }
+.cb-delete-dialog legend { padding-inline: 4px; }
+.cb-delete-dialog label { display: flex; align-items: center; gap: 8px; min-height: 36px; cursor: pointer; }
+.cb-delete-dialog input { flex: none; margin: 0; accent-color: var(--cb-accent); }
+.cb-delete-dialog p { margin: 10px 0; }
+.cb-delete-counts { margin: 12px 0; }
+.cb-delete-counts div { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+.cb-delete-counts dd { margin: 0; font-variant-numeric: tabular-nums; font-weight: 600; }
+.cb-delete-dialog .cb-confirm-actions { margin-top: 18px; }
+.cb-delete-notices { flex: none; overflow-y: auto; max-height: min(25vh, 180px); }
+.cb-delete-pending { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; padding: 8px var(--cb-gutter); background: var(--cb-surface); border-bottom: 1px solid var(--dsw-alias-border-l1); }
+.cb-delete-pending span { min-width: 0; overflow-wrap: anywhere; }
 .cb-detail-threads, .cb-drawer-body > .cb-project-actions { border-top: 1px solid var(--dsw-alias-border-l1); padding-top: 14px; }
 .cb-section-title {
   margin: 0 0 8px;

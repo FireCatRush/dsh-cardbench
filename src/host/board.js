@@ -11,6 +11,7 @@ import { readLatestTurn } from './turn-history.js'
 import { snapshotBlock, writeBlock } from './blocks.js'
 import { groupDirectory } from './groups.js'
 import { createCanvas } from './canvas.js'
+import { nodeDeletion } from './node-delete.js'
 
 function byUpdatedAtDesc(a, b) {
   if (a.updatedAt === b.updatedAt) return a.id < b.id ? 1 : -1
@@ -35,12 +36,13 @@ export function createBoard(ctx, domain) {
   const cards = domain.table(DOMAIN.table)
   const threads = domain.table(DOMAIN.threads)
   const operations = new Map()
+  const deletion = nodeDeletion(ctx, domain, serial)
   const groups = groupDirectory(domain, withLock)
   const canvas = createCanvas(domain, cards, threads, withLock)
   let lastCardOrder = 0
   for (const [, card] of cards.entries()) lastCardOrder = Math.max(lastCardOrder, card.order)
 
-  async function withLock(key, operation) {
+  async function serial(key, operation) {
     const previous = operations.get(key) ?? Promise.resolve()
     const running = previous.then(operation, operation)
     operations.set(key, running)
@@ -49,6 +51,13 @@ export function createBoard(ctx, domain) {
     } finally {
       if (operations.get(key) === running) operations.delete(key)
     }
+  }
+
+  function withLock(key, operation) {
+    return serial(key, () => {
+      deletion.guard(key)
+      return operation()
+    })
   }
 
   function changeBlock(mode, input) {
@@ -63,6 +72,7 @@ export function createBoard(ctx, domain) {
     if (!thread) throw new BoardError(404, ERRORS.notFound)
     return withLock(thread.cardId, async () => {
       const current = threads.get(id)
+      if (!current || current.cardId !== thread.cardId) throw new BoardError(404, ERRORS.notFound)
       checkRevision(current, ifRev, 'thread')
       return operation(current)
     })
@@ -76,9 +86,12 @@ export function createBoard(ctx, domain) {
         kinds: [...KINDS],
         groups: groups.list(),
         threads: rows(threads).sort(byCreatedAtDesc),
+        deletions: deletion.pending(),
         ...canvas.snapshot(),
       }
     },
+    planNodeDeletion: deletion.planNodeDeletion,
+    deleteNode: deletion.deleteNode,
     createGroup: groups.createGroup,
     addEdge: canvas.addEdge,
     removeEdge: canvas.removeEdge,
@@ -187,13 +200,19 @@ export function createBoard(ctx, domain) {
       const nodeId = requireId(input?.nodeId, 'nodeId is missing or malformed')
       // Card operations share their lock; independently guard a client-issued
       // id against concurrent attempts to attach it to two different cards.
-      return withLock(cardId, () => withLock('node:' + nodeId.toLowerCase(), () => addIdea(cards, threads, cardId, nodeId, input)))
+      return withLock(cardId, () => withLock('node:' + nodeId.toLowerCase(), () => {
+        deletion.guardNode(nodeId)
+        return addIdea(cards, threads, cardId, nodeId, input)
+      }))
     },
 
     /** Start a native session or fork sourceThreadId, keeping it associated with cardId. */
     discuss(input) {
       const id = requireId(input?.cardId, 'cardId is missing or malformed')
-      return withLock(id, () => startDiscussion(ctx, cards, threads, id, input))
+      return withLock(id, () => {
+        deletion.guardOperation(input.operationId)
+        return startDiscussion(ctx, cards, threads, id, input)
+      })
     },
 
     /** Archive or restore one bound DSH session and its node, leaving descendants alone. */

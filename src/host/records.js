@@ -113,6 +113,7 @@ function validateCard(value) {
       throw new TypeError('card.projectPath is invalid')
     }
   }
+  if (card.projectOwnerId !== undefined) requireId(card.projectOwnerId, 'invalid project manifest owner')
   return card
 }
 
@@ -125,8 +126,8 @@ function validateThread(value) {
   if (thread.operationId !== undefined) requireNewId(thread.operationId, 'thread.operationId')
   if (typeof thread.id !== 'string' || !KEY_RE.test(thread.id)) throw new TypeError('thread.id is invalid')
   if (typeof thread.cardId !== 'string' || !KEY_RE.test(thread.cardId)) throw new TypeError('thread.cardId is invalid')
-  const unboundIdea = thread.kind === 'idea' && thread.sessionId === null
-  if (!unboundIdea && (typeof thread.sessionId !== 'string' || thread.sessionId.length === 0)) {
+  const unboundNode = (thread.kind === 'idea' || thread.kind === 'root') && thread.sessionId === null
+  if (!unboundNode && (typeof thread.sessionId !== 'string' || thread.sessionId.length === 0)) {
     throw new TypeError('thread.sessionId is invalid')
   }
   if (typeof thread.kind !== 'string' || !THREAD_KIND_SET.has(thread.kind)) {
@@ -215,11 +216,51 @@ function validatePosition(position) {
   return position
 }
 
+const digestKey = /^[0-9a-f]{64}$/u
+function validateRetired(value) {
+  if (!digestKey.test(value?.token)) throw new TypeError('invalid retired identity')
+  return value
+}
+
+function validateDeletion(job) {
+  const view = job?.view
+  if (!['native', 'local'].includes(job?.phase)) throw new TypeError('invalid deletion phase')
+  requireId(view?.cardId)
+  requireId(view?.nodeId)
+  validateRetired(view)
+  normalizeTitle(view.title)
+  if (!Array.isArray(view.path) || view.path.some(title => typeof title !== 'string')) throw new TypeError('invalid deletion path')
+  if (!['node', 'subtree'].includes(view.mode)) throw new TypeError('invalid deletion mode')
+  for (const key of ['directChildren','nodeCount','sessionCount','sharedSessionCount','missingSessionCount','edgeCount','rewiredEdgeCount']) {
+    if (!Number.isSafeInteger(view[key]) || view[key] < 0) throw new TypeError('invalid deletion counts')
+  }
+  for (const list of [job.deletedNodeIds, job.promotedCardIds, job.edgeCards, job.removes?.cards, job.removes?.threads]) {
+    if (!Array.isArray(list)) throw new TypeError('invalid deletion identities')
+    for (const id of list) requireId(id)
+  }
+  if (!Array.isArray(job.sessions) || job.sessions.some(id => typeof id !== 'string' || !id.length)) throw new TypeError('invalid deletion sessions')
+  for (const list of [job.retired, job.removes.edges, job.removes.positions]) {
+    if (!Array.isArray(list) || list.some(key => !digestKey.test(key))) throw new TypeError('invalid deletion keys')
+  }
+  if (job.removes.cards.some(id => id !== view.cardId) || !job.deletedNodeIds.includes(view.nodeId)) {
+    throw new TypeError('invalid deletion root')
+  }
+  for (const [name, validate] of [['cards', validateCard], ['threads', validateThread], ['edges', validateEdge]]) {
+    if (!Array.isArray(job.puts?.[name])) throw new TypeError('invalid deletion updates')
+    for (const row of job.puts[name]) validate(row)
+  }
+  if (!Array.isArray(job.native) || job.native.some(target => typeof target?.sessionId !== 'string' ||
+    !target.sessionId || (target.createdAt !== null && !Number.isFinite(target.createdAt)))) {
+    throw new TypeError('invalid native deletion identity')
+  }
+  return job
+}
+
 /** New tables are additive; version-one cards and bindings remain readable in place. */
 export const domainSpec = {
   name: DOMAIN.name,
   version: DOMAIN.version,
-  compatibleVersions: [1],
+  compatibleVersions: [1, 2],
   layout: 'per-record',
   tables: {
     [DOMAIN.table]: { valueSchema: duckSchema(validateCard) },
@@ -227,6 +268,8 @@ export const domainSpec = {
     groups: groupsTableSpec,
     edges: { valueSchema: duckSchema(validateEdge) },
     positions: { valueSchema: duckSchema(validatePosition) },
+    deletions: { valueSchema: duckSchema(validateDeletion) },
+    retired: { valueSchema: duckSchema(validateRetired) },
   },
 }
 

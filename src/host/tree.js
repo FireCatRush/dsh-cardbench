@@ -1,4 +1,5 @@
 import { ERRORS } from '../shared/protocol.js'
+import { buildNodeTree, nodePath } from '../shared/node-tree.js'
 import { pendingThreadAction } from '../shared/thread-status.js'
 import { BoardError, invalid } from './errors.js'
 import { normalizeThreadTitle, requireId, requireNewId } from './records.js'
@@ -13,37 +14,38 @@ export function writableCard(cards, id) {
   return card
 }
 
-/**
- * Walk direct logical parents, newest descendant first. A legacy top-level
- * discussion has an implicit card parent. The root can exist without a row.
- */
+/** Return the persisted bindings for a valid write path, from the selected node to its card. */
 export function nodeLineage(threads, card, id) {
-  const chain = []
-  const visited = new Set()
-  let legacyParents
-  while (id !== card.id) {
-    if (visited.has(id)) invalid('node tree contains a cycle')
-    visited.add(id)
-    const node = threads.get(id)
-    if (!node) throw new BoardError(404, ERRORS.notFound, { message: 'node or parent was not found' })
-    if (node.cardId !== card.id) invalid('node belongs to another card')
-    chain.push(node)
-    let parentId = node.parentThreadId
-    if (node.kind === 'discussion' && parentId === undefined && node.parentSessionId) {
-      // Some older records only identify their parent by native session.
-      legacyParents ??= new Map([...threads.entries()]
-        .filter(([, row]) => row.cardId === card.id && row.sessionId)
-        .map(([, row]) => [row.sessionId, row.id]))
-      parentId = legacyParents.get(node.parentSessionId)
+  const binding = threads.get(card.id)
+  if (binding && binding.cardId !== card.id) invalid('invalid card-root session binding')
+  const records = new Map()
+  if (binding) records.set(binding.id, binding)
+  // Current nodes have direct table keys. Only an old fork naming its parent by session
+  // needs the wider index. The model still resolves and validates both forms identically.
+  let row = threads.get(id)
+  while (row && !records.has(row.id)) {
+    if (row.cardId !== card.id) invalid('node belongs to another card')
+    records.set(row.id, row)
+    if (!row.parentThreadId && row.parentSessionId) {
+      for (const [, candidate] of threads.entries()) {
+        if (candidate.cardId === card.id) records.set(candidate.id, candidate)
+      }
+      break
     }
-    id = parentId ?? card.id
+    row = row.parentThreadId ? threads.get(row.parentThreadId) : undefined
   }
-  const root = threads.get(card.id)
-  if (root && (root.kind !== 'root' || root.cardId !== card.id || root.parentThreadId !== undefined)) {
-    invalid('invalid card-root session binding')
-  }
-  chain.push(root ?? { kind: 'root', id: card.id, cardId: card.id, title: card.title, sessionId: null })
-  return chain
+  const node = buildNodeTree(card, records.values()).nodes.get(id)
+  if (!node) throw new BoardError(404, ERRORS.notFound, { message: 'node or parent was not found' })
+  return nodePath(node).reverse().map(ancestor => {
+    if (ancestor.parentIssue === 'cycle') invalid('node tree contains a cycle')
+    if (ancestor.parentIssue === 'ambiguousSession') invalid('the legacy parent session is shared by multiple nodes')
+    if (ancestor.parentIssue === 'invalidRoot') invalid('invalid card-root session binding')
+    if (ancestor.parentIssue === 'missing') {
+      if (threads.get(ancestor.thread.parentThreadId)) invalid('node belongs to another card')
+      throw new BoardError(404, ERRORS.notFound, { message: 'node or parent was not found' })
+    }
+    return ancestor.thread ?? { id: card.id, cardId: card.id, kind: 'root', title: card.title, sessionId: null }
+  })
 }
 
 /** Save one child node with a client-issued id; a retry returns its existing binding. */
