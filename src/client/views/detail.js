@@ -46,14 +46,39 @@ export function createDetailView({ React, controller, tr, format, CardBody, note
 
   function DetailTitle({ card, edit, readOnly, busy }) {
     const trigger = React.useRef(null)
+    const editor = React.useRef(null)
     const editing = edit?.field === 'title' && !readOnly
-    const wasEditing = React.useRef(false)
+    const returnFocus = React.useRef(false)
     React.useEffect(() => {
-      const button = trigger.current
-      if (wasEditing.current && button && button.ownerDocument.activeElement === button.ownerDocument.body) {
-        button.focus({ preventScroll: true })
+      if (!editing) {
+        const button = trigger.current
+        if (returnFocus.current && button && button.ownerDocument.activeElement === button.ownerDocument.body) {
+          button.focus({ preventScroll: true })
+        }
+        returnFocus.current = false
+        return
       }
-      wasEditing.current = editing
+
+      returnFocus.current = true
+      const area = editor.current
+      const doc = area.ownerDocument
+      let pressedInside = false
+      function rememberPress(event) {
+        pressedInside = event.composedPath().includes(area)
+      }
+      function cancelOutside(event) {
+        // Wait for a click so scrolling or dragging a title selection keeps the draft.
+        if (event.composedPath().includes(area) || (event.detail > 0 && pressedInside)) return
+        if (getSnapshot().busy) return
+        returnFocus.current = false
+        cancelDrawerEdit()
+      }
+      doc.addEventListener('pointerdown', rememberPress, true)
+      doc.addEventListener('click', cancelOutside, true)
+      return () => {
+        doc.removeEventListener('pointerdown', rememberPress, true)
+        doc.removeEventListener('click', cancelOutside, true)
+      }
     }, [editing])
 
     if (!editing) {
@@ -65,6 +90,7 @@ export function createDetailView({ React, controller, tr, format, CardBody, note
         }, h('span', null, card.title), h(Icon, { name: 'pencil', size: 16 })))
     }
     return h('div', {
+      ref: editor,
       className: 'cb-title-editor',
       onKeyDown: event => {
         if (event.nativeEvent.isComposing) return
@@ -311,7 +337,7 @@ export function createDetailView({ React, controller, tr, format, CardBody, note
               (card.body || Boolean(card.blocks?.length)) && h(CardBody, { body: card.body, blocks: card.blocks }),
               h('div', { className: 'cb-drawer-actions cb-note-tools' },
                 h('button', { type: 'button', className: 'cb-btn', onClick: () => controller.openIdeaTree(card.id) }, tr('treeOpen')),
-                !readOnly && h('button', { type: 'button', className: 'cb-btn', disabled: Boolean(edit), onClick: () => beginDrawerEdit(card, 'body') }, tr('edit')),
+                !readOnly && h('button', { type: 'button', className: 'cb-btn', disabled: s.busy, onClick: () => beginDrawerEdit(card, 'body') }, tr('edit')),
                 noteAction === 'archive'
                   ? h(ArchiveNoteButton, { key: card.id, card, busy: s.busy || s.discussBusy, hasSessions: threads.length > 0 })
                   : h(RestoreNoteButton, { card, className: 'cb-btn', busy: s.busy || s.discussBusy }))),
