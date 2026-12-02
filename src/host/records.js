@@ -3,6 +3,7 @@ import { DOMAIN, KINDS, MAX_TITLE, MAX_BODY, MAX_MESSAGE, MAX_THREAD_TITLE, STAT
 import { invalid } from './errors.js'
 import { validateStoredBlocks } from './blocks.js'
 import { validateDiscussionJournal } from './discussion-journal.js'
+import { groupsTableSpec } from './groups.js'
 
 const KIND_SET = new Set(KINDS)
 const STATUS_SET = new Set(STATUSES)
@@ -83,6 +84,7 @@ function validateCard(value) {
   normalizeBody(card.body)
   validateStoredBlocks(card.blocks)
   normalizeKind(card.kind)
+  if (card.groupId !== undefined && card.groupId !== null) requireId(card.groupId, 'invalid stored group ID')
   if (typeof card.status !== 'string' || !STATUS_SET.has(card.status)) {
     throw new TypeError('card.status is invalid')
   }
@@ -184,14 +186,44 @@ function duckSchema(validate) {
   }
 }
 
-/** Version-one per-record storage contract, including older records without archive metadata. */
+export function endpoint(value) {
+  return { cardId: requireId(value?.cardId), nodeId: requireId(value?.nodeId) }
+}
+
+export function coordinate(value) {
+  if (!Number.isFinite(value) || Math.abs(value) > Number.MAX_SAFE_INTEGER) invalid('invalid canvas coordinate')
+  return value
+}
+
+function validateEdge(edge) {
+  if (!/^[a-f0-9]{64}$/.test(edge?.id) || typeof edge.deleted !== 'boolean') invalid('invalid edge')
+  endpoint(edge.a)
+  endpoint(edge.b)
+  requireIfRev(edge.rev)
+  return edge
+}
+
+function validatePosition(position) {
+  requireId(position?.id)
+  coordinate(position.x)
+  coordinate(position.y)
+  if (!Number.isSafeInteger(position.z) || position.z < 0) invalid('invalid canvas layer')
+  requireIfRev(position.rev)
+  return position
+}
+
+/** New tables are additive; version-one cards and bindings remain readable in place. */
 export const domainSpec = {
   name: DOMAIN.name,
   version: DOMAIN.version,
+  compatibleVersions: [1],
   layout: 'per-record',
   tables: {
     [DOMAIN.table]: { valueSchema: duckSchema(validateCard) },
     [DOMAIN.threads]: { valueSchema: duckSchema(validateThread) },
+    groups: groupsTableSpec,
+    edges: { valueSchema: duckSchema(validateEdge) },
+    positions: { valueSchema: duckSchema(validatePosition) },
   },
 }
 
@@ -202,7 +234,8 @@ export function newCard(input, actor) {
     id: randomUUID(),
     title: normalizeTitle(input.title),
     body: normalizeBody(input.body ?? ''),
-    kind: normalizeKind(input.kind ?? 'idea'),
+    kind: normalizeKind(input.kind ?? (KIND_SET.has(input.groupId) ? input.groupId : 'idea')),
+    ...(input.groupId !== undefined ? { groupId: input.groupId } : {}),
     status: 'active',
     tags: [],
     order: Date.now(),
@@ -219,7 +252,8 @@ export function editCard(current, input) {
     ...current,
     title: input.title === undefined ? current.title : normalizeTitle(input.title),
     body: input.body === undefined ? current.body : normalizeBody(input.body),
-    kind: input.kind === undefined ? current.kind : normalizeKind(input.kind),
+    kind: input.kind === undefined ? (KIND_SET.has(input.groupId) ? input.groupId : current.kind) : normalizeKind(input.kind),
+    ...(input.groupId !== undefined ? { groupId: input.groupId } : input.kind !== undefined ? { groupId: input.kind } : {}),
     updatedAt: new Date().toISOString(),
     rev: current.rev + 1,
   }

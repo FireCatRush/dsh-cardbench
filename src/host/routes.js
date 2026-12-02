@@ -39,6 +39,15 @@ async function dispatch(board, request) {
   const { verb, ifRev } = body
   const payload = body.payload ?? {}
   switch (verb) {
+    case 'createGroup':
+    case 'renameGroup':
+    case 'deleteGroup':
+      return json(200, { ok: true, group: await board[verb]({ ...payload, ifRev }) })
+    case 'addEdge':
+    case 'removeEdge':
+      return json(200, { ok: true, ...await board[verb]({ ...payload, ifRev }) })
+    case 'moveCard':
+      return json(200, { ok: true, position: await board.moveCard({ ...payload, ifRev }) })
     case 'create':
       return json(200, { ok: true, card: await board.createCard(payload, 'human') })
     case 'createNode':

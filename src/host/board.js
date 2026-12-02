@@ -8,6 +8,8 @@ import { recoveryRequired } from './discussion-journal.js'
 import { addIdea, writableCard } from './tree.js'
 import { readLatestTurn } from './turn-history.js'
 import { snapshotBlock, writeBlock } from './blocks.js'
+import { groupDirectory } from './groups.js'
+import { createCanvas } from './canvas.js'
 
 function byUpdatedAtDesc(a, b) {
   if (a.updatedAt === b.updatedAt) return a.id < b.id ? 1 : -1
@@ -32,6 +34,10 @@ export function createBoard(ctx, domain) {
   const cards = domain.table(DOMAIN.table)
   const threads = domain.table(DOMAIN.threads)
   const operations = new Map()
+  const groups = groupDirectory(domain, withLock)
+  const canvas = createCanvas(domain, cards, threads, withLock)
+  let lastCardOrder = 0
+  for (const [, card] of cards.entries()) lastCardOrder = Math.max(lastCardOrder, card.order)
 
   async function withLock(key, operation) {
     const previous = operations.get(key) ?? Promise.resolve()
@@ -64,8 +70,20 @@ export function createBoard(ctx, domain) {
   return {
     /** Complete board snapshot for the panel, including archived cards and threads. */
     snapshot() {
-      return { cards: rows(cards).sort(byUpdatedAtDesc), kinds: [...KINDS], threads: rows(threads).sort(byCreatedAtDesc) }
+      return {
+        cards: rows(cards).sort(byUpdatedAtDesc),
+        kinds: [...KINDS],
+        groups: groups.list(),
+        threads: rows(threads).sort(byCreatedAtDesc),
+        ...canvas.snapshot(),
+      }
     },
+    createGroup: groups.createGroup,
+    addEdge: canvas.addEdge,
+    removeEdge: canvas.removeEdge,
+    moveCard: canvas.moveCard,
+    renameGroup: input => groups.change(input, false),
+    deleteGroup: input => groups.change(input, true),
 
     /** Compact summaries ordered by update time, optionally including archived cards. */
     listCards({ includeArchived = false, limit } = {}) {
@@ -127,7 +145,11 @@ export function createBoard(ctx, domain) {
     /** Create one note with an explicit 'human' or 'agent' source. */
     async createCard(input, actor) {
       if (actor !== 'human' && actor !== 'agent') invalid('card.source.actor must be human or agent')
+      groups.assign(input)
       const card = newCard(input, actor)
+      // Reserve the slot before the storage write yields, even if the clock repeats or moves back.
+      lastCardOrder = Math.max(card.order, lastCardOrder + 1)
+      card.order = lastCardOrder
       await cards.put(card.id, card)
       return card
     },
@@ -140,10 +162,13 @@ export function createBoard(ctx, domain) {
     updateCard(id, ifRev, patch) {
       requireId(id)
       requireIfRev(ifRev)
-      if (!cards.get(id)) throw new BoardError(404, ERRORS.notFound, {}, `card not found: ${id}`)
-      return cards.update(id, (current) => {
-        checkRevision(current, ifRev, 'card')
-        return editCard(current, patch)
+      return withLock(id, () => {
+        writableCard(cards, id)
+        return cards.update(id, current => {
+          checkRevision(current, ifRev, 'card')
+          groups.assign(patch)
+          return editCard(current, patch)
+        })
       })
     },
 
@@ -196,7 +221,8 @@ export function createBoard(ctx, domain) {
       requireIfRev(ifRev)
       const title = normalizeThreadTitle(newTitle)
       return withThread(id, ifRev, async thread => {
-        if (thread.kind !== 'discussion') writableCard(cards, thread.cardId)
+        writableCard(cards, thread.cardId)
+        if (thread.archivedAt) invalid('restore the archived node before renaming it')
         const original = thread.kind === 'idea' && !thread.createdTitle ? { createdTitle: thread.title } : {}
         const updated = await threads.update(id, current => ({ ...current, ...original, title, rev: current.rev + 1 }))
         if (updated.sessionId) await renameNativeSession(ctx, updated.sessionId, title)

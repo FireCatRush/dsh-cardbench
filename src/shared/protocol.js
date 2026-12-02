@@ -12,7 +12,8 @@ export const KINDS = ['idea', 'reminder', 'reference']
 export const STATUSES = ['active', 'archived']
 
 /** Write verbs accepted by `dispatch`. */
-export const VERBS = ['create', 'update', 'createNode', 'insertBlock', 'replaceBlock', 'archive', 'restore', 'archiveThread', 'restoreThread', 'restoreNativeSession', 'renameThread']
+export const VERBS = ['create', 'update', 'createNode', 'insertBlock', 'replaceBlock', 'archive', 'restore', 'archiveThread', 'restoreThread', 'restoreNativeSession', 'renameThread',
+  'createGroup', 'renameGroup', 'deleteGroup', 'addEdge', 'removeEdge', 'moveCard']
 
 /** Maximum text lengths in UTF-16 code units (JavaScript String.length). */
 export const MAX_TITLE = 200
@@ -38,7 +39,7 @@ export const ERRORS = {
 /** The single domain declared by this plugin. */
 export const DOMAIN = {
   name: 'cardbench',
-  version: 1,
+  version: 2,
   table: 'cards',
   threads: 'threads',
 }

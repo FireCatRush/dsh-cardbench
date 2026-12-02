@@ -20,6 +20,8 @@ import { createBoard } from '../src/host/board.js'
 import { registerRoutes } from '../src/host/routes.js'
 import { createBoardController } from '../src/client/controller.js'
 import { watchExternalSessionArchives } from '../src/client/archive-navigation.js'
+import { checkGroups } from './check-groups.mjs'
+import { checkCanvas } from './check-canvas.mjs'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -146,6 +148,29 @@ function memoryDomain() {
 }
 
 // These contracts also run from a fresh checkout without a DSH profile.
+for (const check of [checkGroups, checkCanvas]) {
+  const domain = memoryDomain()
+  await check(createBoard({}, domain), domain)
+}
+
+{
+  const storage = memoryDomain()
+  const board = createBoard({}, storage)
+  const clock = Date.now
+  const instant = clock()
+  try {
+    Date.now = () => instant
+    const [first, second] = await Promise.all([
+      board.createCard({ title: 'First canvas slot' }, 'human'),
+      board.createCard({ title: 'Second canvas slot' }, 'agent'),
+    ])
+    assert.equal(second.order, first.order + 1)
+    Date.now = () => instant - 1000
+    const third = await createBoard({}, storage).createCard({ title: 'After reopening' }, 'human')
+    assert.equal(third.order, second.order + 1)
+  } finally { Date.now = clock }
+}
+
 {
   const board = createBoard({}, memoryDomain())
   const a = await board.createCard({ title: 'One' }, 'human')
@@ -234,7 +259,9 @@ console.log('OK: concurrent title and body edits retain the draft on conflict an
 
 async function checkNodeArchives() {
   const archived = new Set(['external'])
+  const nativeRenames = []
   const services = {
+    sessionController: { rename(input) { nativeRenames.push(input) } },
     workspaceRegistry: { get archivedSessionIds() { return [...archived] } },
     workspaceController: {
       archiveSession({ sessionId }) { archived.add(sessionId) },
@@ -288,10 +315,25 @@ async function checkNodeArchives() {
   assert.ok(archived.has('root'))
 
   // A stale window cannot unarchive a session while another window tears off its card.
+  const discussion = { id: 'regular', cardId: card.id, kind: 'discussion', sessionId: 'session-regular',
+    title: 'Original', rev: 1, createdAt: card.createdAt }
+  threads.put(discussion.id, discussion)
+  const archivedThread = await change(discussion.id, true)
+  await assert.rejects(board.renameThread(discussion.id, archivedThread.rev, 'While archived'), { code: 'invalid_payload' })
+  assert.deepEqual(threads.get(discussion.id), archivedThread)
+  const activeThread = await change(discussion.id, false)
   const tearing = board.changeCardStatus(card.id, restored.card.rev, 'archive')
   await assert.rejects(restoreNative('child'), { code: 'invalid_payload' })
-  assert.ok((await tearing).ok)
+  const tornAgain = await tearing
+  assert(tornAgain.ok)
   assert.ok(archived.has('child'))
+  await assert.rejects(board.renameThread(discussion.id, activeThread.rev, 'From another window'), { code: 'invalid_payload' })
+  assert.deepEqual(threads.get(discussion.id), activeThread)
+  assert.deepEqual(nativeRenames, [])
+  await board.changeCardStatus(card.id, tornAgain.card.rev, 'restore')
+  const renamed = await board.renameThread(discussion.id, activeThread.rev, 'After restoring')
+  assert.equal(renamed.title, 'After restoring')
+  assert.deepEqual(nativeRenames, [{ sessionId: discussion.sessionId, title: renamed.title }])
 }
 await checkNodeArchives()
 console.log('OK: node and card archives preserve independent native session ownership')

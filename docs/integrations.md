@@ -49,3 +49,17 @@ ctx.effect(() =>
 ```
 
 组件收到 `{ block, preview }`，可分别适配卡片预览和详情视图。支持多个数据版本时，可以为每种版本注册一个组件。卸载渲染器或组件出错时，白板会回退到原始 JSON。
+
+## 开发快照的白板操作
+
+`GET /api/cardbench/cards` 在原有 `cards`、`threads` 和 `kinds` 外返回 `groups`、`positions`、`edges`。各操作均通过上面的 dispatch 路径提交，`ifRev` 位于请求体顶层。
+
+| 操作 | payload | 写入与重试 |
+| --- | --- | --- |
+| `createGroup` | `{ name, id? }` | 可选 ID 为 `g-` 加 32 个小写十六进制字符。用相同 ID 和名称重试可取得已创建的组，响应字段为 `group`。 |
+| `renameGroup`、`deleteGroup` | `{ id, name }` 或 `{ id }` | 传读取时的 `group.rev`。删除会保留标记，展示该组成员时按「未分组」处理。 |
+| `create`、`update` | 原卡片字段及可选的 `groupId` | 分组为单选。显式 `null` 表示未分组。旧卡缺少该字段时使用 `kind` 匹配仍可用的默认组。更新使用 `card.rev`。 |
+| `moveCard` | `{ id, x, y }` | 接受有限的画布坐标，包括负值。首次定位传 0，否则传 `position.rev`，响应的 `position` 包含坐标、叠放次序 `z` 和新修订号。 |
+| `addEdge`、`removeEdge` | `{ a: { cardId, nodeId }, b: { cardId, nodeId } }` | 卡根使用 `nodeId = cardId`，其他节点使用其 `thread.id`。两端互换仍是同一条边。可用 `ifRev` 限定读取到的边版本，首次创建传 0。回执包含 `edge` 和表示本次是否实际写入的 `changed`。 |
+
+显示有效关联时过滤 `edge.deleted`、已归档的卡和节点；恢复后可重用同一端点和边 ID。删除回执的 `edge.rev` 可用作撤销时的 `ifRev`，防止旧窗口覆盖之后的操作。修订冲突返回 HTTP 409，响应带回相应的现存记录。移动卡片和创建普通关联各用独立的修订号。
