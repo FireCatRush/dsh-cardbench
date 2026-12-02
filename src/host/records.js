@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { DOMAIN, KINDS, MAX_TITLE, MAX_BODY, MAX_MESSAGE, MAX_THREAD_TITLE, STATUSES, THREAD_KINDS } from '../shared/protocol.js'
 import { invalid } from './errors.js'
 import { validateStoredBlocks } from './blocks.js'
@@ -108,6 +108,9 @@ function validateCard(value) {
   }
   if (card.source.actor !== 'human' && card.source.actor !== 'agent') {
     throw new TypeError('card.source.actor must be human or agent')
+  }
+  if (card.createRequestHash !== undefined && (typeof card.createRequestHash !== 'string' || !/^[a-f0-9]{64}$/u.test(card.createRequestHash))) {
+    throw new TypeError('card.createRequestHash is invalid')
   }
   if (card.projectPath !== undefined) {
     if (typeof card.projectPath !== 'string' || card.projectPath.trim().length === 0) {
@@ -287,8 +290,7 @@ export const domainSpec = {
 /** Build a card from either UI or Agent input, recording the actor at creation. */
 export function newCard(input, actor) {
   const now = new Date().toISOString()
-  return {
-    id: randomUUID(),
+  const card = {
     title: normalizeTitle(input.title),
     body: normalizeBody(input.body ?? ''),
     kind: normalizeKind(input.kind ?? (KIND_SET.has(input.groupId) ? input.groupId : 'idea')),
@@ -301,6 +303,13 @@ export function newCard(input, actor) {
     rev: 1,
     source: { actor },
   }
+  if (input.requestId === undefined) return { id: randomUUID(), ...card }
+  if (typeof input.requestId !== 'string' || !/^[a-f0-9]{32}$/u.test(input.requestId)) invalid('requestId must have 32 lowercase hexadecimal characters')
+  const hash = parts => createHash('sha256').update(JSON.stringify(parts)).digest('hex')
+  const id = hash(['cardbench-create', actor, input.requestId]).slice(0, 32)
+  // Compare the original normalized request even after the card has been edited.
+  const createRequestHash = hash([id, card.title, card.body, card.kind, card.groupId === undefined ? card.kind : card.groupId])
+  return { id, ...card, createRequestHash }
 }
 
 /** Apply editable fields while preserving links, archival progress and creation metadata. */

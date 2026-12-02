@@ -48,6 +48,17 @@ export function nodeLineage(threads, card, id) {
   })
 }
 
+/** Both tables use exact IDs in memory and case-insensitive filenames on Windows. */
+export function assertUnusedIdentity(cards, threads, id) {
+  const folded = id.toLowerCase()
+  for (const table of [cards, threads]) {
+    const keys = table.keys?.() ?? Array.from(table.entries(), ([key]) => key)
+    for (const key of keys) {
+      if (key.toLowerCase() === folded) invalid('a card or node already uses this ID')
+    }
+  }
+}
+
 /** Save one child node with a client-issued id; a retry returns its existing binding. */
 export async function addIdea(cards, threads, cardId, nodeId, input) {
   const card = writableCard(cards, cardId)
@@ -64,12 +75,7 @@ export async function addIdea(cards, threads, cardId, nodeId, input) {
   requireNewId(nodeId, 'nodeId')
   // The JSON backend uses one filename per key. Preserve exact legacy IDs
   // for reads and retries, but reserve every new spelling across both tables.
-  const folded = nodeId.toLowerCase()
-  for (const table of [cards, threads]) {
-    for (const [key] of table.entries()) {
-      if (key.toLowerCase() === folded) invalid('node ID already in use with different casing')
-    }
-  }
+  assertUnusedIdentity(cards, threads, nodeId)
   const parents = nodeLineage(threads, card, parentId)
   if (parents[0].archivedAt || pendingThreadAction(parents[0])) invalid('restore the archived parent before adding a node')
   const node = {

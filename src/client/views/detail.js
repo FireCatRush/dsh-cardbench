@@ -192,7 +192,7 @@ export function createDetailView({ React, controller, tr, format, CardBody, note
         onArchive: () => void archiveThread(thread), onRestore: () => void restoreThread(thread) })
     }
 
-    if (s.renamingThreadId === thread.id) {
+    if (s.renamingThread?.id === thread.id) {
       return h('div', { className: 'cb-thread cb-thread-renaming' },
         h('input', {
           className: 'cb-rename-input',
@@ -207,11 +207,11 @@ export function createDetailView({ React, controller, tr, format, CardBody, note
               cancelRename()
             } else if (event.key === 'Enter') {
               event.preventDefault()
-              void saveRename(thread)
+              void saveRename()
             }
           },
         }),
-        h('button', { type: 'button', className: 'cb-icon-btn', disabled: s.busy, onClick: () => void saveRename(thread) }, tr('save')),
+        h('button', { type: 'button', className: 'cb-icon-btn', disabled: s.busy, onClick: () => void saveRename() }, tr('save')),
         h('button', { type: 'button', className: 'cb-icon-btn', onClick: cancelRename }, tr('cancel')),
       )
     }

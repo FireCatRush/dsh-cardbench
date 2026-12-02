@@ -26,8 +26,9 @@ export function nodeDeletion(ctx, domain, lock) {
       throw unfinished(job, 'Finish permanent deletion before changing this card.')
     }
   }
+  const isRetiredNode = id => Boolean(retired?.get(retiredNodeKey(id)))
   function guardNode(id) {
-    if (retired?.get(retiredNodeKey(id))) invalid('this node ID has been permanently deleted')
+    if (isRetiredNode(id)) invalid('this node ID has been permanently deleted')
   }
   function guardOperation(cardId, operationId) {
     if (typeof operationId !== 'string') return
@@ -132,6 +133,6 @@ export function nodeDeletion(ctx, domain, lock) {
       }
     })
   }
-  return { planNodeDeletion, deleteNode, guard, guardNode, guardOperation,
+  return { planNodeDeletion, deleteNode, guard, guardNode, guardOperation, isRetiredNode,
     pending: () => pending().map(job => ({ ...job.view, pending: true })) }
 }

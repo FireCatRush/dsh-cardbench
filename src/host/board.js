@@ -6,7 +6,7 @@ import { restoreExternalSession, syncCardStatus, syncThreadStatus } from './arch
 import { startDiscussion } from './discussions.js'
 import { renameNativeSession } from './session-start.js'
 import { recoveryRequired } from './discussion-journal.js'
-import { addIdea, writableCard } from './tree.js'
+import { addIdea, assertUnusedIdentity, writableCard } from './tree.js'
 import { readLatestTurn } from './turn-history.js'
 import { snapshotBlock, writeBlock } from './blocks.js'
 import { groupDirectory } from './groups.js'
@@ -166,13 +166,24 @@ export function createBoard(ctx, domain) {
     /** Create one note with an explicit 'human' or 'agent' source. */
     async createCard(input, actor) {
       if (actor !== 'human' && actor !== 'agent') invalid('card.source.actor must be human or agent')
-      groups.assign(input)
       const card = newCard(input, actor)
-      // Reserve the slot before the storage write yields, even if the clock repeats or moves back.
-      lastCardOrder = Math.max(card.order, lastCardOrder + 1)
-      card.order = lastCardOrder
-      await cards.put(card.id, card)
-      return card
+      return withLock(card.id, () => withLock('node:' + card.id.toLowerCase(), async () => {
+        if (deletion.isRetiredNode(card.id)) throw new BoardError(409, 'card_create_retired', {
+          message: 'The card created by this request was permanently deleted.',
+        })
+        const existing = cards.get(card.id)
+        if (existing && card.createRequestHash) {
+          if (existing.createRequestHash === card.createRequestHash) return existing
+          throw new BoardError(409, 'card_create_conflict', { message: 'The creation request ID is already in use.' })
+        }
+        assertUnusedIdentity(cards, threads, card.id)
+        groups.assign(input)
+        // Reserve the slot before the storage write yields, even if the clock moves back.
+        lastCardOrder = Math.max(card.order, lastCardOrder + 1)
+        card.order = lastCardOrder
+        await cards.put(card.id, card)
+        return card
+      }))
     },
 
     /** Attach a new snapshot or replace one known block at the card revision the producer read. */

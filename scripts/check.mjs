@@ -22,6 +22,7 @@ import { EventEmitter } from 'node:events'
 import { createBoard } from '../src/host/board.js'
 import { registerRoutes } from '../src/host/routes.js'
 import { createBoardController } from '../src/client/controller.js'
+import { MAX_BODY, MAX_TITLE } from '../src/shared/protocol.js'
 import { watchExternalSessionArchives } from '../src/client/archive-navigation.js'
 import { checkGroups } from './check-groups.mjs'
 import { checkCanvas } from './check-canvas.mjs'
@@ -256,12 +257,46 @@ async function checkConcurrentCardEdits() {
       { verb: 'update', payload: { id, title }, ifRev: rev },
       { verb: 'update', payload: { id, title }, ifRev: rev + 1 },
     ])
+
+    const thread = await board.createNode({ id, nodeId: 'shared-name', title: 'Original name' })
+    for (const ui of [titleWindow, bodyWindow]) {
+      await ui.load()
+      ui.startRename(thread)
+    }
+    titleWindow.set({ renameDraft: 'My name' })
+    bodyWindow.set({ renameDraft: 'Other name' })
+    await bodyWindow.saveRename()
+    await titleWindow.load({ background: true })
+    await titleWindow.saveRename()
+    assert.equal(titleWindow.getSnapshot().drawerError, 'renameConflict')
+    assert.equal(titleWindow.getSnapshot().renameDraft, 'My name')
+    assert.equal(board.getCard(id).threads[0].title, 'Other name')
+    await titleWindow.saveRename()
+    assert.equal(board.getCard(id).threads[0].title, 'My name')
+    assert.deepEqual(writes.slice(-3).map(write => write.ifRev), [1, 1, 2])
+
+    const validTitle = 'x'.repeat(MAX_TITLE - 2) + '😺'
+    const validBody = 'y'.repeat(MAX_BODY - 2) + '😺'
+    const before = writes.length
+    for (const [text, error] of [[validTitle + '!', 'composerTitleLimit'], ['Ok\r\n' + validBody + '!', 'composerBodyLimit']]) {
+      titleWindow.set({ composer: text })
+      assert.equal(titleWindow.splitNote(text).sizeError, error)
+      await titleWindow.createNote()
+      assert.equal(titleWindow.getSnapshot().composer, text)
+      assert.equal(writes.length, before)
+    }
+    titleWindow.set({ composer: validTitle + '\r\n' + validBody })
+    await titleWindow.createNote()
+    assert.equal(writes.length, before + 1)
+    assert.equal(board.snapshot().cards.find(card => card.title === validTitle)?.body, validBody)
+    assert.equal(titleWindow.getSnapshot().composer, '')
   } finally {
     globalThis.fetch = originalFetch
   }
 }
 await checkConcurrentCardEdits()
-console.log('OK: concurrent title and body edits retain the draft on conflict and retry only the edited field')
+await import('./check-board-reads.mjs')
+console.log('OK: concurrent edits and renames retain drafts; over-limit notes keep the complete text until corrected')
 
 async function checkNodeArchives() {
   const archived = new Set(['external'])
@@ -367,6 +402,7 @@ console.log('OK: node and card archives preserve independent native session owne
 await checkArchiveOwnership()
 await import('./check-node-recovery.mjs')
 await import('./check-discussion-replay.mjs')
+await import('./check-card-create.mjs')
 await import('./check-node-tree.mjs')
 await checkNodeDeletion()
 await checkSessionDeletion()

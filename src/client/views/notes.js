@@ -11,7 +11,8 @@ export function createNoteViews({ React, controller, tr, format, CardBody, DragH
 
   function Composer() {
     const s = useStore()
-    const ready = splitNote(s.composer).title.length > 0
+    const { title, sizeError } = splitNote(s.composer)
+    const ready = Boolean(title) && !sizeError
 
     function submit() {
       if (s.busy || !ready) return
@@ -28,7 +29,8 @@ export function createNoteViews({ React, controller, tr, format, CardBody, DragH
         value: s.composer,
         placeholder: tr('placeholder'),
         'aria-label': tr('placeholder'),
-        'aria-describedby': 'cb-composer-keys',
+        'aria-describedby': sizeError ? 'cb-composer-limit' : 'cb-composer-keys',
+        'aria-invalid': sizeError ? true : undefined,
         'aria-keyshortcuts': 'N',
         onChange: (event) => set({ composer: event.target.value }),
         onKeyDown: (event) => {
@@ -40,6 +42,7 @@ export function createNoteViews({ React, controller, tr, format, CardBody, DragH
           }
         },
       }),
+      sizeError && h('p', { id: 'cb-composer-limit', role: 'status', className: 'cb-note-error' }, sizeError),
       h('div', { className: 'cb-chips' },
         h(GroupPicker, { mode:'composer', value:s.composerKind, onChange:composerKind => set({ composerKind }) }),
         h('span', { id: 'cb-composer-keys', className: 'cb-composer-keys' }, tr('composerKeys')),

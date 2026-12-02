@@ -3,9 +3,10 @@ import { newRequestId } from './request-id.js'
 import { forkBlockReason } from './format.js'
 import { keepBoardOnArchive } from './archive-navigation.js'
 import { KINDS as KIND_ORDER, MAX_BODY, MAX_TITLE, ROUTES as API } from '../shared/protocol.js'
-import { truncate } from '../shared/text.js'
 import { ALL_GROUPS, DEFAULT_GROUPS, cardGroupId } from '../shared/groups.js'
 import { pendingThreadAction } from '../shared/thread-status.js'
+
+const boardTables = ['cards', 'threads', 'groups', 'positions', 'edges', 'deletions']
 
 /** Keep local writes confirmed after a board read began, unless the read has a newer revision. */
 function reconcileRead(records, initial, current) {
@@ -49,6 +50,7 @@ export function createBoardController(React, tr, clientServices) {
   }
 
   const listeners = new Set()
+  let boardETag
   const navigationKey = 'dsh-cardbench.navigation.v1'
   let navigation
   try {
@@ -80,7 +82,7 @@ export function createBoardController(React, tr, clientServices) {
     discussBusy: false,
     discussMode: 'new',
     forkThreadId: null,
-    renamingThreadId: null,
+    renamingThread: null,
     renameDraft: '',
     drawerError: null,
     showArchivedThreads: false,
@@ -98,7 +100,13 @@ export function createBoardController(React, tr, clientServices) {
     return () => listeners.delete(listener)
   }
 
+  let composerAttempt
   function set(patch) {
+    // Clearing the text explicitly abandons the original post, even if the user
+    // types identical text next. Board refreshes never replace the composer text.
+    if (patch.composer === '' && state.composer !== '') composerAttempt = undefined
+    // An ETag describes the Host snapshot, not a locally amended set of rows.
+    if (boardETag && boardTables.some(key => Object.hasOwn(patch, key) && patch[key] !== state[key])) boardETag = undefined
     state = { ...state, ...patch }
     for (const listener of [...listeners]) listener()
   }
@@ -200,8 +208,9 @@ export function createBoardController(React, tr, clientServices) {
     })
   }
 
-  function upsert(card) {
-    if (findCard(card.id)?.rev > card.rev) return
+  function upsert(card, allowInsert = false) {
+    const existing = findCard(card.id)
+    if ((!existing && !allowInsert) || existing?.rev > card.rev) return
     set({ cards: sortCards([card, ...state.cards.filter((item) => item.id !== card.id)]) })
   }
 
@@ -249,7 +258,6 @@ export function createBoardController(React, tr, clientServices) {
   }
 
   let latestRead = 0
-  let boardETag
   async function load({ background = false, signal } = {}) {
     if (background && state.phase === 'loading') return
     const request = ++latestRead
@@ -268,6 +276,7 @@ export function createBoardController(React, tr, clientServices) {
         throw new Error(tr('errBoardFormat'))
       }
       const cards = sortCards(reconcileRead(data.cards, initial.cards, state.cards))
+      const canCacheSnapshot = boardTables.every(key => initial[key] === state[key])
       const lostOpenCard = state.openCardId && !cards.some(card => card.id === state.openCardId)
       if (lostOpenCard) navigationVersion++
       set({
@@ -282,7 +291,7 @@ export function createBoardController(React, tr, clientServices) {
         kinds: Array.isArray(data?.kinds) && data.kinds.length > 0 ? data.kinds : KIND_ORDER.slice(),
         ...groupState(reconcileRead(data.groups ?? DEFAULT_GROUPS, initial.groups, state.groups)),
       })
-      boardETag = result.etag
+      boardETag = canCacheSnapshot ? result.etag : undefined
     } catch (error) {
       if (request === latestRead && !signal?.aborted && (!background || !state.cards.length)) {
         set({ phase: 'error', error: messageOf(error) })
@@ -408,9 +417,12 @@ export function createBoardController(React, tr, clientServices) {
   /** First line is the title; the rest is the body — one box, one gesture. */
   function splitNote(text) {
     const lines = String(text ?? '').replace(/\r\n/g, '\n').split('\n')
-    const title = truncate((lines.shift() ?? '').trim(), MAX_TITLE, { ellipsis: false })
-    const body = truncate(lines.join('\n').replace(/^\n+/, ''), MAX_BODY, { ellipsis: false })
-    return { title, body }
+    const title = (lines.shift() ?? '').trim()
+    const body = lines.join('\n').replace(/^\n+/, '')
+    let sizeError = ''
+    if (title.length > MAX_TITLE) sizeError = tr('composerTitleLimit').replace('{n}', MAX_TITLE)
+    else if (body.length > MAX_BODY) sizeError = tr('composerBodyLimit').replace('{n}', MAX_BODY)
+    return { title, body, sizeError }
   }
 
   const elements = { composer: null, board: null }
@@ -427,14 +439,27 @@ export function createBoardController(React, tr, clientServices) {
     const kind = state.composerKind
     const version = navigationVersion
     const focus = globalThis.document?.activeElement
-    const { title, body } = splitNote(draft)
-    if (title.length === 0 || state.busy) return
+    const { title, body, sizeError } = splitNote(draft)
+    if (!title || sizeError || state.busy) return
     const placement = state.view === 'canvas' && elements.canvasPlacement?.()
+    // Snapshot the submitted group. A concurrent deletion can reset the picker to
+    // ungrouped while the original write is committed but still unacknowledged.
+    const resetGroup = id => id != null && state.composerKind === null && state.groups.some(group => group.id === id && group.deleted)
+    if (!composerAttempt || composerAttempt.title !== title || composerAttempt.body !== body ||
+        (composerAttempt.groupId !== kind && !resetGroup(composerAttempt.groupId))) {
+      composerAttempt = { title, body, groupId: kind, kind: KIND_ORDER.includes(kind) ? kind : 'idea', requestId: newRequestId() }
+    }
+    const attempt = composerAttempt
     try {
-      const data = await send('create', { title, body, groupId: kind, kind: KIND_ORDER.includes(kind) ? kind : 'idea' })
-      upsert(data.card)
-      if (placement) void moveCard(data.card.id, placement.x, placement.y, 0)
-      if (state.composer !== draft || state.composerKind !== kind) return
+      const data = await send('create', attempt)
+      if (!data?.ok || !data.card?.id) throw new Error(tr('errIncompleteResponse'))
+      const sameAttempt = composerAttempt === attempt
+      if (sameAttempt) composerAttempt = undefined
+      upsert(data.card, true)
+      if (placement && data.card.status === 'active' && !data.card.pendingAction && !state.positions.some(p => p.id === data.card.id)) {
+        void moveCard(data.card.id, placement.x, placement.y, 0)
+      }
+      if (!sameAttempt || state.composer !== draft || (state.composerKind !== kind && !resetGroup(kind))) return
       set({ composer: '', error: null })
       if (state.groupFilter !== ALL_GROUPS && state.groupFilter !== kind) {
         showToast(tr('postedOtherGroup'), tr('showGroup'), () => filterGroup(cardGroupId(data.card, state.groups)))
@@ -447,7 +472,11 @@ export function createBoardController(React, tr, clientServices) {
       }
       focusComposer()
     } catch (error) {
-      set({ error: messageOf(error) })
+      if (composerAttempt !== attempt) return
+      // The Host checks the stored creation before group availability. A refused
+      // group therefore proves the card was never created under this request.
+      if (error.code === 'group_unavailable') composerAttempt = undefined
+      set({ error: error.code === 'card_create_retired' ? tr('composerAlreadyDeleted') : messageOf(error) })
     }
   }
 
@@ -493,7 +522,7 @@ export function createBoardController(React, tr, clientServices) {
       discussDraft: '',
       discussMode: 'new',
       forkThreadId: null,
-      renamingThreadId: null,
+      renamingThread: null,
       renameDraft: '',
       showArchivedThreads: false,
     })
@@ -552,20 +581,21 @@ export function createBoardController(React, tr, clientServices) {
     }
   }
 
-  function setThread(thread) {
-    if (state.threads.find((item) => item.id === thread.id)?.rev > thread.rev) return
+  function setThread(thread, allowInsert = false) {
+    const existing = state.threads.find(item => item.id === thread.id)
+    if ((!existing && !allowInsert) || !findCard(thread.cardId) || existing?.rev > thread.rev) return
     set({ threads: [thread, ...state.threads.filter((item) => item.id !== thread.id)] })
   }
 
   async function createIdeaNode(cardId, parentThreadId, title, nodeId) {
     const data = await send('createNode', { id: cardId, parentThreadId: parentThreadId ?? cardId, title, nodeId })
-    setThread(data.thread)
+    setThread(data.thread, true)
     return data.thread
   }
 
   function applyBinding(data) {
     if (data?.card) upsert(data.card)
-    if (data?.thread) setThread(data.thread)
+    if (data?.thread) setThread(data.thread, true)
   }
 
   async function chatWithNode(cardId, nodeId, message, isCurrent = () => true) {
@@ -655,25 +685,33 @@ export function createBoardController(React, tr, clientServices) {
   }
 
   function startRename(thread) {
-    set({ renamingThreadId: thread.id, renameDraft: thread.title, drawerError: null })
+    set({ renamingThread: thread, renameDraft: thread.title, drawerError: null })
   }
 
   function cancelRename() {
-    set({ renamingThreadId: null, renameDraft: '' })
+    set({ renamingThread: null, renameDraft: '', drawerError: null })
   }
 
-  async function saveRename(thread) {
+  async function saveRename() {
+    const thread = state.renamingThread
     const draft = state.renameDraft
     const title = draft.trim()
     const version = navigationVersion
-    if (title.length === 0 || state.busy || state.renamingThreadId !== thread.id) return
+    if (!thread || !title || state.busy) return
+    const sameEditor = () => isCurrentDetail(version, thread.cardId) && state.renamingThread === thread
     try {
       const data = await send('renameThread', { id: thread.id, title }, thread.rev)
       setThread(data.thread)
-      if (isCurrentDetail(version, thread.cardId) && state.renamingThreadId === thread.id && state.renameDraft === draft) {
-        cancelRename()
-      }
+      if (!sameEditor()) return
+      if (state.renameDraft === draft) cancelRename()
+      else set({ renamingThread: data.thread, drawerError: null })
     } catch (error) {
+      if (error.code === 'stale_revision' && error.data?.thread?.id === thread.id) {
+        const latest = error.data.thread
+        setThread(latest)
+        if (sameEditor()) set({ renamingThread: latest, drawerError: tr('renameConflict').replace('{title}', () => latest.title) })
+        return
+      }
       reportThreadError(error, thread, version)
     }
   }
@@ -814,7 +852,9 @@ export function createBoardController(React, tr, clientServices) {
     try {
       const data = await send(action, { id: card.id }, card.rev)
       upsert(data.card)
-      if (state.openCardId === card.id && state.boardStatus !== findCard(card.id).status) closeDrawer()
+      const current = findCard(card.id)
+      if (!current) return
+      if (state.openCardId === card.id && state.boardStatus !== current.status) closeDrawer()
       if (action === 'archive') {
         showToast(tr('toastArchived'), tr('undo'), () => changeNoteStatus(data.card, 'restore'))
       } else {
