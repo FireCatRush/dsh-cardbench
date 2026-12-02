@@ -2453,6 +2453,10 @@
           if (reason.code === "stale_revision" && reason.data?.group && !reason.data.group.deleted) setBase(reason.data.group);
           const message = { group_name_taken: "groupNameTaken", stale_revision: "errStale", group_unavailable: "groupUnavailable" }[reason.code];
           setError(message ? tr(message) : reason.message);
+          const panel = pop.current;
+          if (panel && panel.ownerDocument.activeElement === panel.ownerDocument.body) {
+            panel.querySelector("input, [data-initial]")?.focus();
+          }
         }
       }
       const button = (text, onClick, props = {}) => h("button", { type: "button", className: "cb-btn", onClick, ...props }, text);
@@ -2505,16 +2509,17 @@
           ...available.map((group) => button(
             label(group.id),
             () => edit(group),
-            { key: group.id, className: "cb-group-option", "aria-label": tr("editGroupName").replace("{name}", label(group.id)) }
+            { key: group.id, className: "cb-group-option", "aria-label": tr("editGroupName").replace("{name}", () => label(group.id)) }
           )),
           h("div", { className: "cb-group-footer" }, button(tr("newGroup"), () => edit(null)), button(tr("backToGroups"), back))
         );
       } else if (page === "delete") {
         const members = counts.get(base.id) ?? { active: 0, archived: 0 };
+        const impact = { name: label(base.id), ...members };
         body = h(
           React.Fragment,
           null,
-          h("p", null, tr("deleteGroupImpact").replace("{name}", label(base.id)).replace("{active}", String(members.active)).replace("{archived}", String(members.archived))),
+          h("p", null, tr("deleteGroupImpact").replace(/\{(name|active|archived)\}/g, (_, key) => impact[key])),
           h(
             "div",
             { className: "cb-group-footer" },
@@ -2529,7 +2534,7 @@
           h("label", { className: "cb-group-field" }, tr("groupName"), h("input", {
             value: name,
             maxLength: MAX_GROUP_NAME,
-            disabled: s.busy,
+            readOnly: s.busy,
             onChange: (event) => setName(event.target.value),
             onKeyDown: (event) => {
               if (event.key === "Enter" && name.trim() && !event.nativeEvent?.isComposing) {
@@ -2725,6 +2730,7 @@
       const camera = React.useRef(null);
       if (!camera.current) camera.current = readCamera(scope);
       const gesture = React.useRef(null);
+      const keyboardGrip = React.useRef(null);
       const skipClick = React.useRef(false);
       const [placing, setPlacing] = React.useState(null);
       const [pending, setPending] = React.useState(() => /* @__PURE__ */ new Map());
@@ -2811,6 +2817,7 @@
         }
       }
       function onPointerDown(e) {
+        keyboardGrip.current = null;
         skipClick.current = false;
         if (placing || !e.isPrimary || e.button !== 0) return;
         const grip = e.target.closest(".cb-drag-handle");
@@ -2882,17 +2889,25 @@
           if (!pending.has(id)) setPlacing(places.get(id));
         }
       }
-      function revealFocus(e) {
-        if (!e.target.closest("[data-canvas-id]")) return;
+      function reveal(control) {
+        const card = control.closest("[data-canvas-id]");
+        if (!card || gesture.current) return;
         const clip = surface.current.getBoundingClientRect();
-        const box = e.target.getBoundingClientRect();
-        const dx = box.right < clip.left || box.left > clip.right ? clip.left + clip.width / 2 - box.left - box.width / 2 : 0;
-        const dy = box.bottom < clip.top || box.top > clip.bottom ? clip.top + clip.height / 2 - box.top - box.height / 2 : 0;
+        const cardBox = card.getBoundingClientRect();
+        const box = cardBox.width <= clip.width - 8 && cardBox.height <= clip.height - 8 ? cardBox : control.getBoundingClientRect();
+        const dx = Math.max(0, clip.left + 4 - box.left) - Math.max(0, box.right - clip.right + 4);
+        const dy = Math.max(0, clip.top + 4 - box.top) - Math.max(0, box.bottom - clip.bottom + 4);
         if (dx || dy) {
           const from = camera.current;
           displayCamera({ ...from, x: from.x + dx, y: from.y + dy }, true);
         }
       }
+      React.useLayoutEffect(() => {
+        const grip = keyboardGrip.current;
+        if (!grip) return;
+        if (grip.isConnected && grip === grip.ownerDocument.activeElement) reveal(grip);
+        if (!pending.has(grip.closest("[data-canvas-id]")?.dataset.canvasId)) keyboardGrip.current = null;
+      }, [pending, places]);
       function onKey(e) {
         if (e.key === "Escape" && placing) {
           e.preventDefault();
@@ -2907,6 +2922,7 @@
         const step = e.shiftKey ? 32 : 8;
         if (grip) {
           const p = places.get(grip.closest("[data-canvas-id]").dataset.canvasId);
+          keyboardGrip.current = grip;
           setPlacing(null);
           void move(p, p.x + delta[0] * step, p.y + delta[1] * step);
         } else {
@@ -2925,7 +2941,9 @@
           "aria-label": tr("canvasView"),
           onPointerDown,
           onKeyDown: onKey,
-          onFocusCapture: revealFocus,
+          onFocusCapture: (e) => {
+            if (e.target.matches(":focus-visible")) reveal(e.target);
+          },
           onClickCapture: onClick,
           "data-placing": placing ? "" : void 0
         },
@@ -3194,7 +3212,7 @@
       if (!event.isPrimary || event.button !== 0) return;
       suppressClick = false;
       const handle = event.target.closest("[data-port], [data-grip]");
-      if (!handle || handle.disabled) return;
+      if (!handle || handle.disabled || handle.getAttribute("aria-disabled") === "true") return;
       const id = handle.dataset.grip || handlers.current.pending() || handle.dataset.port;
       drag = {
         handle,
@@ -3322,6 +3340,7 @@
       const markerId = "cb-net-arrow-" + React.useId();
       const markerEnd = "url(#" + markerId + ")";
       const map = useRef(null), menu = useRef(null), handlers = useRef(null);
+      const linksButton = useRef(null), undoButton = useRef(null), restoreControl = useRef(null);
       const live = useRef(false), lock = useRef(false), focusAfter = useRef(null);
       const graph = useMemo(() => buildNetwork(cards, threads, edges, folded), [cards, threads, edges, folded]);
       const layout2 = useMemo(() => layoutNetwork(graph.boxes, width, positions), [graph.boxes, width, positions]);
@@ -3392,6 +3411,15 @@
           setNotice(tr("netUndoExpired"));
         }
       }, [busy, undo, undoCurrent, canUndo]);
+      useLayoutEffect(() => {
+        const request = restoreControl.current;
+        if (busy || !request) return;
+        restoreControl.current = null;
+        const doc = map.current.ownerDocument;
+        if (doc.activeElement !== doc.body && doc.activeElement !== request.origin) return;
+        const next = request.undo && undoButton.current || request.origin.isConnected && request.origin || linksButton.current;
+        next?.focus();
+      }, [busy]);
       function cancel() {
         setPending(null);
         setCursor(null);
@@ -3399,8 +3427,10 @@
         setNotice("");
         setChoices(null);
       }
-      async function write(verb, a, b, expectedRev) {
+      async function write(verb, a, b, expectedRev, event) {
         if (lock.current) return;
+        const keyboardOrigin = event?.detail === 0 ? event.currentTarget : null;
+        let focusUndo = false;
         lock.current = true;
         setBusy(true);
         cancel();
@@ -3414,11 +3444,15 @@
           }
           setNotice(tr(verb === "removeEdge" ? "netRemoved" : "netAdded") + " · " + direction(a, b));
           setUndo(verb === "removeEdge" ? receipt.edge : null);
+          focusUndo = verb === "removeEdge";
         } catch (error) {
           if (live.current) setNotice(error?.message || tr("errGeneric"));
         } finally {
           lock.current = false;
-          if (live.current) setBusy(false);
+          if (live.current) {
+            if (keyboardOrigin) restoreControl.current = { origin: keyboardOrigin, undo: focusUndo };
+            setBusy(false);
+          }
         }
       }
       function connect(from, to) {
@@ -3627,7 +3661,8 @@
               action(null, () => start(row.key), {
                 className: "cb-net-port",
                 "data-port": row.key,
-                disabled: busy || !row.writable,
+                disabled: !row.writable,
+                "aria-disabled": busy || !row.writable || void 0,
                 "aria-label": tr(!source ? "netStartPort" : source === row ? "netSourcePort" : "netEndPort") + " · " + nodePath2(row) + (linkedTarget ? " · " + tr("netExists") : ""),
                 "aria-pressed": row.key === pending,
                 "data-existing": linkedTarget || void 0,
@@ -3649,7 +3684,7 @@
           "div",
           { className: "cb-network-tools" },
           h("p", null, tr("netHint")),
-          action(tr("netLinks") + " · " + graph.links.length, () => setShowList(!showList), { "aria-expanded": showList })
+          action(tr("netLinks") + " · " + graph.links.length, () => setShowList(!showList), { ref: linksButton, "aria-expanded": showList })
         ),
         showList && h(
           "div",
@@ -3661,7 +3696,7 @@
             action(nodePath2(link.a), () => focus(link.a), { className: "cb-link", "aria-label": tr("netSourcePort") + " · " + nodePath2(link.a) }),
             h("span", { "aria-hidden": true }, "→"),
             action(nodePath2(link.b), () => focus(link.b), { className: "cb-link", "aria-label": tr("netTarget") + " · " + nodePath2(link.b) }),
-            action(tr("netRemove"), () => write("removeEdge", link.a, link.b), {
+            action(tr("netRemove"), (e) => write("removeEdge", link.a, link.b, void 0, e), {
               disabled: busy,
               "aria-label": tr("netRemove") + " · " + direction(link.a, link.b)
             })
@@ -3700,7 +3735,7 @@
           "div",
           { className: "cb-network-actions" },
           h("p", { role: "status" }, notice || (source ? tr("netLinking").replace("{title}", () => nodePath2(source)) : activeLink ? direction(activeLink.a, activeLink.b) : selected ? nodePath2(selected) : "")),
-          source ? action(tr("cancel"), cancel) : activeLink ? action(tr("netRemove"), () => write("removeEdge", activeLink.a, activeLink.b), { disabled: busy }) : selected && h(
+          source ? action(tr("cancel"), cancel) : activeLink ? action(tr("netRemove"), (e) => write("removeEdge", activeLink.a, activeLink.b, void 0, e), { disabled: busy }) : selected && h(
             React.Fragment,
             null,
             action(tr("netOpen"), () => onOpen(selected.endpoint, false)),
@@ -3708,8 +3743,8 @@
           ),
           undoA?.writable && undoB?.writable && canUndo && action(
             tr("undo"),
-            () => write("addEdge", undoA, undoB, undo.rev),
-            { disabled: busy, title: direction(undoA, undoB) }
+            (e) => write("addEdge", undoA, undoB, undo.rev, e),
+            { ref: undoButton, disabled: busy, title: direction(undoA, undoB) }
           )
         ),
         chooseLinks?.length > 0 && h(
@@ -3724,7 +3759,7 @@
           h("strong", null, tr("netChooseLink")),
           chooseLinks.map((link) => action(
             edgeName(link),
-            () => write("removeEdge", link.a, link.b),
+            (e) => write("removeEdge", link.a, link.b, void 0, e),
             { key: link.edge.id, disabled: busy, "aria-label": direction(link.a, link.b) }
           )),
           action(tr("cancel"), () => {

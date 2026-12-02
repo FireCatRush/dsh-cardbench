@@ -32,7 +32,7 @@ export function watchNetworkPointers(map, handlers) {
     if (!event.isPrimary || event.button !== 0) return
     suppressClick = false
     const handle = event.target.closest('[data-port], [data-grip]')
-    if (!handle || handle.disabled) return
+    if (!handle || handle.disabled || handle.getAttribute('aria-disabled') === 'true') return
     const id = handle.dataset.grip || handlers.current.pending() || handle.dataset.port
     drag = { handle, id, pointer: event.pointerId, start: local(event), moved: false,
       type: handle.dataset.grip ? 'move' : 'wire', origin: handlers.current.origin(id) }

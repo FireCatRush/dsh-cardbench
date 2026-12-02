@@ -135,6 +135,10 @@ export function createGroupPicker({ React, controller, tr, format }) {
         if (reason.code === 'stale_revision' && reason.data?.group && !reason.data.group.deleted) setBase(reason.data.group)
         const message = {group_name_taken:'groupNameTaken',stale_revision:'errStale',group_unavailable:'groupUnavailable'}[reason.code]
         setError(message ? tr(message) : reason.message)
+        const panel = pop.current
+        if (panel && panel.ownerDocument.activeElement === panel.ownerDocument.body) {
+          panel.querySelector('input, [data-initial]')?.focus()
+        }
       }
     }
     const button = (text, onClick, props = {}) => h('button', { type: 'button', className: 'cb-btn', onClick, ...props }, text)
@@ -163,18 +167,18 @@ export function createGroupPicker({ React, controller, tr, format }) {
         h('div', {className:'cb-group-footer'}, button(tr('newGroup'), () => edit(null)), button(tr('manageGroups'), () => enter('manage'))))
     } else if (page === 'manage') {
       body = h(React.Fragment, null, ...available.map(group => button(label(group.id), () => edit(group),
-        {key:group.id,className:'cb-group-option','aria-label':tr('editGroupName').replace('{name}', label(group.id))})),
+        {key:group.id,className:'cb-group-option','aria-label':tr('editGroupName').replace('{name}', () => label(group.id))})),
         h('div', {className:'cb-group-footer'}, button(tr('newGroup'), () => edit(null)), button(tr('backToGroups'), back)))
     } else if (page === 'delete') {
       const members = counts.get(base.id) ?? { active: 0, archived: 0 }
-      body = h(React.Fragment, null, h('p', null, tr('deleteGroupImpact').replace('{name}', label(base.id))
-        .replace('{active}', String(members.active)).replace('{archived}', String(members.archived))),
+      const impact = { name: label(base.id), ...members }
+      body = h(React.Fragment, null, h('p', null, tr('deleteGroupImpact').replace(/\{(name|active|archived)\}/g, (_, key) => impact[key])),
         h('div', {className:'cb-group-footer'}, button(tr('cancel'), back, {'data-initial':''}),
           button(tr('confirmDeleteGroup'), submit, {disabled:s.busy})))
     } else if (page) {
       body = h(React.Fragment, null,
         h('label', {className:'cb-group-field'}, tr('groupName'), h('input', {value:name,maxLength:MAX_GROUP_NAME,
-          disabled:s.busy,onChange:event => setName(event.target.value),onKeyDown:event => {
+          readOnly:s.busy,onChange:event => setName(event.target.value),onKeyDown:event => {
             if (event.key === 'Enter' && name.trim() && !event.nativeEvent?.isComposing) { event.preventDefault(); void submit() }
           }})),
         h('div', {className:'cb-group-footer'}, page === 'rename' && button(tr('deleteGroup'), () => enter('delete')),

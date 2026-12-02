@@ -33,6 +33,7 @@ export function createFreeCanvas({ React, tr, controller }) {
     const camera = React.useRef(null)
     if (!camera.current) camera.current = readCamera(scope)
     const gesture = React.useRef(null)
+    const keyboardGrip = React.useRef(null)
     const skipClick = React.useRef(false)
     const [placing, setPlacing] = React.useState(null)
     const [pending, setPending] = React.useState(() => new Map())
@@ -104,6 +105,7 @@ export function createFreeCanvas({ React, tr, controller }) {
       finally { setPending(current => { const next = new Map(current); next.delete(p.id); return next }) }
     }
     function onPointerDown(e) {
+      keyboardGrip.current = null
       skipClick.current = false
       if (placing || !e.isPrimary || e.button !== 0) return
       const grip = e.target.closest('.cb-drag-handle')
@@ -166,18 +168,25 @@ export function createFreeCanvas({ React, tr, controller }) {
         if (!pending.has(id)) setPlacing(places.get(id))
       }
     }
-    // Tab can reach a card beyond the viewport. Keep the focused control on screen.
-    function revealFocus(e) {
-      if (!e.target.closest('[data-canvas-id]')) return
+    function reveal(control) {
+      const card = control.closest('[data-canvas-id]')
+      if (!card || gesture.current) return
       const clip = surface.current.getBoundingClientRect()
-      const box = e.target.getBoundingClientRect()
-      const dx = box.right < clip.left || box.left > clip.right ? clip.left + clip.width / 2 - box.left - box.width / 2 : 0
-      const dy = box.bottom < clip.top || box.top > clip.bottom ? clip.top + clip.height / 2 - box.top - box.height / 2 : 0
+      const cardBox = card.getBoundingClientRect()
+      const box = cardBox.width <= clip.width - 8 && cardBox.height <= clip.height - 8 ? cardBox : control.getBoundingClientRect()
+      const dx = Math.max(0, clip.left + 4 - box.left) - Math.max(0, box.right - clip.right + 4)
+      const dy = Math.max(0, clip.top + 4 - box.top) - Math.max(0, box.bottom - clip.bottom + 4)
       if (dx || dy) {
         const from = camera.current
         displayCamera({ ...from, x:from.x + dx, y:from.y + dy }, true)
       }
     }
+    React.useLayoutEffect(() => {
+      const grip = keyboardGrip.current
+      if (!grip) return
+      if (grip.isConnected && grip === grip.ownerDocument.activeElement) reveal(grip)
+      if (!pending.has(grip.closest('[data-canvas-id]')?.dataset.canvasId)) keyboardGrip.current = null
+    }, [pending, places])
     function onKey(e) {
       if (e.key === 'Escape' && placing) { e.preventDefault(); e.stopPropagation(); setPlacing(null); return }
       const delta = arrows[e.key]
@@ -187,6 +196,7 @@ export function createFreeCanvas({ React, tr, controller }) {
       const step = e.shiftKey ? 32 : 8
       if (grip) {
         const p = places.get(grip.closest('[data-canvas-id]').dataset.canvasId)
+        keyboardGrip.current = grip
         setPlacing(null)
         void move(p,p.x + delta[0] * step,p.y + delta[1] * step)
       } else {
@@ -196,7 +206,8 @@ export function createFreeCanvas({ React, tr, controller }) {
     }
     const drawOrder = visible.slice().sort((a,b) => (places.get(a.id).z || 0) - (places.get(b.id).z || 0))
     return h('div',{ className:'cb-free-canvas', ref:surface, tabIndex:0, role:'region', 'aria-label':tr('canvasView'),
-      onPointerDown, onKeyDown:onKey, onFocusCapture:revealFocus, onClickCapture:onClick, 'data-placing':placing ? '' : undefined },
+      onPointerDown, onKeyDown:onKey, onFocusCapture:e => { if (e.target.matches(':focus-visible')) reveal(e.target) },
+      onClickCapture:onClick, 'data-placing':placing ? '' : undefined },
       h('div',{className:'cb-canvas-ground', 'aria-hidden':true}),
       h('div',{className:'cb-canvas-world', ref:world}, drawOrder.map(card => {
         const saved = places.get(card.id), preview = pending.get(card.id)

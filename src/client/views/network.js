@@ -48,6 +48,7 @@ export function createNetworkView({ React, controller, tr, format }) {
     const markerId = 'cb-net-arrow-' + React.useId()
     const markerEnd = 'url(#' + markerId + ')'
     const map = useRef(null), menu = useRef(null), handlers = useRef(null)
+    const linksButton = useRef(null), undoButton = useRef(null), restoreControl = useRef(null)
     const live = useRef(false), lock = useRef(false), focusAfter = useRef(null)
     const graph = useMemo(() => buildNetwork(cards, threads, edges, folded), [cards, threads, edges, folded])
     const layout = useMemo(() => layoutNetwork(graph.boxes, width, positions), [graph.boxes, width, positions])
@@ -110,12 +111,23 @@ export function createNetworkView({ React, controller, tr, format }) {
         setNotice(tr('netUndoExpired'))
       }
     }, [busy, undo, undoCurrent, canUndo])
+    useLayoutEffect(() => {
+      const request = restoreControl.current
+      if (busy || !request) return
+      restoreControl.current = null
+      const doc = map.current.ownerDocument
+      if (doc.activeElement !== doc.body && doc.activeElement !== request.origin) return
+      const next = request.undo && undoButton.current || (request.origin.isConnected && request.origin) || linksButton.current
+      next?.focus()
+    }, [busy])
 
     function cancel() {
       setPending(null); setCursor(null); setMotion(null); setNotice(''); setChoices(null)
     }
-    async function write(verb, a, b, expectedRev) {
+    async function write(verb, a, b, expectedRev, event) {
       if (lock.current) return
+      const keyboardOrigin = event?.detail === 0 ? event.currentTarget : null
+      let focusUndo = false
       lock.current = true
       setBusy(true)
       cancel()
@@ -129,11 +141,15 @@ export function createNetworkView({ React, controller, tr, format }) {
         }
         setNotice(tr(verb === 'removeEdge' ? 'netRemoved' : 'netAdded') + ' · ' + direction(a, b))
         setUndo(verb === 'removeEdge' ? receipt.edge : null)
+        focusUndo = verb === 'removeEdge'
       } catch (error) {
         if (live.current) setNotice(error?.message || tr('errGeneric'))
       } finally {
         lock.current = false
-        if (live.current) setBusy(false)
+        if (live.current) {
+          if (keyboardOrigin) restoreControl.current = { origin: keyboardOrigin, undo: focusUndo }
+          setBusy(false)
+        }
       }
     }
     function connect(from, to) {
@@ -249,7 +265,8 @@ export function createNetworkView({ React, controller, tr, format }) {
               } : undefined }),
             hidden ? h('span', { className: 'cb-net-meta' }, groupTag,
               h('small', { className: 'cb-net-count', title: counts.join(' · ') }, counts.map(label => h('span', { key: label }, label)))) : groupTag,
-            action(null, () => start(row.key), { className: 'cb-net-port', 'data-port': row.key, disabled: busy || !row.writable,
+            action(null, () => start(row.key), { className: 'cb-net-port', 'data-port': row.key, disabled: !row.writable,
+              'aria-disabled': busy || !row.writable || undefined,
               'aria-label': tr(!source ? 'netStartPort' : source === row ? 'netSourcePort' : 'netEndPort') + ' · ' + nodePath(row) +
                 (linkedTarget ? ' · ' + tr('netExists') : ''),
               'aria-pressed': row.key === pending, 'data-existing': linkedTarget || undefined,
@@ -264,14 +281,14 @@ export function createNetworkView({ React, controller, tr, format }) {
       h('style', null, styles),
       h('div', { className: 'cb-network-tools' },
         h('p', null, tr('netHint')),
-        action(tr('netLinks') + ' · ' + graph.links.length, () => setShowList(!showList), { 'aria-expanded': showList })),
+        action(tr('netLinks') + ' · ' + graph.links.length, () => setShowList(!showList), { ref: linksButton, 'aria-expanded': showList })),
       showList && h('div', { className: 'cb-network-links' },
         !graph.links.length && h('p', null, tr('netEmpty')),
         graph.links.map(link => h('div', { key: link.edge.id, className: 'cb-network-link', role: 'group', 'aria-label': direction(link.a, link.b) },
           action(nodePath(link.a), () => focus(link.a), { className: 'cb-link', 'aria-label': tr('netSourcePort') + ' · ' + nodePath(link.a) }),
           h('span', { 'aria-hidden': true }, '→'),
           action(nodePath(link.b), () => focus(link.b), { className: 'cb-link', 'aria-label': tr('netTarget') + ' · ' + nodePath(link.b) }),
-          action(tr('netRemove'), () => write('removeEdge', link.a, link.b), { disabled: busy,
+          action(tr('netRemove'), e => write('removeEdge', link.a, link.b, undefined, e), { disabled: busy,
             'aria-label': tr('netRemove') + ' · ' + direction(link.a, link.b) })))),
       h('div', { ref: map, className: 'cb-network-map', style: { height } },
         h('svg', { className: 'cb-network-wires', 'aria-hidden': true },
@@ -284,14 +301,14 @@ export function createNetworkView({ React, controller, tr, format }) {
       h('div', { className: 'cb-network-actions' },
         h('p', { role: 'status' }, notice || (source ? tr('netLinking').replace('{title}', () => nodePath(source)) :
           activeLink ? direction(activeLink.a, activeLink.b) : selected ? nodePath(selected) : '')),
-        source ? action(tr('cancel'), cancel) : activeLink ? action(tr('netRemove'), () => write('removeEdge', activeLink.a, activeLink.b), { disabled: busy }) :
+        source ? action(tr('cancel'), cancel) : activeLink ? action(tr('netRemove'), e => write('removeEdge', activeLink.a, activeLink.b, undefined, e), { disabled: busy }) :
           selected && h(React.Fragment, null, action(tr('netOpen'), () => onOpen(selected.endpoint, false)),
             selected.writable && action(tr('treeAddChild'), () => onOpen(selected.endpoint, true))),
-        undoA?.writable && undoB?.writable && canUndo && action(tr('undo'), () => write('addEdge', undoA, undoB, undo.rev),
-          { disabled: busy, title: direction(undoA, undoB) })),
+        undoA?.writable && undoB?.writable && canUndo && action(tr('undo'), e => write('addEdge', undoA, undoB, undo.rev, e),
+          { ref: undoButton, disabled: busy, title: direction(undoA, undoB) })),
       chooseLinks?.length > 0 && h('section', { ref: menu, role: 'dialog', 'aria-label': tr('netChooseLink'), className: 'cb-network-menu',
         style: { left: choices.x, top: choices.y, maxHeight: choices.maxHeight } },
-        h('strong', null, tr('netChooseLink')), chooseLinks.map(link => action(edgeName(link), () => write('removeEdge', link.a, link.b),
+        h('strong', null, tr('netChooseLink')), chooseLinks.map(link => action(edgeName(link), e => write('removeEdge', link.a, link.b, undefined, e),
           { key: link.edge.id, disabled: busy, 'aria-label': direction(link.a, link.b) })),
         action(tr('cancel'), () => { setChoices(null); choices.origin?.focus() }, { className: 'cb-btn cb-network-keep' })))
   }
