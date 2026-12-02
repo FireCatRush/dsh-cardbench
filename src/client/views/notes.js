@@ -59,18 +59,14 @@ export function createNoteViews({ React, controller, tr, format, CardBody, DragH
     )
   }
 
-  function NoteStatusButton({ card, className, busy, hasThreads }) {
-    const action = card.pendingAction || (card.status === 'active' ? 'archive' : 'restore')
-    const label = card.pendingAction
-      ? tr(action === 'archive' ? 'retryArchive' : 'retryRestore')
-      : tr(action === 'restore' ? 'restore' : (hasThreads ? 'tearWithSessions' : 'tear'))
+  function RestoreNoteButton({ card, className, busy }) {
     return h('button', {
       type: 'button',
       className,
       disabled: busy || Boolean(card.pendingDiscussion),
       title: card.pendingDiscussion ? tr('pendingDiscussion') : undefined,
-      onClick: () => void changeNoteStatus(card, action),
-    }, label)
+      onClick: () => void changeNoteStatus(card, 'restore'),
+    }, tr(card.pendingAction === 'restore' ? 'retryRestore' : 'restore'))
   }
 
   function NoteStatusError({ card, error }) {
@@ -111,10 +107,9 @@ export function createNoteViews({ React, controller, tr, format, CardBody, DragH
       activeThreads > 0
         ? h('span', { className: 'cb-thread-count' }, tr('threadCount').replace('{n}', String(activeThreads)))
         : null,
-      !compact && h('div', { className: card.pendingAction || card.status === 'archived' ? 'cb-actions cb-actions-visible' : 'cb-actions' },
-        h(NoteStatusButton, { card, className: 'cb-icon-btn', busy, hasThreads: threads.length > 0 }),
-      ),
+      !compact && card.status === 'archived' && card.pendingAction !== 'archive' &&
+        h(RestoreNoteButton, { card, className: 'cb-icon-btn cb-note-restore', busy }),
     ))
   }
-  return { Composer, NoteCard: React.memo(NoteCard), NoteStatusButton, NoteStatusError }
+  return { Composer, NoteCard: React.memo(NoteCard), RestoreNoteButton, NoteStatusError }
 }

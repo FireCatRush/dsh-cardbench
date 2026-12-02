@@ -1346,16 +1346,14 @@ ${card.body}` : card.title,
         )
       );
     }
-    function NoteStatusButton({ card, className, busy, hasThreads }) {
-      const action = card.pendingAction || (card.status === "active" ? "archive" : "restore");
-      const label = card.pendingAction ? tr(action === "archive" ? "retryArchive" : "retryRestore") : tr(action === "restore" ? "restore" : hasThreads ? "tearWithSessions" : "tear");
+    function RestoreNoteButton({ card, className, busy }) {
       return h("button", {
         type: "button",
         className,
         disabled: busy || Boolean(card.pendingDiscussion),
         title: card.pendingDiscussion ? tr("pendingDiscussion") : void 0,
-        onClick: () => void changeNoteStatus(card, action)
-      }, label);
+        onClick: () => void changeNoteStatus(card, "restore")
+      }, tr(card.pendingAction === "restore" ? "retryRestore" : "restore"));
     }
     function NoteStatusError({ card, error }) {
       const message = error || (card.pendingAction ? tr("syncPending") : "");
@@ -1403,15 +1401,11 @@ ${card.body}` : card.title,
           h("span", { className: "cb-kind" }, kindLabel(card.kind)),
           h("time", { dateTime: card.updatedAt }, timeLabel),
           activeThreads > 0 ? h("span", { className: "cb-thread-count" }, tr("threadCount").replace("{n}", String(activeThreads))) : null,
-          !compact && h(
-            "div",
-            { className: card.pendingAction || card.status === "archived" ? "cb-actions cb-actions-visible" : "cb-actions" },
-            h(NoteStatusButton, { card, className: "cb-icon-btn", busy, hasThreads: threads.length > 0 })
-          )
+          !compact && card.status === "archived" && card.pendingAction !== "archive" && h(RestoreNoteButton, { card, className: "cb-icon-btn cb-note-restore", busy })
         )
       );
     }
-    return { Composer, NoteCard: React.memo(NoteCard), NoteStatusButton, NoteStatusError };
+    return { Composer, NoteCard: React.memo(NoteCard), RestoreNoteButton, NoteStatusError };
   }
 
   // src/client/views/discussion-recovery.js
@@ -1448,6 +1442,35 @@ ${card.body}` : card.title,
     };
   }
 
+  // src/client/views/board-icon.js
+  var paths = {
+    board: "M4 4h7v9H4z M14 4h6v5h-6z M14 12h6v8h-6z M4 16h7v4H4z",
+    tree: "M4 3.5h5v5H4z M15 10h5v5h-5z M15 17.5h5v5h-5z M6.5 8.5v9a2.5 2.5 0 0 0 2.5 2.5h6 M6.5 12.5H15",
+    archive: "M3.5 4.5h17v4h-17z M5 8.5v10a1.5 1.5 0 0 0 1.5 1.5h11a1.5 1.5 0 0 0 1.5-1.5v-10 M10 12.5h4",
+    back: "m10 5-7 7 7 7 M3 12h17",
+    refresh: "M20 9a8 8 0 1 0 .2 5 M20 4.5V9h-4.5",
+    search: "M15.5 15.5 21 21 M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 0 1 15 0z",
+    grid: "M4 4h6.5v6.5H4z M13.5 4H20v6.5h-6.5z M4 13.5h6.5V20H4z M13.5 13.5H20V20h-6.5z",
+    split: "M3 4.5h18v15H3z M14.5 4.5v15 M14.5 12H21",
+    note: "M6 3.5h12A1.5 1.5 0 0 1 19.5 5v9.5l-6 6H6A1.5 1.5 0 0 1 4.5 19V5A1.5 1.5 0 0 1 6 3.5z M13.5 20v-4a1.5 1.5 0 0 1 1.5-1.5h4 M8 8h8 M8 11.5h5"
+  };
+  function createBoardIcon(React) {
+    return function BoardIcon({ name, size = 18 }) {
+      return React.createElement("svg", {
+        className: "cb-glyph",
+        width: size,
+        height: size,
+        viewBox: "0 0 24 24",
+        fill: "none",
+        stroke: "currentColor",
+        strokeWidth: 1.7,
+        strokeLinecap: "round",
+        strokeLinejoin: "round",
+        "aria-hidden": true
+      }, React.createElement("path", { d: paths[name] }));
+    };
+  }
+
   // src/client/views/detail.js
   function createDetailView({ React, controller, tr, format, CardBody, notes }) {
     const h = React.createElement;
@@ -1473,8 +1496,52 @@ ${card.body}` : card.title,
       getThreadsFor
     } = controller;
     const { kindLabel, kindColor, relTime } = format;
-    const { NoteStatusButton, NoteStatusError } = notes;
+    const { RestoreNoteButton, NoteStatusError } = notes;
+    const Icon = createBoardIcon(React);
     const Recovery = createDiscussionRecovery({ React, controller, tr });
+    function ArchiveNoteButton({ card, busy, hasSessions }) {
+      const dialog = React.useRef(null);
+      const disabled = busy || Boolean(card.pendingDiscussion);
+      const title = tr("archiveNoteQuestion").replace("{title}", () => card.title);
+      const descriptionId = "cb-archive-description-" + card.id;
+      function confirmArchive() {
+        if (disabled || !dialog.current.open) return;
+        dialog.current.close();
+        void controller.changeNoteStatus(card, "archive");
+      }
+      return h(
+        React.Fragment,
+        null,
+        h("button", {
+          type: "button",
+          className: "cb-btn cb-archive-trigger",
+          disabled,
+          title: card.pendingDiscussion ? tr("pendingDiscussion") : void 0,
+          "aria-haspopup": "dialog",
+          onClick: () => dialog.current.showModal()
+        }, h(Icon, { name: "archive", size: 16 }), tr(card.pendingAction === "archive" ? "retryArchive" : "archive")),
+        h(
+          "dialog",
+          {
+            ref: dialog,
+            className: "cb-archive-dialog",
+            role: "alertdialog",
+            "aria-label": title,
+            "aria-describedby": descriptionId,
+            // The native modal owns Escape and Tab while the board remains open underneath.
+            onKeyDown: (event) => event.stopPropagation()
+          },
+          h("h3", null, title),
+          h("p", { id: descriptionId }, tr(hasSessions ? "archiveNoteSessionsHint" : "archiveNoteHint")),
+          h(
+            "div",
+            { className: "cb-confirm-actions" },
+            h("button", { type: "button", className: "cb-btn", onClick: () => dialog.current.close() }, tr("cancel")),
+            h("button", { type: "button", className: "cb-btn cb-btn-primary", disabled, onClick: confirmArchive }, tr("confirmArchiveNote"))
+          )
+        )
+      );
+    }
     function DrawerEditor({ card }) {
       const s = useStore();
       const ref = React.useRef(null);
@@ -1679,6 +1746,7 @@ ${card.body}` : card.title,
       }
       if (!card) return null;
       const readOnly = card.status !== "active" || Boolean(card.pendingAction);
+      const noteAction = card.pendingAction || (card.status === "active" ? "archive" : "restore");
       const threads = getThreadsFor(card.id);
       const activeThreads = threads.filter((thread) => !thread.archivedAt);
       const archivedThreads = threads.filter((thread) => thread.archivedAt);
@@ -1735,7 +1803,7 @@ ${card.body}` : card.title,
                 { className: "cb-drawer-actions cb-note-tools" },
                 h("button", { type: "button", className: "cb-btn", onClick: () => controller.openIdeaTree(card.id) }, tr("treeOpen")),
                 !readOnly && h("button", { type: "button", className: "cb-btn", onClick: () => beginDrawerEdit(card) }, tr("edit")),
-                h(NoteStatusButton, { card, className: "cb-btn", busy: s.busy || s.discussBusy, hasThreads: threads.length > 0 })
+                noteAction === "archive" ? h(ArchiveNoteButton, { key: card.id, card, busy: s.busy || s.discussBusy, hasSessions: threads.length > 0 }) : h(RestoreNoteButton, { card, className: "cb-btn", busy: s.busy || s.discussBusy })
               )
             ),
             h(NoteStatusError, { card, error: s.noteErrors[card.id] }),
@@ -1858,35 +1926,6 @@ ${card.body}` : card.title,
       request?.abort();
       page.removeEventListener("visibilitychange", visibilityChanged);
       host.removeEventListener("focus", refresh);
-    };
-  }
-
-  // src/client/views/board-icon.js
-  var paths = {
-    board: "M4 4h7v9H4z M14 4h6v5h-6z M14 12h6v8h-6z M4 16h7v4H4z",
-    tree: "M4 3.5h5v5H4z M15 10h5v5h-5z M15 17.5h5v5h-5z M6.5 8.5v9a2.5 2.5 0 0 0 2.5 2.5h6 M6.5 12.5H15",
-    archive: "M3.5 4.5h17v4h-17z M5 8.5v10a1.5 1.5 0 0 0 1.5 1.5h11a1.5 1.5 0 0 0 1.5-1.5v-10 M10 12.5h4",
-    back: "m10 5-7 7 7 7 M3 12h17",
-    refresh: "M20 9a8 8 0 1 0 .2 5 M20 4.5V9h-4.5",
-    search: "M15.5 15.5 21 21 M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 0 1 15 0z",
-    grid: "M4 4h6.5v6.5H4z M13.5 4H20v6.5h-6.5z M4 13.5h6.5V20H4z M13.5 13.5H20V20h-6.5z",
-    split: "M3 4.5h18v15H3z M14.5 4.5v15 M14.5 12H21",
-    note: "M6 3.5h12A1.5 1.5 0 0 1 19.5 5v9.5l-6 6H6A1.5 1.5 0 0 1 4.5 19V5A1.5 1.5 0 0 1 6 3.5z M13.5 20v-4a1.5 1.5 0 0 1 1.5-1.5h4 M8 8h8 M8 11.5h5"
-  };
-  function createBoardIcon(React) {
-    return function BoardIcon({ name, size = 18 }) {
-      return React.createElement("svg", {
-        className: "cb-glyph",
-        width: size,
-        height: size,
-        viewBox: "0 0 24 24",
-        fill: "none",
-        stroke: "currentColor",
-        strokeWidth: 1.7,
-        strokeLinecap: "round",
-        strokeLinejoin: "round",
-        "aria-hidden": true
-      }, React.createElement("path", { d: paths[name] }));
     };
   }
 
@@ -3013,7 +3052,10 @@ ${card.body}` : card.title,
       archiveBox: "归档箱",
       archiveEmpty: "归档箱里还没有便签。",
       backToBoard: "返回白板",
-      tearWithSessions: "归档便签和会话",
+      archiveNoteQuestion: "归档「{title}」？",
+      archiveNoteHint: "便签将移入归档箱，可随时恢复。",
+      archiveNoteSessionsHint: "便签和关联的 DSH 会话将一起归档。可从归档箱恢复本次归档的内容。",
+      confirmArchiveNote: "确认归档",
       retryArchive: "重试归档",
       retryRestore: "重试恢复",
       syncPending: "会话同步尚未完成。",
@@ -3034,7 +3076,6 @@ ${card.body}` : card.title,
       loading: "正在读取白板…",
       retry: "重试",
       edit: "编辑",
-      tear: "撕掉",
       save: "保存",
       cancel: "取消",
       undo: "撤销",
@@ -3058,7 +3099,7 @@ ${card.body}` : card.title,
       discussions: "讨论",
       showArchived: "显示已归档（{n}）",
       hideArchived: "收起已归档",
-      archiveThread: "归档",
+      archiveThread: "归档讨论",
       archive: "归档",
       restore: "恢复",
       openDiscussion: "打开讨论",
@@ -3166,7 +3207,10 @@ ${card.body}` : card.title,
       archiveBox: "Archive",
       archiveEmpty: "No archived notes yet.",
       backToBoard: "Back to board",
-      tearWithSessions: "Archive note and sessions",
+      archiveNoteQuestion: "Archive “{title}”?",
+      archiveNoteHint: "You can restore this note from the archive.",
+      archiveNoteSessionsHint: "The note and its linked DSH sessions will be archived together. You can restore them from the archive. Previously archived sessions will stay archived.",
+      confirmArchiveNote: "Confirm archive",
       retryArchive: "Retry archive",
       retryRestore: "Retry restore",
       syncPending: "Session sync is incomplete.",
@@ -3187,7 +3231,6 @@ ${card.body}` : card.title,
       loading: "Loading the board…",
       retry: "Retry",
       edit: "Edit",
-      tear: "Tear off",
       save: "Save",
       cancel: "Cancel",
       undo: "Undo",
@@ -3211,7 +3254,7 @@ ${card.body}` : card.title,
       discussions: "Discussions",
       showArchived: "Show archived ({n})",
       hideArchived: "Hide archived",
-      archiveThread: "Archive",
+      archiveThread: "Archive discussion",
       archive: "Archive",
       restore: "Restore",
       openDiscussion: "Open discussion",
@@ -3528,10 +3571,7 @@ ${card.body}` : card.title,
 }
 .cb-kind::before { content: ''; width: 6px; height: 6px; flex: none; border-radius: 50%; background: var(--cb-kind, var(--dsw-alias-brand-primary)); }
 .cb-note-foot .cb-kind { padding: 0; background: transparent; color: var(--dsw-alias-label-secondary); font-weight: 400; }
-.cb-actions { display: flex; gap: 2px; margin-left: auto; opacity: 0; transition: opacity 0.12s ease; }
-.cb-note:hover .cb-actions, .cb-note:focus-within .cb-actions, .cb-note:focus .cb-actions { opacity: 1; }
-.cb-actions-visible { opacity: 1; }
-@media (hover: none) { .cb-actions { opacity: 1; } }
+.cb-note-restore { margin-inline-start: auto; }
 .cb-icon-btn {
   font: inherit;
   font-size: 11px;
@@ -3668,9 +3708,36 @@ ${card.body}` : card.title,
 .cb-drawer-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
 .cb-detail-note { display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; gap: 10px; min-width: 0; }
 .cb-note-tools { gap: 4px; margin: 0; }
-.cb-note-tools .cb-btn { color: var(--dsw-alias-label-secondary); border-color: transparent; background: transparent; }
-.cb-note-tools .cb-btn:first-child { color: var(--cb-on-tonal); background: var(--cb-tonal); }
-.cb-note-tools .cb-btn:hover:enabled { color: var(--dsw-alias-label-primary); background: var(--dsw-alias-interactive-bg-hover); }
+.cb-note-tools > .cb-btn { color: var(--dsw-alias-label-secondary); border-color: transparent; background: transparent; }
+.cb-note-tools > .cb-btn:first-child { color: var(--cb-on-tonal); background: var(--cb-tonal); }
+.cb-note-tools > .cb-btn:hover:enabled { color: var(--dsw-alias-label-primary); background: var(--dsw-alias-interactive-bg-hover); }
+.cb-note-tools > .cb-archive-trigger {
+  gap: 6px;
+  margin-inline-start: auto;
+  border: 1px solid var(--dsw-alias-label-secondary);
+  border-radius: 8px;
+  color: var(--dsw-alias-label-primary);
+  background: var(--cb-surface);
+}
+.cb-archive-trigger:disabled { opacity: .6; }
+.cb-archive-dialog {
+  box-sizing: border-box;
+  width: min(380px, calc(100vw - 32px));
+  max-height: calc(100dvh - 32px);
+  margin: auto;
+  padding: 22px;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 14px;
+  background: var(--cb-surface);
+  color: var(--dsw-alias-label-primary);
+  box-shadow: var(--dsw-shadow-panel);
+}
+.cb-archive-dialog::backdrop { background: var(--dsw-alias-bg-mask-1, rgb(0 0 0 / .38)); }
+.cb-archive-dialog h3 { margin: 0; font-size: 18px; }
+.cb-archive-dialog p { margin: 10px 0 20px; }
+.cb-confirm-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; }
 .cb-detail-threads, .cb-drawer-body > .cb-project-actions { border-top: 1px solid var(--dsw-alias-border-l1); padding-top: 14px; }
 .cb-section-title {
   margin: 0 0 8px;
@@ -3867,9 +3934,6 @@ ${card.body}` : card.title,
 @media (pointer: coarse) {
   .cb-tab, .cb-tool-btn, .cb-view-btn, .cb-chip, .cb-btn, .cb-drag-handle, .cb-icon-btn { min-height: 44px; min-width: 44px; }
   .cb-search-box, .cb-root-picker select { min-height: 44px; }
-}
-@media (prefers-reduced-motion: reduce) {
-  .cb-actions { transition: none; }
 }
 `;
 

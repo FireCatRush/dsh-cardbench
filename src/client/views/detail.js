@@ -1,4 +1,5 @@
 import { createDiscussionRecovery } from './discussion-recovery.js'
+import { createBoardIcon } from './board-icon.js'
 
 export function createDetailView({ React, controller, tr, format, CardBody, notes }) {
   const h = React.createElement
@@ -9,8 +10,38 @@ export function createDetailView({ React, controller, tr, format, CardBody, note
     openProject, submitDiscussion, KIND_ORDER, getThreadsFor,
   } = controller
   const { kindLabel, kindColor, relTime } = format
-  const { NoteStatusButton, NoteStatusError } = notes
+  const { RestoreNoteButton, NoteStatusError } = notes
+  const Icon = createBoardIcon(React)
   const Recovery = createDiscussionRecovery({ React, controller, tr })
+
+  function ArchiveNoteButton({ card, busy, hasSessions }) {
+    const dialog = React.useRef(null)
+    const disabled = busy || Boolean(card.pendingDiscussion)
+    const title = tr('archiveNoteQuestion').replace('{title}', () => card.title)
+    const descriptionId = 'cb-archive-description-' + card.id
+    function confirmArchive() {
+      if (disabled || !dialog.current.open) return
+      dialog.current.close()
+      void controller.changeNoteStatus(card, 'archive')
+    }
+    return h(React.Fragment, null,
+      h('button', {
+        type: 'button', className: 'cb-btn cb-archive-trigger', disabled,
+        title: card.pendingDiscussion ? tr('pendingDiscussion') : undefined,
+        'aria-haspopup': 'dialog', onClick: () => dialog.current.showModal(),
+      }, h(Icon, { name: 'archive', size: 16 }), tr(card.pendingAction === 'archive' ? 'retryArchive' : 'archive')),
+      h('dialog', {
+        ref: dialog, className: 'cb-archive-dialog', role: 'alertdialog',
+        'aria-label': title, 'aria-describedby': descriptionId,
+        // The native modal owns Escape and Tab while the board remains open underneath.
+        onKeyDown: event => event.stopPropagation(),
+      },
+      h('h3', null, title),
+      h('p', { id: descriptionId }, tr(hasSessions ? 'archiveNoteSessionsHint' : 'archiveNoteHint')),
+      h('div', { className: 'cb-confirm-actions' },
+        h('button', { type: 'button', className: 'cb-btn', onClick: () => dialog.current.close() }, tr('cancel')),
+        h('button', { type: 'button', className: 'cb-btn cb-btn-primary', disabled, onClick: confirmArchive }, tr('confirmArchiveNote')))))
+  }
 
   function DrawerEditor({ card }) {
     const s = useStore()
@@ -195,6 +226,7 @@ export function createDetailView({ React, controller, tr, format, CardBody, note
     }
     if (!card) return null
     const readOnly = card.status !== 'active' || Boolean(card.pendingAction)
+    const noteAction = card.pendingAction || (card.status === 'active' ? 'archive' : 'restore')
     const threads = getThreadsFor(card.id)
     const activeThreads = threads.filter((thread) => !thread.archivedAt)
     const archivedThreads = threads.filter((thread) => thread.archivedAt)
@@ -236,7 +268,9 @@ export function createDetailView({ React, controller, tr, format, CardBody, note
               h('div', { className: 'cb-drawer-actions cb-note-tools' },
                 h('button', { type: 'button', className: 'cb-btn', onClick: () => controller.openIdeaTree(card.id) }, tr('treeOpen')),
                 !readOnly && h('button', { type: 'button', className: 'cb-btn', onClick: () => beginDrawerEdit(card) }, tr('edit')),
-                h(NoteStatusButton, { card, className: 'cb-btn', busy: s.busy || s.discussBusy, hasThreads: threads.length > 0 }))),
+                noteAction === 'archive'
+                  ? h(ArchiveNoteButton, { key: card.id, card, busy: s.busy || s.discussBusy, hasSessions: threads.length > 0 })
+                  : h(RestoreNoteButton, { card, className: 'cb-btn', busy: s.busy || s.discussBusy }))),
           h(NoteStatusError, { card, error: s.noteErrors[card.id] }),
           card.pendingDiscussion && h(Recovery, { key: card.pendingDiscussion.operationId, card }),
           threads.length > 0 && h('section', { className: 'cb-detail-threads' },
