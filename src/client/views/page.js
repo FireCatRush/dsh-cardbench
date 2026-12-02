@@ -160,7 +160,7 @@ export function createBoardViews({ React, controller, tr, format, notes, Drawer,
 
     let body
     if (s.phase === 'error' && s.cards.length === 0) {
-      body = h('div', { className: 'cb-empty' }, tr('loadFailed'))
+      body = null // The alert below already describes the failure and offers a retry.
     } else if ((s.phase === 'loading' || s.phase === 'idle') && s.cards.length === 0) {
       body = h('div', { className: 'cb-empty' }, tr('loading'))
     } else if (tree) {
@@ -213,7 +213,8 @@ export function createBoardViews({ React, controller, tr, format, notes, Drawer,
       h('header', { className: 'cb-head' },
         h('div', { className: 'cb-heading' },
           h('h1', { className: 'cb-title' }, tr(inArchive ? 'archiveBox' : tree ? 'ideaTreeTab' : 'title')),
-          !tree && listed.length > 0 && h('span', { className: 'cb-count' }, tr('count').replace('{n}', String(listed.length)))),
+          !tree && listed.length > 0 && h('span', { className: 'cb-count' },
+            query ? tr('matchedCount').replace('{n}', String(matches.length)).replace('{total}', String(listed.length)) : listed.length)),
         tree && root && h('label', { className: 'cb-root-picker' },
           tr('treeCardPicker'),
           h('select', { value: root.id, onChange: (event) => controller.openIdeaTree(event.target.value) },
@@ -259,7 +260,7 @@ export function createBoardViews({ React, controller, tr, format, notes, Drawer,
           }, tr('retry')))
         : null,
       body),
-      h('div', { className: inArchive || tree ? 'cb-toast-host' : 'cb-dock' },
+      h('div', { className: inArchive || tree ? 'cb-toast-host' : split ? 'cb-dock cb-dock-split' : 'cb-dock' },
         h(Toast),
         !inArchive && !tree && h(Composer),
       ),

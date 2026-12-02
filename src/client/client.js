@@ -1310,6 +1310,7 @@ ${card.body}` : card.title,
           value: s.composer,
           placeholder: tr("placeholder"),
           "aria-label": tr("placeholder"),
+          "aria-describedby": "cb-composer-keys",
           "aria-keyshortcuts": "N",
           onChange: (event) => set({ composer: event.target.value }),
           onKeyDown: (event) => {
@@ -1323,14 +1324,18 @@ ${card.body}` : card.title,
         h(
           "div",
           { className: "cb-chips" },
-          h("span", { className: "cb-hint" }, tr("kindHint")),
-          (s.kinds.length > 0 ? s.kinds : KIND_ORDER).map((kind) => h("button", {
-            key: kind,
-            type: "button",
-            className: "cb-chip",
-            "aria-pressed": s.composerKind === kind,
-            onClick: () => set({ composerKind: kind })
-          }, kindLabel(kind))),
+          h(
+            "div",
+            { className: "cb-composer-kinds", role: "group", "aria-label": tr("kindHint") },
+            (s.kinds.length > 0 ? s.kinds : KIND_ORDER).map((kind) => h("button", {
+              key: kind,
+              type: "button",
+              className: "cb-chip",
+              "aria-pressed": s.composerKind === kind,
+              onClick: () => set({ composerKind: kind })
+            }, kindLabel(kind)))
+          ),
+          h("span", { id: "cb-composer-keys", className: "cb-composer-keys" }, tr("composerKeys")),
           h("button", {
             type: "button",
             className: "cb-btn cb-btn-primary",
@@ -1375,34 +1380,34 @@ ${card.body}` : card.title,
         h(
           "div",
           { className: "cb-note-head" },
-          h("span", { className: "cb-kind" }, kindLabel(card.kind)),
+          h(
+            "h2",
+            { className: "cb-note-title" },
+            h("button", {
+              type: "button",
+              className: "cb-note-open",
+              "aria-current": current ? "true" : void 0,
+              onClick: () => {
+                if (!current) openCard(card.id);
+              }
+            }, card.title)
+          ),
           h(DragHandle, { label: tr("moveCard").replace("{title}", card.title) })
         ),
-        h(
-          "h2",
-          { className: "cb-note-title" },
-          h("button", {
-            type: "button",
-            className: "cb-note-open",
-            "aria-current": current ? "true" : void 0,
-            onClick: () => {
-              if (!current) openCard(card.id);
-            }
-          }, card.title)
-        ),
-        card.body || card.blocks?.length ? h(NotePreview, { body: card.body, blocks: card.blocks, preview: true, localeKey }) : null,
+        !compact && (card.body || card.blocks?.length) ? h(NotePreview, { body: card.body, blocks: card.blocks, preview: true, localeKey }) : null,
         !compact && h(NoteStatusError, { card, error }),
+        compact && card.pendingAction ? h("span", { className: "cb-note-error" }, tr("syncPending")) : null,
         h(
           "div",
           { className: "cb-note-foot" },
+          h("span", { className: "cb-kind" }, kindLabel(card.kind)),
           h("time", { dateTime: card.updatedAt }, timeLabel),
           activeThreads > 0 ? h("span", { className: "cb-thread-count" }, tr("threadCount").replace("{n}", String(activeThreads))) : null,
           !compact && h(
             "div",
             { className: card.pendingAction || card.status === "archived" ? "cb-actions cb-actions-visible" : "cb-actions" },
             h(NoteStatusButton, { card, className: "cb-icon-btn", busy, hasThreads: threads.length > 0 })
-          ),
-          compact && card.pendingAction ? h("span", { className: "cb-note-error" }, tr("syncPending")) : null
+          )
         )
       );
     }
@@ -1679,6 +1684,7 @@ ${card.body}` : card.title,
       const archivedThreads = threads.filter((thread) => thread.archivedAt);
       const forkSource = s.discussMode === "fork" ? threads.find((thread) => thread.id === s.forkThreadId) : null;
       const forkSourceArchived = forkSource && (forkSource.archivedAt || s.archivedSessionIds?.has(forkSource.sessionId));
+      const discussionHint = forkSourceArchived ? tr("forkSourceArchived") : s.discussMode === "fork" ? tr("forkHint") : !card.projectPath && tr("discussHintUpgrade");
       return h(
         React.Fragment,
         null,
@@ -1700,13 +1706,13 @@ ${card.body}` : card.title,
             h(
               "div",
               { className: "cb-drawer-titles" },
+              h("h2", { className: "cb-drawer-title" }, card.title),
               h(
                 "div",
                 { className: "cb-drawer-meta" },
                 h("span", { className: "cb-kind" }, kindLabel(card.kind)),
                 h("time", { dateTime: card.updatedAt }, relTime(card.updatedAt))
-              ),
-              h("h2", { className: "cb-drawer-title" }, card.title)
+              )
             ),
             !inline && h("button", {
               ref: closeButton,
@@ -1721,12 +1727,12 @@ ${card.body}` : card.title,
             "div",
             { className: "cb-drawer-body" },
             s.drawerEditing && !readOnly ? h(DrawerEditor, { card }) : h(
-              React.Fragment,
-              null,
-              card.body || card.blocks?.length ? h(CardBody, { body: card.body, blocks: card.blocks }) : h("p", { className: "cb-drawer-text cb-muted" }, tr("noBody")),
+              "div",
+              { className: "cb-detail-note" },
+              (card.body || Boolean(card.blocks?.length)) && h(CardBody, { body: card.body, blocks: card.blocks }),
               h(
                 "div",
-                { className: "cb-drawer-actions" },
+                { className: "cb-drawer-actions cb-note-tools" },
                 h("button", { type: "button", className: "cb-btn", onClick: () => controller.openIdeaTree(card.id) }, tr("treeOpen")),
                 !readOnly && h("button", { type: "button", className: "cb-btn", onClick: () => beginDrawerEdit(card) }, tr("edit")),
                 h(NoteStatusButton, { card, className: "cb-btn", busy: s.busy || s.discussBusy, hasThreads: threads.length > 0 })
@@ -1734,34 +1740,29 @@ ${card.body}` : card.title,
             ),
             h(NoteStatusError, { card, error: s.noteErrors[card.id] }),
             card.pendingDiscussion && h(Recovery, { key: card.pendingDiscussion.operationId, card }),
-            h(
+            threads.length > 0 && h(
               "section",
-              null,
-              h("h3", { className: "cb-section-title" }, tr("project")),
-              card.projectPath ? h(
-                React.Fragment,
-                null,
-                h("div", { className: "cb-project-path", title: card.projectPath }, card.projectPath),
-                !readOnly && h(
-                  "div",
-                  { className: "cb-project-actions" },
-                  h("button", { type: "button", className: "cb-btn", onClick: () => void openProject(card) }, tr("openProject")),
-                  h("span", { className: "cb-muted cb-small" }, tr("projectHint"))
-                )
-              ) : h("p", { className: "cb-muted cb-small" }, tr("projectNotYet"))
-            ),
-            h(
-              "section",
-              null,
+              { className: "cb-detail-threads" },
               h("h3", { className: "cb-section-title" }, tr("discussions")),
-              threads.length === 0 ? h("p", { className: "cb-muted cb-small" }, tr(readOnly ? "noStoredThreads" : "noThreads")) : null,
               activeThreads.map((thread) => h(ThreadRow, { key: thread.id, thread, readOnly })),
               archivedThreads.length > 0 ? h("button", {
                 type: "button",
                 className: "cb-link",
+                "aria-expanded": s.showArchivedThreads,
                 onClick: () => set({ showArchivedThreads: !getSnapshot().showArchivedThreads })
               }, s.showArchivedThreads ? tr("hideArchived") : tr("showArchived").replace("{n}", String(archivedThreads.length))) : null,
               s.showArchivedThreads ? archivedThreads.map((thread) => h(ThreadRow, { key: thread.id, thread, archived: true, readOnly })) : null
+            ),
+            card.projectPath && h(
+              "div",
+              { className: "cb-project-actions" },
+              h(
+                "details",
+                { key: card.id, className: "cb-project-details" },
+                h("summary", null, tr("projectPath")),
+                h("div", { className: "cb-project-path" }, card.projectPath)
+              ),
+              !readOnly && h("button", { type: "button", className: "cb-link", onClick: () => void openProject(card) }, tr("openProject"))
             ),
             s.drawerError ? h("div", { className: "cb-drawer-error", role: "alert" }, s.drawerError) : null
           ),
@@ -1780,25 +1781,31 @@ ${card.body}` : card.title,
                 onClick: cancelFork
               }, "✕")
             ) : null,
-            h("textarea", {
-              className: "cb-textarea cb-drawer-input",
-              rows: 2,
-              value: s.discussDraft,
-              placeholder: tr("discussPlaceholder"),
-              "aria-label": tr("discussPlaceholder"),
-              onChange: (event) => set({ discussDraft: event.target.value }),
-              onKeyDown: (event) => {
-                if (event.nativeEvent?.isComposing) return;
-                if (event.key === "Enter" && !event.shiftKey) {
-                  event.preventDefault();
-                  if (!forkSourceArchived) void submitDiscussion();
+            h(
+              "label",
+              { className: "cb-discuss-field" },
+              h("span", { className: "cb-section-title" }, tr(forkSource ? "treeFirstMessage" : "discussLabel")),
+              h("textarea", {
+                className: "cb-textarea cb-drawer-input",
+                rows: 2,
+                value: s.discussDraft,
+                placeholder: tr("discussPlaceholder"),
+                title: tr("discussKeys"),
+                "aria-keyshortcuts": "Enter Shift+Enter",
+                onChange: (event) => set({ discussDraft: event.target.value }),
+                onKeyDown: (event) => {
+                  if (event.nativeEvent?.isComposing) return;
+                  if (event.key === "Enter" && !event.shiftKey) {
+                    event.preventDefault();
+                    if (!forkSourceArchived) void submitDiscussion();
+                  }
                 }
-              }
-            }),
+              })
+            ),
             h(
               "div",
               { className: "cb-drawer-foot-row" },
-              h("span", { className: "cb-muted cb-small" }, forkSourceArchived ? tr("forkSourceArchived") : s.discussMode === "fork" ? tr("forkHint") : card.projectPath ? tr("discussHintExisting") : tr("discussHintUpgrade")),
+              discussionHint && h("span", { className: "cb-muted cb-small" }, discussionHint),
               h("button", {
                 type: "button",
                 className: "cb-btn cb-btn-primary",
@@ -2073,7 +2080,7 @@ ${card.body}` : card.title,
       }
       let body;
       if (s.phase === "error" && s.cards.length === 0) {
-        body = h("div", { className: "cb-empty" }, tr("loadFailed"));
+        body = null;
       } else if ((s.phase === "loading" || s.phase === "idle") && s.cards.length === 0) {
         body = h("div", { className: "cb-empty" }, tr("loading"));
       } else if (tree) {
@@ -2156,7 +2163,11 @@ ${card.body}` : card.title,
             "div",
             { className: "cb-heading" },
             h("h1", { className: "cb-title" }, tr(inArchive ? "archiveBox" : tree ? "ideaTreeTab" : "title")),
-            !tree && listed.length > 0 && h("span", { className: "cb-count" }, tr("count").replace("{n}", String(listed.length)))
+            !tree && listed.length > 0 && h(
+              "span",
+              { className: "cb-count" },
+              query ? tr("matchedCount").replace("{n}", String(matches.length)).replace("{total}", String(listed.length)) : listed.length
+            )
           ),
           tree && root && h(
             "label",
@@ -2223,7 +2234,7 @@ ${card.body}` : card.title,
         ),
         h(
           "div",
-          { className: inArchive || tree ? "cb-toast-host" : "cb-dock" },
+          { className: inArchive || tree ? "cb-toast-host" : split ? "cb-dock cb-dock-split" : "cb-dock" },
           h(Toast),
           !inArchive && !tree && h(Composer)
         ),
@@ -2928,7 +2939,7 @@ ${card.body}` : card.title,
       confirmDismiss: "确认结束尝试",
       discussionRecovered: "会话已关联",
       panel: "白板",
-      title: "想法白板",
+      title: "便签",
       boardTab: "白板",
       ideaTreeTab: "想法树",
       tabViews: "工作台视图",
@@ -2998,7 +3009,7 @@ ${card.body}` : card.title,
       gridView: "网格",
       splitView: "并排",
       cards: "便签列表",
-      moveCard: "移动「{title}」：拖动或按方向键调整顺序，Home / End 移至首尾",
+      moveCard: "移动「{title}」。拖动或按方向键，Home / End 移至首尾。",
       archiveBox: "归档箱",
       archiveEmpty: "归档箱里还没有便签。",
       backToBoard: "返回白板",
@@ -3008,8 +3019,8 @@ ${card.body}` : card.title,
       syncPending: "会话同步尚未完成。",
       syncFailed: "部分会话未能同步，可重试。",
       sessionRunning: "会话还有工作在运行。等工作结束后重试。",
-      noStoredThreads: "暂无讨论。",
-      placeholder: "想到什么？贴一张…（Enter 贴上，Shift+Enter 换行）",
+      placeholder: "写一张便签…",
+      composerKeys: "Enter 贴上 · Shift+Enter 换行",
       search: "搜索便签",
       kindHint: "类型",
       "kind.idea": "想法",
@@ -3021,15 +3032,13 @@ ${card.body}` : card.title,
       clearSearch: "清除搜索",
       noMatch: "没有匹配的便签",
       loading: "正在读取白板…",
-      loadFailed: "白板数据没能加载。检查下面的错误，然后重试。",
       retry: "重试",
       edit: "编辑",
       tear: "撕掉",
       save: "保存",
       cancel: "取消",
       undo: "撤销",
-      count: "{n} 张便签",
-      countZero: "还没有便签",
+      matchedCount: "匹配 {n} / {total}",
       toastArchived: "便签已移入归档箱",
       toastRestored: "便签已贴回",
       errNetwork: "连不上宿主，请确认 DSH 还在运行",
@@ -3043,23 +3052,20 @@ ${card.body}` : card.title,
       hoursAgo: "{n} 小时前",
       daysAgo: "{n} 天前",
       close: "关闭",
-      noBody: "暂无正文",
-      project: "项目",
+      projectPath: "项目路径",
       openProject: "打开项目会话",
-      projectHint: "优先打开根会话",
-      projectNoSession: "这张卡还没有可打开的活动会话。可以开始新讨论，或先恢复已归档的讨论。",
-      projectNotYet: "还不是项目。第一次讨论会把这张便签升级成一个独立项目（建文件夹 + 工作区），会话由 DSH 管理。",
+      projectNoSession: "没有可打开的会话。请新建讨论或恢复已归档的会话。",
       discussions: "讨论",
-      noThreads: "还没有讨论。说说你想围绕这张便签聊什么。",
       showArchived: "显示已归档（{n}）",
       hideArchived: "收起已归档",
       archiveThread: "归档",
       archive: "归档",
       restore: "恢复",
       openDiscussion: "打开讨论",
-      discussPlaceholder: "新讨论：先说一句…（Enter 开始，Shift+Enter 换行）",
-      discussHintUpgrade: "第一次讨论会创建项目文件夹与工作区",
-      discussHintExisting: "会在 DSH 里打开新会话",
+      discussLabel: "新讨论",
+      discussPlaceholder: "想和 Agent 聊什么？",
+      discussKeys: "Enter 发送，Shift+Enter 换行",
+      discussHintUpgrade: "首次讨论会创建项目目录和工作区。",
       startDiscussion: "开始讨论",
       starting: "正在打开…",
       toastThreadArchived: "已归档一条讨论",
@@ -3086,7 +3092,7 @@ ${card.body}` : card.title,
       confirmDismiss: "Confirm end",
       discussionRecovered: "Session linked",
       panel: "Whiteboard",
-      title: "Idea whiteboard",
+      title: "Notes",
       boardTab: "Board",
       backToActiveCards: "Back to active cards",
       ideaTreeTab: "Idea tree",
@@ -3156,7 +3162,7 @@ ${card.body}` : card.title,
       gridView: "Grid",
       splitView: "Split",
       cards: "Note list",
-      moveCard: "Move “{title}” with drag or arrow keys. Home and End move to the first and last position.",
+      moveCard: "Move “{title}”. Drag or use arrow keys. Home / End moves to either end.",
       archiveBox: "Archive",
       archiveEmpty: "No archived notes yet.",
       backToBoard: "Back to board",
@@ -3166,8 +3172,8 @@ ${card.body}` : card.title,
       syncPending: "Session sync is incomplete.",
       syncFailed: "Some sessions could not be synced. You can retry.",
       sessionRunning: "This session still has work running. Retry when it finishes.",
-      noStoredThreads: "No discussions yet.",
-      placeholder: "Stick a note… (Enter to stick, Shift+Enter for a new line)",
+      placeholder: "Write a note…",
+      composerKeys: "Enter to stick · Shift+Enter for a new line",
       search: "Search notes",
       kindHint: "Kind",
       "kind.idea": "Idea",
@@ -3179,15 +3185,13 @@ ${card.body}` : card.title,
       clearSearch: "Clear search",
       noMatch: "No notes match",
       loading: "Loading the board…",
-      loadFailed: "The board could not be loaded. Check the error below, then retry.",
       retry: "Retry",
       edit: "Edit",
       tear: "Tear off",
       save: "Save",
       cancel: "Cancel",
       undo: "Undo",
-      count: "{n} notes",
-      countZero: "No notes yet",
+      matchedCount: "{n} of {total}",
       toastArchived: "Note moved to the archive",
       toastRestored: "Note stuck back",
       errNetwork: "Cannot reach the host; is DSH still running?",
@@ -3201,23 +3205,20 @@ ${card.body}` : card.title,
       hoursAgo: "{n} h ago",
       daysAgo: "{n} d ago",
       close: "Close",
-      noBody: "No body",
-      project: "Project",
+      projectPath: "Project path",
       openProject: "Open project session",
-      projectHint: "Opens the root session first",
-      projectNoSession: "This note has no active linked session. Start a discussion or restore an archived discussion.",
-      projectNotYet: "Not a project yet. The first discussion turns this note into its own project (folder + workspace); DSH manages the sessions.",
+      projectNoSession: "No active session. Start a discussion or restore an archived session.",
       discussions: "Discussions",
-      noThreads: "No discussions yet. Say what you want to explore around this note.",
       showArchived: "Show archived ({n})",
       hideArchived: "Hide archived",
       archiveThread: "Archive",
       archive: "Archive",
       restore: "Restore",
       openDiscussion: "Open discussion",
-      discussPlaceholder: "New discussion: say something… (Enter to start, Shift+Enter for a new line)",
-      discussHintUpgrade: "The first discussion creates the project folder and workspace",
-      discussHintExisting: "Opens a new session in DSH",
+      discussLabel: "New discussion",
+      discussPlaceholder: "What would you like to ask the agent?",
+      discussKeys: "Enter to send, Shift+Enter for a new line",
+      discussHintUpgrade: "Your first discussion creates a project folder and workspace.",
       startDiscussion: "Start discussion",
       starting: "Opening…",
       toastThreadArchived: "Discussion archived",
@@ -3256,7 +3257,7 @@ ${card.body}` : card.title,
   font: 14px/1.5 Roboto, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
 }
 .cb-glyph { flex: none; display: block; }
-.cb-root :where(button, select, a, input, textarea, [tabindex]):focus-visible {
+.cb-root :where(button, select, a, input, textarea, summary, [tabindex]):focus-visible {
   outline: 2px solid var(--cb-accent);
   outline-offset: 2px;
 }
@@ -3363,6 +3364,8 @@ ${card.body}` : card.title,
 .cb-view-btn { gap: 6px; min-height: 32px; padding: 5px 10px; font-size: 12px; }
 .cb-scroll { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 2px var(--cb-gutter) 16px; }
 .cb-dock { position: relative; flex: none; padding: 6px var(--cb-gutter) 14px; }
+.cb-dock-split .cb-composer:not(:focus-within):has(textarea:placeholder-shown) .cb-chips { display: none; }
+.cb-dock-split .cb-composer:not(:focus-within) .cb-textarea:placeholder-shown { height: 24px; min-height: 24px; }
 .cb-toast-host { position: relative; flex: none; }
 .cb-composer {
   box-sizing: border-box;
@@ -3390,7 +3393,11 @@ ${card.body}` : card.title,
 }
 .cb-textarea::placeholder, .cb-search::placeholder { color: var(--dsw-alias-label-secondary); opacity: 1; }
 .cb-chips { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
-.cb-hint { color: var(--dsw-alias-label-secondary); font-size: 12px; margin-inline-end: 2px; }
+.cb-composer-kinds { display: flex; flex-wrap: wrap; gap: 6px; }
+.cb-composer-keys { display: none; color: var(--dsw-alias-label-secondary); font-size: 12px; }
+@container cardbench (min-width: 600px) {
+  .cb-composer:focus-within .cb-composer-keys { display: inline; }
+}
 .cb-chip, .cb-btn {
   display: inline-flex;
   align-items: center;
@@ -3420,17 +3427,17 @@ ${card.body}` : card.title,
   display: flex;
   flex-direction: column;
   min-width: 0;
-  min-height: 154px;
+  min-height: 138px;
   box-sizing: border-box;
-  padding: 10px 14px 12px;
+  padding: 14px 16px 12px;
   border: 1px solid var(--dsw-alias-border-l1);
   border-radius: var(--cb-radius);
   background: var(--dsw-alias-bg-layer-1);
   cursor: pointer;
 }
 .cb-note:hover { border-color: var(--dsw-alias-border-l2); box-shadow: 0 2px 5px var(--dsw-alias-border-l1); }
-.cb-note-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; min-height: 22px; margin-bottom: 5px; }
-.cb-note-title { margin: 0 0 6px; font-size: 16px; font-weight: 600; line-height: 1.4; word-break: break-word; }
+.cb-note-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
+.cb-note-title { min-width: 0; margin: 0; font-size: 17px; font-weight: 600; line-height: 1.4; overflow-wrap: anywhere; }
 .cb-note-open { padding: 0; border: 0; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
 .cb-note-open:focus-visible { outline: 2px solid var(--dsw-alias-border-selected); }
 .cb-drag-handle {
@@ -3493,18 +3500,19 @@ ${card.body}` : card.title,
   white-space: pre-wrap;
   word-break: break-word;
   display: -webkit-box;
-  -webkit-line-clamp: 4;
+  -webkit-line-clamp: 3;
   -webkit-box-orient: vertical;
   overflow: hidden;
 }
 .cb-note-foot {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
+  gap: 4px 10px;
   margin-top: auto;
   padding-top: 12px;
   color: var(--dsw-alias-label-secondary);
-  font-size: 11px;
+  font-size: 12px;
 }
 .cb-kind {
   display: inline-flex;
@@ -3519,6 +3527,7 @@ ${card.body}` : card.title,
   font-weight: 500;
 }
 .cb-kind::before { content: ''; width: 6px; height: 6px; flex: none; border-radius: 50%; background: var(--cb-kind, var(--dsw-alias-brand-primary)); }
+.cb-note-foot .cb-kind { padding: 0; background: transparent; color: var(--dsw-alias-label-secondary); font-weight: 400; }
 .cb-actions { display: flex; gap: 2px; margin-left: auto; opacity: 0; transition: opacity 0.12s ease; }
 .cb-note:hover .cb-actions, .cb-note:focus-within .cb-actions, .cb-note:focus .cb-actions { opacity: 1; }
 .cb-actions-visible { opacity: 1; }
@@ -3640,28 +3649,34 @@ ${card.body}` : card.title,
   display: flex;
   align-items: flex-start;
   gap: 8px;
-  padding: 18px 20px 14px;
+  padding: 20px clamp(16px, 3cqw, 28px) 16px;
   border-bottom: 1px solid var(--dsw-alias-border-l1);
 }
 .cb-drawer-titles { flex: 1; min-width: 0; }
-.cb-drawer-title { margin: 4px 0 0; font-size: 21px; font-weight: 550; line-height: 1.35; word-break: break-word; }
-.cb-drawer-meta { display: flex; align-items: center; gap: 10px; color: var(--dsw-alias-label-secondary); font-size: 11px; }
+.cb-drawer-title { margin: 0; font-size: 24px; font-weight: 600; line-height: 1.3; overflow-wrap: anywhere; }
+.cb-drawer-meta { display: flex; align-items: center; gap: 10px; margin-top: 6px; color: var(--dsw-alias-label-secondary); font-size: 12px; }
 .cb-drawer-body {
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
-  gap: 18px;
-  padding: 16px 20px 20px;
+  gap: 20px;
+  padding: 18px clamp(16px, 3cqw, 28px) 20px;
 }
-.cb-drawer-text { margin: 0; white-space: pre-wrap; word-break: break-word; }
+.cb-drawer-text { margin: 0; line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere; }
 .cb-drawer-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.cb-detail-note { display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; gap: 10px; min-width: 0; }
+.cb-note-tools { gap: 4px; margin: 0; }
+.cb-note-tools .cb-btn { color: var(--dsw-alias-label-secondary); border-color: transparent; background: transparent; }
+.cb-note-tools .cb-btn:first-child { color: var(--cb-on-tonal); background: var(--cb-tonal); }
+.cb-note-tools .cb-btn:hover:enabled { color: var(--dsw-alias-label-primary); background: var(--dsw-alias-interactive-bg-hover); }
+.cb-detail-threads, .cb-drawer-body > .cb-project-actions { border-top: 1px solid var(--dsw-alias-border-l1); padding-top: 14px; }
 .cb-section-title {
   margin: 0 0 8px;
-  font-size: 13px;
+  font-size: 15px;
   font-weight: 600;
-  color: var(--dsw-alias-label-secondary);
+  color: var(--dsw-alias-label-primary);
 }
 .cb-project-path {
   padding: 6px 8px;
@@ -3675,7 +3690,10 @@ ${card.body}` : card.title,
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.cb-project-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
+.cb-project-actions { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px 12px; flex-wrap: wrap; }
+.cb-project-details { flex: 1 1 12em; min-width: 0; }
+.cb-project-details summary { width: fit-content; padding-block: 4px; color: var(--dsw-alias-label-secondary); font-size: 13px; cursor: pointer; }
+.cb-project-details[open] .cb-project-path { margin-top: 5px; white-space: normal; overflow-wrap: anywhere; }
 .cb-thread { display: flex; align-items: center; gap: 4px; border-bottom: 1px solid var(--dsw-alias-border-l1); }
 .cb-thread-open {
   flex: 1;
@@ -3707,7 +3725,7 @@ ${card.body}` : card.title,
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  color: var(--dsw-alias-label-secondary);
+  color: var(--dsw-alias-label-primary);
 }
 .cb-thread-time { flex: none; font-size: 11px; color: var(--dsw-alias-label-secondary); }
 .cb-thread-archived { opacity: 0.6; }
@@ -3724,10 +3742,20 @@ ${card.body}` : card.title,
 }
 .cb-drawer-foot {
   flex: none;
-  padding: 12px 20px 16px;
+  padding: 12px clamp(16px, 3cqw, 28px) 16px;
   border-top: 1px solid var(--dsw-alias-border-l1);
+  background: var(--cb-canvas);
 }
+.cb-drawer-foot .cb-drawer-input {
+  padding: 8px 12px;
+  background: var(--cb-surface);
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 10px;
+}
+.cb-discuss-field { display: block; }
+.cb-discuss-field > .cb-section-title { display: block; margin-bottom: 6px; }
 .cb-drawer-foot-row { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
+.cb-drawer-foot-row .cb-btn-primary { margin-inline-start: auto; }
 .cb-drawer-foot-row .cb-muted { flex: 1; min-width: 0; }
 .cb-drawer-error {
   margin-top: auto;
@@ -3785,17 +3813,16 @@ ${card.body}` : card.title,
   background: var(--dsw-alias-bg-layer-1);
   overflow: hidden;
 }
-.cb-detail .cb-drawer-head { padding: 14px 16px 12px; }
-.cb-detail .cb-drawer-title { font-size: 19px; }
+.cb-detail .cb-drawer-head { padding: 14px clamp(16px, 3cqw, 28px) 12px; }
+.cb-detail .cb-drawer-title { font-size: 22px; }
 .cb-detail .cb-drawer-body { gap: 16px; }
-.cb-detail .cb-drawer-foot { background: var(--dsw-alias-bg-base); }
 .cb-rail { grid-area: rail; min-height: 0; display: flex; flex-direction: column; gap: 7px; overflow-y: auto; }
 .cb-note-compact { flex: none; min-height: 0; padding: 7px 10px; }
 .cb-note-compact .cb-note-head { margin-bottom: 2px; }
-.cb-note-compact .cb-note-title { font-size: 13px; }
-.cb-note-compact .cb-note-body { -webkit-line-clamp: 1; font-size: 12px; }
+.cb-note-compact .cb-note-title { font-size: 14px; }
 .cb-note-compact .cb-note-foot { padding-top: 4px; }
 .cb-note[data-current="true"] { border-color: var(--dsw-alias-border-selected); background: var(--cb-tonal); }
+.cb-note-compact[data-current="true"] { border-inline-start: 3px solid var(--cb-accent); padding-inline-start: 8px; }
 @container cardbench (max-width: 660px) {
   .cb-head { padding: 12px var(--cb-gutter) 10px; }
   .cb-title { font-size: 21px; }
@@ -3804,7 +3831,7 @@ ${card.body}` : card.title,
   .cb-split { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(195px, 1fr); grid-template-areas: "rail" "detail"; gap: 8px; }
   .cb-rail { flex-direction: row; overflow-x: auto; overflow-y: hidden; }
   .cb-note-compact { width: clamp(128px, 38cqw, 180px); }
-  .cb-note-compact .cb-note-body, .cb-note-compact .cb-note-foot { display: none; }
+  .cb-note-compact .cb-note-foot { display: none; }
   .cb-note-compact .cb-note-open { overflow: hidden; max-width: 100%; text-overflow: ellipsis; white-space: nowrap; }
   .cb-detail .cb-drawer-head { padding: 8px 12px; }
   .cb-detail .cb-drawer-title { font-size: 16px; }
@@ -3834,7 +3861,7 @@ ${card.body}` : card.title,
 }
 @container cardbench (max-width: 400px) {
   .cb-tab, .cb-tool-btn { padding-inline: 10px; }
-  .cb-archive-link span, .cb-chips .cb-hint { display: none; }
+  .cb-archive-link span { display: none; }
   .cb-refresh, .cb-archive-link { padding-inline: 0; }
 }
 @media (pointer: coarse) {

@@ -200,6 +200,8 @@ export function createDetailView({ React, controller, tr, format, CardBody, note
     const archivedThreads = threads.filter((thread) => thread.archivedAt)
     const forkSource = s.discussMode === 'fork' ? threads.find(thread => thread.id === s.forkThreadId) : null
     const forkSourceArchived = forkSource && (forkSource.archivedAt || s.archivedSessionIds?.has(forkSource.sessionId))
+    const discussionHint = forkSourceArchived ? tr('forkSourceArchived') : s.discussMode === 'fork'
+      ? tr('forkHint') : !card.projectPath && tr('discussHintUpgrade')
 
     return h(React.Fragment, null,
       !inline && h('div', { className: 'cb-drawer-backdrop', onClick: closeDrawer }),
@@ -214,10 +216,10 @@ export function createDetailView({ React, controller, tr, format, CardBody, note
       },
         h('header', { className: 'cb-drawer-head' },
           h('div', { className: 'cb-drawer-titles' },
+            h('h2', { className: 'cb-drawer-title' }, card.title),
             h('div', { className: 'cb-drawer-meta' },
               h('span', { className: 'cb-kind' }, kindLabel(card.kind)),
-              h('time', { dateTime: card.updatedAt }, relTime(card.updatedAt))),
-            h('h2', { className: 'cb-drawer-title' }, card.title)),
+              h('time', { dateTime: card.updatedAt }, relTime(card.updatedAt)))),
           !inline && h('button', {
             ref: closeButton,
             type: 'button',
@@ -229,35 +231,22 @@ export function createDetailView({ React, controller, tr, format, CardBody, note
         h('div', { className: 'cb-drawer-body' },
           s.drawerEditing && !readOnly
             ? h(DrawerEditor, { card })
-            : h(React.Fragment, null,
-              card.body || card.blocks?.length
-                ? h(CardBody, { body: card.body, blocks: card.blocks })
-                : h('p', { className: 'cb-drawer-text cb-muted' }, tr('noBody')),
-              h('div', { className: 'cb-drawer-actions' },
+            : h('div', { className: 'cb-detail-note' },
+              (card.body || Boolean(card.blocks?.length)) && h(CardBody, { body: card.body, blocks: card.blocks }),
+              h('div', { className: 'cb-drawer-actions cb-note-tools' },
                 h('button', { type: 'button', className: 'cb-btn', onClick: () => controller.openIdeaTree(card.id) }, tr('treeOpen')),
                 !readOnly && h('button', { type: 'button', className: 'cb-btn', onClick: () => beginDrawerEdit(card) }, tr('edit')),
                 h(NoteStatusButton, { card, className: 'cb-btn', busy: s.busy || s.discussBusy, hasThreads: threads.length > 0 }))),
           h(NoteStatusError, { card, error: s.noteErrors[card.id] }),
           card.pendingDiscussion && h(Recovery, { key: card.pendingDiscussion.operationId, card }),
-          h('section', null,
-            h('h3', { className: 'cb-section-title' }, tr('project')),
-            card.projectPath
-              ? h(React.Fragment, null,
-                h('div', { className: 'cb-project-path', title: card.projectPath }, card.projectPath),
-                !readOnly && h('div', { className: 'cb-project-actions' },
-                  h('button', { type: 'button', className: 'cb-btn', onClick: () => void openProject(card) }, tr('openProject')),
-                  h('span', { className: 'cb-muted cb-small' }, tr('projectHint'))))
-              : h('p', { className: 'cb-muted cb-small' }, tr('projectNotYet'))),
-          h('section', null,
+          threads.length > 0 && h('section', { className: 'cb-detail-threads' },
             h('h3', { className: 'cb-section-title' }, tr('discussions')),
-            threads.length === 0
-              ? h('p', { className: 'cb-muted cb-small' }, tr(readOnly ? 'noStoredThreads' : 'noThreads'))
-              : null,
             activeThreads.map((thread) => h(ThreadRow, { key: thread.id, thread, readOnly })),
             archivedThreads.length > 0
               ? h('button', {
                 type: 'button',
                 className: 'cb-link',
+                'aria-expanded': s.showArchivedThreads,
                 onClick: () => set({ showArchivedThreads: !getSnapshot().showArchivedThreads }),
               }, s.showArchivedThreads
                 ? tr('hideArchived')
@@ -266,6 +255,11 @@ export function createDetailView({ React, controller, tr, format, CardBody, note
             s.showArchivedThreads
               ? archivedThreads.map((thread) => h(ThreadRow, { key: thread.id, thread, archived: true, readOnly }))
               : null),
+          card.projectPath && h('div', { className: 'cb-project-actions' },
+            h('details', { key: card.id, className: 'cb-project-details' },
+              h('summary', null, tr('projectPath')),
+              h('div', { className: 'cb-project-path' }, card.projectPath)),
+            !readOnly && h('button', { type: 'button', className: 'cb-link', onClick: () => void openProject(card) }, tr('openProject'))),
           s.drawerError ? h('div', { className: 'cb-drawer-error', role: 'alert' }, s.drawerError) : null),
         !readOnly && !card.pendingDiscussion && h('footer', { className: 'cb-drawer-foot' },
           s.discussMode === 'fork' && s.forkThreadId !== null
@@ -279,25 +273,26 @@ export function createDetailView({ React, controller, tr, format, CardBody, note
                 onClick: cancelFork,
               }, '✕'))
             : null,
-          h('textarea', {
-            className: 'cb-textarea cb-drawer-input',
-            rows: 2,
-            value: s.discussDraft,
-            placeholder: tr('discussPlaceholder'),
-            'aria-label': tr('discussPlaceholder'),
-            onChange: (event) => set({ discussDraft: event.target.value }),
-            onKeyDown: (event) => {
-              if (event.nativeEvent?.isComposing) return
-              if (event.key === 'Enter' && !event.shiftKey) {
-                event.preventDefault()
-                if (!forkSourceArchived) void submitDiscussion()
-              }
-            },
-          }),
+          h('label', { className: 'cb-discuss-field' },
+            h('span', { className: 'cb-section-title' }, tr(forkSource ? 'treeFirstMessage' : 'discussLabel')),
+            h('textarea', {
+              className: 'cb-textarea cb-drawer-input',
+              rows: 2,
+              value: s.discussDraft,
+              placeholder: tr('discussPlaceholder'),
+              title: tr('discussKeys'),
+              'aria-keyshortcuts': 'Enter Shift+Enter',
+              onChange: (event) => set({ discussDraft: event.target.value }),
+              onKeyDown: (event) => {
+                if (event.nativeEvent?.isComposing) return
+                if (event.key === 'Enter' && !event.shiftKey) {
+                  event.preventDefault()
+                  if (!forkSourceArchived) void submitDiscussion()
+                }
+              },
+            })),
           h('div', { className: 'cb-drawer-foot-row' },
-            h('span', { className: 'cb-muted cb-small' }, forkSourceArchived ? tr('forkSourceArchived') : s.discussMode === 'fork'
-              ? tr('forkHint')
-              : (card.projectPath ? tr('discussHintExisting') : tr('discussHintUpgrade'))),
+            discussionHint && h('span', { className: 'cb-muted cb-small' }, discussionHint),
             h('button', {
               type: 'button',
               className: 'cb-btn cb-btn-primary',
