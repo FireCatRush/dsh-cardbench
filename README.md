@@ -44,6 +44,8 @@ Cardbench 0.0.1 支持 DSH `>=0.2.2-rc.5 <0.3.0-0`。
 
 在「归档箱」点「恢复」会找回便签和随它归档的会话。此前单独归档的讨论仍保持归档。如果是在 DSH 侧栏归档的会话，可在对应节点点「恢复会话」。
 
+开发快照中，归档一张卡时仍可查看它的内容、编辑其他卡、贴新卡，以及连接其他卡上的节点。如果回执迟迟未到，白板会主动核对一次。在卡片详情或节点大纲点「再次核对」可重新读取进度。看到「宿主仍在处理」时可以先去做别的事。结果仍然不明或有步骤未完成时，界面会提供适用的重试操作。
+
 如果单个节点的操作中断，重新打开卡片详情或节点大纲，会看到「节点归档未完成」或「节点恢复未完成」。点「完成归档／完成恢复」继续，或点「撤销归档／撤销恢复」回到操作前的节点状态。如果侧栏先完成了同一会话的归档，恢复节点后仍可通过「恢复会话」单独找回它。
 
 ## 永久删除
@@ -78,7 +80,7 @@ dsh plugin --profile desktop remove dsh-cardbench
 
 </details>
 
-[本地开发指南](https://github.com/FireCatRush/dsh-cardbench/blob/v0.0.1/AGENTS.md)
+[开发快照变更日志](https://github.com/FireCatRush/dsh-cardbench/blob/86c9a8367b9a12ac7b079fbfe0418b1481ba78f6/CHANGELOG.md) · [本地开发指南](https://github.com/FireCatRush/dsh-cardbench/blob/86c9a8367b9a12ac7b079fbfe0418b1481ba78f6/AGENTS.md) · [架构与 UML](https://github.com/FireCatRush/dsh-cardbench/blob/86c9a8367b9a12ac7b079fbfe0418b1481ba78f6/docs/architecture.md)
 
 ## 许可
 
