@@ -15,6 +15,10 @@
 
 跨层改动可参考[架构地图](docs/architecture.md)。运行 `npm run architecture` 可生成当前源码的依赖图。
 
+## 文档写给谁
+
+README 帮用户安装和操作白板。接入指南写请求、响应和调用方需要处理的错误，架构文档和 UML 描述当前模块、数据归属与运行行为。CHANGELOG 按版本列出使用者能观察到的变化。需要随仓库保留的故障经过、根因与复验依据，按发生版本和症状记入[历史问题与排查记录](docs/maintenance/troubleshooting-history.md)。本机实验和交接日志按下方「本地开发记录」维护。
+
 ## 开发与验收
 
 - 从最新的 `main` 建主题分支。使用 Node.js 22 或更高版本，首次运行 `npm ci`。

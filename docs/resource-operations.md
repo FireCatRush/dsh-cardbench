@@ -1,30 +1,26 @@
 # 节点动作与资源生命周期
 
-## ADR · 按资源协调写入（2026-12-03）
+Cardbench 以卡为单位协调大多数写入。卡片 A 正在归档时，用户仍可阅读 A、编辑 B、贴新卡，或连接 B 与 C。要从 B 连接到 A，则要等 A 的归档结束。本页描述开发快照中的并发与恢复行为，供接入方设计操作入口和状态反馈。[HTTP 接口与版本范围](integrations.md)
 
-**问题。** 用户在 A 卡点归档，DSH 可能已经接纳请求，但浏览器一直收不到回执。原控制器按全板累计未完成的写入，导致 B 卡也不能编辑。即使用户刷新，磁盘上同一个 `pendingAction` 又可能表示两件事：Host 正在操作原生会话，或上次执行已经停止，留下了一步需要继续。
+## 节点身份与关联
 
-**决定。** 沿用节点身份、组件式数据和处理动作的服务。所属卡是大多数写操作的并发边界。浏览器为一次动作登记它要使用的全部资源，视图订阅相应资源。Host 继续按卡排队并检查修订号。涉及磁盘、原生会话的操作使用已有的持久化进度。网络回执的等待记录只存在于内存。这样可以从真实动作推导出哪些控件可用，无须给节点添加一个涵盖编辑、接线、归档和删除的总状态枚举。
-
-**权衡。** 单个节点的 `busy` 无法表达整卡归档和跨卡边，也无法应对多窗口。完整 ECS 的系统调度、逐帧查询和专用存储在当前请求驱动的插件里没有对应需求。按卡互斥会让同一棵树内两个子节点的写入等待彼此；若将来要并行，须同时拆分 Host 锁、根提升和会话归属的事务边界。[Host 写入队列](../src/host/board.js) · [浏览器资源登记](../src/client/operations.js)
-
-## UML 对象关系
-
-图中的类型描述职责和数据，JS 的实现使用普通记录、工厂函数和闭包。根节点沿用卡 ID，子节点沿用讨论记录 ID。有向边的两个端点都由卡 ID 和节点 ID 定位；父路径只负责确定大纲层次。
+每张卡本身就是一棵树的根，根的 `nodeId` 等于 `card.id`。根在建立讨论前通常没有独立的 `Thread` 记录。子节点使用 `thread.id`，以 `cardId` 标记所属卡。`parentThreadId` 表达大纲层级，`sessionId` 绑定原生讨论。两个节点之间还可建立有向边，同一对节点可以各自指向对方。
 
 ```mermaid
 classDiagram
     class Card {
         id
-        rev
         status
         pendingAction
+        rev
     }
     class Thread {
         id
         cardId
         parentThreadId
         sessionId
+        archivedAt
+        pendingAction
         rev
     }
     class Endpoint {
@@ -33,6 +29,7 @@ classDiagram
     }
     class DirectedEdge {
         id
+        deleted
         rev
     }
     class LocalOperation {
@@ -45,82 +42,82 @@ classDiagram
         nodeId
     }
     Card "1" *-- "0..*" Thread : contains
-    DirectedEdge --> "1" Endpoint : source
-    DirectedEdge --> "1" Endpoint : target
+    DirectedEdge --> "1" Endpoint : a / source
+    DirectedEdge --> "1" Endpoint : b / target
     LocalOperation --> "1..*" ResourceKey : reserves
-    HostArchiveActivity --> "1" Card : serializes on
+    HostArchiveActivity --> "1" Card : queues on
 ```
 
-| 操作 | 浏览器登记的资源 | 当 A 正在归档时 |
+## 动作占用的资源
+
+| 动作 | 面板登记的资源 | 接入方需要考虑的行为 |
 | --- | --- | --- |
-| 打开详情、切页、筛选、查看大纲 | 读操作 | 仍可读 A、B，状态显示在对应卡上 |
-| 从底部贴卡、管理分组 | 贴卡框、分组目录各自独立 | 可继续贴新卡和管理分组 |
-| 改名、保存正文、移动、开始讨论、归档节点、永久删除 | 目标所属卡 | A 的冲突写入等待，B 可继续 |
-| 建立、解除、撤销一条有向边 | 起点卡和终点卡，同卡只登记一次 | B → A 等待；B → C 可执行 |
-| 再次核对归档结果 | 指定目标的只读快照 | 可核对，不会重发归档 |
+| 阅读、搜索、筛选、切页 | 无写入占用 | 正在操作的卡仍可查看。 |
+| 贴卡、管理分组 | 贴卡框或分组目录 | 两个入口各自处理重复提交，均可与既有卡的归档并行。 |
+| 改名、保存正文、移动、开聊、处理节点或删除 | 目标所属卡 | 同卡写入由 Host 排队。同一棵树的不同子节点也共用这条队列。 |
+| 建立、解除或撤销有向边 | 起点卡与终点卡 | Host 按卡 ID 的固定顺序取锁。同卡两端只占用一张卡。 |
+| 核对归档或恢复结果 | 目标所属卡的核对入口 | 发起只读查询，同一面板在核对结束前只发出一次查询。 |
 
-Host 决定写入能否成立。分组有自己的修订号，跨卡关联按一致的顺序取得两端的锁。永久删除先展示计划，再校验确认令牌，独占会话与共享项目文件有各自的处理规则。[分组](../src/host/groups.js) · [关联](../src/host/canvas.js) · [永久删除](../src/host/node-delete.js)
+面板用本地记录避免用户重复发起冲突操作。其他窗口和插件仍可直接请求 Host，因此更新时应使用目标记录的修订号。例如，移动卡片检查 `position.rev`，修改正文检查 `card.rev`。永久删除使用预览返回的确认令牌。[修订号与删除接口](integrations.md)
 
-## UML 时序 · A 的归档回执丢失
+## 归档与恢复的可见状态
+
+| 从哪里读取 | 可观察到的事实 | 生命周期 |
+| --- | --- | --- |
+| 面板中的动作状态 | 当前请求正在等待回执或核对结果 | 属于当前客户端。离开面板仍可处理原请求，插件卸载时结束等待。 |
+| 快照的 `archiveOperations` | Host 已接纳该卡的归档或恢复，可能仍在排队 | 进入和离开均改变整板 ETag。请求结束时移除，Host 重启后活动列表为空。 |
+| 卡或节点的 `pendingAction` | 已记录待完成的归档或恢复方向 | 随白板数据保存，重启后仍可继续。执行中的请求也可能带此字段。 |
+| 卡的 `status`、节点的 `archivedAt` | 已保存的卡或节点状态 | 整卡、节点单独归档和 DSH 侧栏归档分别记录归属。恢复整卡时，先前单独归档的节点仍留在归档中。 |
+| `nativeArchiveStatus` | 本次查询所指节点绑定的原生会话是否仍存在、是否已归档 | 按节点重新查询。结果为 `null`、缺少该字段或读取失败时，保留待核对状态。 |
+| 快照的 `deletions` | 已确认、尚未完成的永久删除计划 | 重启后可按原目标、模式和令牌继续。 |
+
+### 核对一次归档请求
+
+下图以卡 A 绑定了讨论会话为例。等待 A 的同时，B 的更新可独立完成。
 
 ```mermaid
 sequenceDiagram
     actor U as 用户
-    participant C as 浏览器控制器
+    participant C as 客户端
     participant H as Cardbench Host
     participant S as 白板存储
     participant D as DSH 会话
     U->>C: 确认归档 A
     C->>H: archive(A, ifRev)
-    H->>H: 登记 A 的活动并进入卡队列
-    H->>S: 写入原生归档待办
-    H->>D: 归档绑定的会话
-    U->>C: 保存 B 的新标题
+    H->>H: 登记 A 的活动并按卡排队
+    H->>S: 保存归档方向
+    H->>D: 归档绑定会话
+    U->>C: 保存 B 的标题
     C->>H: update(B, ifRev)
-    H->>S: 在 B 的锁内保存
     H-->>C: 返回 B 的新修订
-    Note over C,H: A 的写回执等待超时，原生操作仍可继续
-    C->>H: 新的 GET，读取当前结果
-    alt Host 仍在执行
-        H-->>C: archiveOperations 包含 A
-        C-->>U: 显示宿主仍在处理
-    else 已停止且存在 pendingAction
-        H-->>C: 返回持久待办与当前修订
-        C-->>U: 提供恢复操作
+    Note over C,H: 等待 A 的回执到期，Host 可继续执行
+    C->>H: GET /api/cardbench/cards
+    alt 当前活动包含 A
+        H-->>C: A 已排队或仍在执行
+    else 已无活动且留有归档待办
+        H-->>C: pendingAction 与当前修订
     else 已写入目标状态
-        H-->>C: 返回归档后的 A
-        C-->>U: 将 A 显示在归档箱
-    else 证据不足或读取失败
-        C-->>U: 显示结果待核对
+        H-->>C: 已归档的 A
+    else 仍是原状态或读取失败
+        C-->>U: 显示待核对结果
     end
 ```
 
-浏览器最多等待写回执 15 秒。超时或回执无法验证时，单独发一次最多等待 6.5 秒的读取。「再次核对」也只读取数据。显式重试使用当前目标、绑定和修订，迟到的原回执不会结算第二次。DSH 即使找不到会话也可能确认已清除归档标记。单独恢复会话收到 HTTP 200 后，客户端仍要核对同一原生会话存在且已解除归档。[回执核对](../src/client/archive-request.js) · [读取接口](integrations.md)
-
-## 故障恢复与验收
-
-下面的状态属于一次浏览器动作。Host 与磁盘的进度由每次读取独立观察。
+开发快照中的面板最多等待写回执 15 秒。超时或收到不完整回执时，再发一次最多等待 6.5 秒的只读请求。用户点「再次核对」会重新读取。单独恢复原生会话时，即使写入返回 200，也要核对同一 `nodeId` 和 `sessionId` 的 `nativeArchiveStatus.archived` 已为 `false`。[原生状态查询](integrations.md)
 
 ```mermaid
 stateDiagram-v2
+    state "等待写回执" as Requesting
+    state "读取当前状态" as Confirming
+    state "待核对" as NeedsCheck
     [*] --> Requesting
-    Requesting --> [*]: 可验证的成功回执或明确拒绝
-    Requesting --> Confirming: 超时或回执不完整
-    Confirming --> [*]: 已确认结果
-    Confirming --> NeedsCheck: 仍在执行、留有待办或结果不明
-    NeedsCheck --> Confirming: 用户再次核对
-    NeedsCheck --> Requesting: 用户显式重试可重放的动作
-    NeedsCheck --> [*]: 刷新发现操作完成或目标移除
+    Requesting --> [*]: 已核实的结果或明确拒绝
+    Requesting --> Confirming: 等待到期、回执不完整或单独恢复会话
+    Confirming --> [*]: 已确认完成或目标已移除
+    Confirming --> NeedsCheck: 执行中、存在待办或结果未明
+    NeedsCheck --> Confirming: 再次核对
+    NeedsCheck --> Requesting: 显式重试
+    NeedsCheck --> [*]: 后续快照确认完成或移除
 ```
 
-| 可观察到的事实 | 用户能做什么 | 保存位置 |
-| --- | --- | --- |
-| 浏览器在等请求，或在读快照 | 继续阅读和处理独立资源 | 当前客户端，插件卸载时清理 |
-| Host 仍持有已排队或执行中的归档请求 | 等待或核对进度 | 当前 Host 实例，成功和失败都会清理 |
-| Host 已停止，卡或节点仍有待办 | 使用当前修订完成归档或恢复 | 白板磁盘；重启后可见 |
-| 原生会话由整卡、节点或侧栏单独归档 | 按记录的归属恢复；侧栏归档可显式恢复 | 白板归属记录和 DSH 原生登记 |
-| 删除已得到确认但未完成 | 按原计划继续删除，保留共享资源 | 已接纳的删除作业与收据 |
-
-从两个窗口复验：在 A 有绑定会话时提交归档，延迟其中一个窗口的写回执。在另一张卡保存标题并贴一张新卡，尝试 B → A 和 B → C，再核对 A 的原生归档。分别让写入成功、在原生操作中失败、丢失写回执，以及让核对的 GET 失败。最后重开 Host，检查持久待办和活动列表。
-
-这些时序的可重复契约已接入 `npm run check`。[Host 活动与冷启动](../scripts/check-archive-activity.mjs) · [回执与原生身份](../scripts/check-archive-requests.mjs) · [资源并发与快照乱序](../scripts/check-client-operations.mjs) · [代码评审流程](code-review.md)
+处理核对结果时，先查目标所属卡是否还有 `archiveOperations`。仍在执行时可稍后再读。若活动已结束且有 `pendingAction`，可以按当前修订完成待办。单节点还可撤销该节点的待办。读到原状态仍可能意味着原请求尚未到达，保留原目标供用户显式重试。若目标已改变所属卡、原生绑定或修订，应先展示当前状态与适用操作。[归档请求处理](../src/client/archive-request.js)

@@ -1,141 +1,95 @@
 # Cardbench 架构地图
 
-## 2026-12-03 架构评估 · 节点操作
+Cardbench 在 DSH 中提供白板。客户端绘制卡片、大纲和关系图，Host 保存白板数据并协调写入，DSH 管理工作区、原生会话及消息历史。[外部数据接入指南](integrations.md) · [节点操作的资源模型与 UML](resource-operations.md)
 
-从卡片详情跟踪到 HTTP、Host 队列、白板存储和原生会话，发现跨卡阻塞发生在浏览器的全局写入计数。Host 本来就能分别处理两张卡。另一个缺口是归档回执没有等待上限，单看磁盘也分不清正在执行和中断留下的待办。本次把动作落实到其影响的资源，并为归档增加独立核对路径。新字段只出现在读取响应里，沿用第 4 版磁盘格式。
-
-评审结论和权衡见[节点动作与资源生命周期](resource-operations.md)，内含类型关系、跨层时序、动作冲突表与故障验收。可见页面仍轮询全量白板，两个同卡节点写入仍共用一把 Host 卡锁。将来拆分这两处前，应分别测量快照体积和同卡排队时长。
-
-这次依赖检查从两个入口覆盖 61 个模块、148 条内部导入，跨层违规和循环组均为零。关系图借鉴了 ComfyUI 从起点拉线至终点的交互。在 Cardbench 中，箭头表达节点之间的关联，父子路径表达层级；连接本身不会启动 DSH 讨论。[ComfyUI 的连线说明](https://docs.comfy.org/basic-concepts/links) · [Cardbench 画布与关系](../src/host/canvas.js)
-
-## 浏览源码依赖
-
-在仓库根目录首次运行 `npm ci`，再运行 `npm run architecture`。用浏览器打开 `dist/architecture/index.html`，选择一个文件查看它直接导入了什么，以及改动它会影响哪些直接调用方。修改源码后重新运行命令即可更新地图。
-
-地图从客户端源码入口和 Host 入口读取 esbuild 的静态导入记录，包括参与构建的样式。DSH 通过 Cordis 注入的服务、浏览器发出的 HTTP 请求和 UI 事件需要结合下面的运行路径阅读。[esbuild 构建元数据](https://esbuild.github.io/api/#metafile)
-
-## 代码从哪里读
+## 模块与入口
 
 ```mermaid
 flowchart LR
-    Views["白板、详情、节点树"] --> UI["Client 控制器"]
-    UI -->|HTTP| Routes["Fetch 路由"]
-    Agent["Agent 工具"] --> Board["Host 的 board"]
-    Producer["其他 DSH 插件"] -->|cardbenchBlocks| Board
-    Routes --> Board
-    Board -->|卡片与绑定| Store["cards / threads"]
-    Board -->|分组、跨节点关联、自由画布坐标| BoardData["groups / edges / positions"]
-    Board -->|已确认的删除及重试记录| Deletion["deletions / retired"]
-    Board -->|开聊、归档、历史| Native["DSH 工作区与会话服务"]
-    UI -->|打开已绑定会话| Nav["DSH 会话界面"]
+    Views["白板、卡片详情、大纲、关系图"] --> Client["客户端控制器"]
+    Client -->|HTTP| Routes["Host 路由"]
+    Routes --> Board["board"]
+    Agent["DSH Agent 工具 cardbench"] --> Board
+    Producer["其他 Host 插件"] -->|cardbenchBlocks| Board
+    Board --> Domain["Cardbench 存储域"]
+    Board --> Native["DSH 工作区与会话服务"]
+    Client -->|打开已有会话| Nav["DSH 会话界面"]
 ```
 
-| 想追的问题 | 源码入口 | 边界 |
-| --- | --- | --- |
-| DSH 怎样装配白板？ | [客户端装配](../src/client/entry.js) · [Host 装配](../src/host/index.js) | DSH 为客户端提供 React、侧栏和面板。Host 打开一次存储域，让 HTTP、Agent 工具和其他插件共用一个 board 实例。 |
-| 卡片怎样读写？ | [客户端控制器](../src/client/controller.js) · [传输层](../src/client/transport.js) · [路由](../src/host/routes.js) · [board](../src/host/board.js) | 视图提交意图，Host 校验修订号。会话启动、节点和整卡归档等操作按卡排队。 |
-| 节点怎样关联会话？ | [树关系](../src/host/tree.js) · [会话编排](../src/host/discussions.js) · [分配和投递](../src/host/session-start.js) | 新增子节点时先保存草稿。首次开聊使用本卡工作区，从最近的已绑定祖先节点分叉。没有已绑定的祖先时创建新会话。 |
-| 外部数据怎样出现在白板？ | [Host 数据块](../src/host/blocks.js) · [客户端渲染器](../src/client/content.js) · [接入指南](integrations.md) | 生产者按固定块 ID 插入或替换快照。详情按类型与版本选渲染器，未知类型可查看原始数据。 |
-| 会话归档后谁负责恢复？ | [归档归属](../src/host/archive.js) · [节点状态](../src/shared/thread-status.js) | DSH 保存原生归档状态。Host 将本次调用与 DSH 实际写入后发出的事件关联，收到匹配事件后才记录整卡或节点的归属。缺少回执时保留原生归档，用户可以在节点上显式恢复会话。 |
+| 入口 | 职责 |
+| --- | --- |
+| [客户端装配](../src/client/entry.js) · [页面](../src/client/views/page.js) | DSH 提供 React、侧栏和主面板。客户端组装视图、控制器与数据块渲染器。安装包的客户端入口由 `entry.js` 构建。 |
+| [控制器](../src/client/controller.js) · [传输层](../src/client/transport.js) | 视图通过控制器提交操作。控制器维护面板状态，通过 HTTP 读取白板、提交写入和启动讨论。 |
+| [Host 装配](../src/host/index.js) · [board](../src/host/board.js) · [Agent 工具](../src/host/agent.js) | Cordis 打开一次存储域。HTTP 路由、可选的 Agent 工具和插件服务共用同一 board 实例及其写入队列。 |
+| [HTTP 路由](../src/host/routes.js) · [共享协议](../src/shared/protocol.js) | `cards` 读取完整快照，`latest-turn` 按卡和节点读取最近一轮问答，`dispatch` 处理白板操作，`discuss` 编排讨论。 |
+| [Host 数据块服务](../src/host/blocks.js) · [客户端渲染器](../src/client/content.js) | 其他插件可通过 `cardbenchBlocks` 插入或替换数据块，通过 `cardbenchRenderers` 按类型和版本注册视图。没有匹配的渲染器时，详情展示原始数据。 |
 
-## 白板上的分组、位置和关联
+在仓库根目录运行 `npm ci` 和 `npm run architecture`，打开生成的 `dist/architecture/index.html` 可查看一个文件直接导入了哪些模块，以及哪些模块直接导入它。图谱从客户端和 Host 两个入口追踪静态导入，上图另标出了运行时的 HTTP 和 DSH 服务调用。[依赖图生成器](../scripts/architecture.mjs)
 
-- [分组目录](../src/host/groups.js)维护名称、稳定 ID 及删除标记。[分组解析](../src/shared/groups.js)供筛选、卡面、详情及关系图共同使用，旧卡可直接按已有 kind 查找默认分组。
-- [画布存储](../src/host/canvas.js)按卡保存位置，按起点、终点的顺序标识有向边。归档和关系写入共用卡锁，跨卡写入按稳定次序取锁。每个方向独立保存修订号，客户端用本次解除的回执撤销同一方向。
-- [自由画布](../src/client/views/free-canvas.js)将指针坐标换算到白板坐标。[关系图投影](../src/client/network-model.js)从现有树计算可见端口、折叠代理和连线。关系图的卡框位置、折叠状态是浏览器显示偏好，自由画布的位置由 Host 持久化。
+## 持久化与数据归属
+
+白板数据保存在 DSH 的 `cardbench` 存储域，默认目录为 `$DSH_HOME/storages/cardbench/`。外部插件通过服务或 HTTP 修改记录，由 Host 执行修订检查和跨表更新。[存储域定义](../src/host/records.js) · [接入指南](integrations.md)
+
+| 表 | 保存的内容 |
+| --- | --- |
+| `cards` | 根节点标题、正文、分组、数据块、项目路径、整卡归档状态及开聊进度。 |
+| `threads` | 卡内节点的标题、父节点、可选的原生会话绑定，以及节点的归档状态和归属。卡根也可以有一条同 ID 记录。 |
+| `groups` | 分组名称、稳定 ID、修订号和删除标记。卡片以 `groupId` 引用分组，改名可立即反映在活动卡和归档卡上。未设置该字段的卡按 `kind` 解析，显式置空或引用已删除分组的卡显示为未分组。 |
+| `positions` · `edges` | 分别保存自由画布上卡片的位置与层叠顺序，以及关系图的有向边。位置和边各自维护修订号，解除的边保留删除标记。 |
+| `deletions` · `retired` | 前者保存已确认且尚未完成的永久删除计划，后者保存身份及操作收据的摘要，供重复请求核对。 |
+
+首次开聊时，Host 创建或复用项目目录并向 DSH 登记工作区。默认目录为 `$DSH_HOME/cardbench/projects/<卡片ID>/`，同卡各分支共享项目文件。原生会话历史由 DSH 保存在 `$DSH_HOME/sessions/`，节点的最近一轮问答按需从原生事件读取。[工作区登记](../src/host/discussions.js) · [问答读取](../src/host/turn-history.js)
+
+## 卡片、节点与关联
+
+每张卡是一棵树，根节点的 `nodeId` 等于 `card.id`。子节点的 `thread.id` 是稳定身份，`cardId` 指明所属卡，`parentThreadId` 决定大纲层级，`sessionId` 绑定 DSH 讨论。大纲、关系图和删除预览使用共享树模型，从父子关系生成路径和后代集合。[节点树](../src/shared/node-tree.js)
+
+关联的两个端点都使用 `{cardId, nodeId}`，可以指向卡根或子节点。`a` 是起点，`b` 是终点。反向连接有独立的身份和修订号。连线允许跨卡、成环，添加连线保持原有父子层级和讨论绑定。折叠节点时，关系图将隐藏端点映射到可见祖先。两端落在同一折叠节点的关联汇入该节点的计数和列表，持久记录仍指向原端点。[画布写入](../src/host/canvas.js) · [关系图投影](../src/client/network-model.js)
+
+自由画布上的卡片位置在所有窗口间共享。关系图中卡框的位置与折叠状态、网格或并排视图的卡片排列属于浏览器显示偏好。[自由画布](../src/client/views/free-canvas.js) · [关系图视图](../src/client/views/network.js) · [卡片排列](../src/client/arrangement.js)
 
 ## 从节点进入讨论
 
-下面是从代码追踪的正常交互路径。为便于看清归属，图中省略了故障恢复分支。分配原生 ID、保存绑定和首句入队跨越两个存储系统，Host 会把中间进度写入卡片，重试时沿用已知 ID。[恢复日志](../src/host/discussion-journal.js)
+新增节点时，Host 先保存草稿。首次从节点开聊时，Host 沿父链寻找最近的已绑定祖先作为分叉来源，找不到时创建新会话。开始讨论和继续已有讨论走以下两条路径。[讨论编排](../src/host/discussions.js) · [原生会话启动](../src/host/session-start.js)
 
 ```mermaid
 sequenceDiagram
     actor U as 用户
-    participant V as 节点树与控制器
+    participant C as 客户端
     participant H as Cardbench Host
-    participant B as cards 与 threads
-    participant D as DSH 工作区与会话
-    U->>V: 点击活动节点
-    alt 已绑定活动会话，点继续讨论
-        V->>D: uiWorkspace.openSession(sessionId)
-    else 未绑定，点开始讨论，输入首句并发送
-        V->>H: POST /api/cardbench/discuss
-        H->>B: 读取卡片与祖先节点
-        H->>D: 登记或复用本卡工作区
-        H->>B: 保存开聊意图
-        H->>D: create 或 fork 最近已绑定的祖先
-        D-->>H: 原生 sessionId
-        H->>B: 记录分配结果并绑定节点
-        H->>D: 使用持久化的 requestId 投递首句
-        H->>B: 确认持久化后清除开聊意图
-        H-->>V: 卡片、节点、sessionId
-        V->>D: 用户仍在当前节点时打开会话
+    participant B as 白板存储
+    participant D as DSH
+    U->>C: 从活动节点进入讨论
+    alt 已绑定活动会话
+        C->>D: 打开已有 sessionId
+    else 发送首句
+        C->>H: POST /api/cardbench/discuss
+        H->>D: 创建或复用卡片工作区
+        H->>B: 保存开聊意图及首句请求 ID
+        H->>D: 创建会话或从祖先会话分叉
+        D-->>H: sessionId
+        H->>B: 保存分配结果和节点绑定
+        H->>D: 用原请求 ID 将首句入队
+        D-->>H: 已接纳首句
+        H->>B: 核实持久化后清除开聊意图
+        H-->>C: 返回卡片、节点和 sessionId
     end
 ```
 
-## 数据实际落在哪里
+会话分配、绑定和发送首句横跨两套存储。Host 将进度保存在卡片的 `pendingDiscussion` 中。恢复时沿用已知的会话与请求 ID。公开响应提供面板恢复操作所需的信息，完整首句和内部日志字段保存在 Host。[开聊记录的存储与公开视图](../src/host/discussion-journal.js)
 
-卡片的 ID 同时是根节点 ID。共享树用父节点 ID 构建包含深度、直接父项、子项和可选讨论绑定的模型，旧讨论也能通过父会话 ID 找到层级。白板投影根节点，大纲和关系图消费同一棵树。标题、层级变化后可以重新生成路径，无需改写依赖路径字符串的索引。[节点模型](../src/shared/node-tree.js)
+## 写入、归档与永久删除
 
-永久删除先按当前树生成预览，确认令牌绑定目标、范围和受影响记录。执行记录保存在 `deletions` 表，允许在磁盘删除中断后继续。升级到第 4 版时，未完成的删除记录会随旧连线一起转换，继续沿用原确认令牌。成功后删除执行记录，仅留不可逆摘要作为过期请求的防重放凭据。晋升成卡的节点保留原项目路径及其 manifest 所属 ID。删除会话时根据 DSH 返回的持久标识、项目位置和独占写锁核实 JSONL 文件，并清理相应会话登记。[有向连线迁移](../src/host/directed-edges.js) · [删除计划](../src/host/node-delete-plan.js) · [执行与重试](../src/host/node-delete.js) · [原生会话清理](../src/host/session-delete.js)
+### 并发写入
 
-| 数据 | 归属与位置 |
-| --- | --- |
-| 卡片正文、附加数据块、归档归属、开聊恢复进度 | Cardbench 的 `cards` 表，位于 `$DSH_HOME/storages/cardbench/`。 |
-| 节点之间的父子关系、草稿、原生会话绑定、节点归档进度 | 同一存储域的 `threads` 表。`parentThreadId` 和 `sessionId` 分别指向逻辑父节点和原生会话。绑定节点的 `pendingAction` 在原生操作前持久化，完成本地状态更新时清除。旧行中仅有 `nativeArchivedAt` 时也能继续或撤销归档。 |
-| 项目文件 | 默认在首次开聊时创建 `$DSH_HOME/cardbench/projects/<卡片ID>/`。同卡的多个分支共享该目录。DSH 负责工作区登记。 |
-| 消息和原生会话事件 | DSH 管理 `$DSH_HOME/sessions/`。白板通过宿主读取最近一轮问答。[历史读取](../src/host/turn-history.js) |
-| 网格或并排、卡片顺序、分隔条宽度 | 当前浏览器的 `localStorage`。标签页内的导航、节点选择及详情开聊重试信息使用 `sessionStorage`。 |
+Host 按所属卡串行处理修改节点、讨论和归档等操作。跨卡连线按固定次序取得两张卡的锁。更新正文使用 `card.rev`，移动卡片使用 `position.rev`。客户端另行登记当前动作占用的资源，用户等待一张卡的回执时仍可操作其他卡。可见白板用 ETag 检查变更，收到新快照时更新界面。[Host 队列](../src/host/board.js) · [面板资源](../src/client/operations.js) · [白板刷新](../src/client/board-refresh.js)
 
-## 功能分支架构评审 · 2026-12-03
+### 归档与恢复
 
-白板、大纲与关系图通过共享节点树取得父子层级。普通连线另有起点、终点和修订号，因此跨卡连接与成环都能复用现有节点身份。Host 负责校验端点、串行写入以及中断恢复，视图负责选择端口、命中、焦点和反馈。运行时依赖检查覆盖 58 个模块、141 条内部导入，未发现跨层违规或循环组。[共享节点树](../src/shared/node-tree.js) · [画布操作](../src/host/canvas.js) · [依赖检查](../scripts/architecture.mjs)
+整卡或单个节点都可以归档。Host 根据本次原生调用触发的 DSH 事件记录会话归档归属，恢复时仅自动恢复相应归属的会话。快照的 `archiveOperations` 表示当前 Host 已接纳、仍在排队或执行的归档和恢复操作，卡或节点的 `pendingAction` 则随数据持久化。面板丢失回执时先读取状态，再决定是否提示用户继续。单独恢复原生会话时还要按绑定查询 `nativeArchiveStatus`。[归档实现](../src/host/archive.js) · [资源模型与归档时序图](resource-operations.md)
 
-评审沿两个窗口交错提交、回执丢失和永久删除后的冷启动复验了写入契约。同一贴卡请求可以安全重试，显式重贴可创建另一张卡。节点改名保存开始编辑时的修订号。迟到的回执不会用过期缓存遮住远端删除。讨论的待恢复记录在首句送达或明确结束后清理，删除收据按原卡和操作识别重放。[贴卡重试](../scripts/check-card-create.mjs) · [快照竞态](../scripts/check-board-reads.mjs) · [讨论恢复](../scripts/check-discussion-replay.mjs) · [磁盘删除回归](../scripts/check-node-delete.mjs)
+### 永久删除
 
-当前可见白板按 ETag 刷新，数据发生变化后读取完整快照。这个成本随卡片正文、块和边的总量增长。下方基线记录了大数据块的响应体积，后续若加入高频数据源，可据实测负载评估按卡读取。当前版本的原生会话清理依赖 DSH JSONL 后端提供的身份、版本和写锁。[读路由](../src/host/routes.js) · [原生存储适配](../src/host/session-delete.js)
+Host 根据当前节点、关联及会话生成预览，确认令牌与预览范围绑定。单删非根节点会将直接子节点移到原父节点下。单删根节点会把直接子节点提升为独立卡片，保留其项目路径、会话绑定和保留下来的节点之间的有向关联。删除整棵子树则包括全部后代。
 
-首句恢复以 DSH 持久接纳的请求 ID 为准。隔离实测中，rc.5 在首句入队、开始处理后被强制终止时，会把该轮记为中断。重启后重试可找回同一会话并识别原请求，用户可打开原会话查看处理进度。自动补发可能重复投递。[开聊执行器](../src/host/session-start.js)
-
-## 0.0.1 发布基线评审 · 2026-12-02
-
-基线为 `2df73dc`。复查了 Host、客户端、共享协议、HTTP 与 Agent 入口、生产者服务、构建和安装包；节点网络另用设计草图实测。从两个产品入口可达 38 个模块、81 条内部依赖，0 个循环组。现有静态分层足以支撑新增功能。优先修正节点身份和写入契约，再把关系图接入持久化。
-
-| 优先级 | 触发条件与观察结果 | 建议的修复及验收 |
-| --- | --- | --- |
-| **P1 · Windows 重开丢失节点** | 在大小写不敏感卷上，用外部调用分别以 `Trial-A` 和 `trial-a` 创建节点。Host 两次都接受，rc.5 JSON 存储只有一个文件。关闭并重开域后，只能读到第二个节点。[节点查重与落盘](../src/host/tree.js) · [合法 ID](../src/host/records.js) | 以跨文件系统一致的规范键查重并串行化新节点写入，保留已有 ID 的读取和引用。并发提交两种拼法后关闭、重开，再查节点及其关系。 |
-| **P2 · 讨论改名覆盖并发写入** | A、B 从同一版本开始改名，B 保存，A 轮询后保存。A 发送刷新后的修订号，两次写入均成功，B 的名称被覆盖。[改名控制器](../src/client/controller.js) | 复用详情编辑的草稿基准修订。冲突时显示当前版本，保留 A 的草稿，把重试留给 A 决定。 |
-| **P2 · 贴卡重试产生副本** | Host 已创建便签，客户端丢失成功回执。用户重试保留下来的草稿，数据库里出现两个卡 ID。[快速贴卡](../src/client/controller.js) · [创建记录](../src/host/records.js) | 同一贴卡意图跨重试使用同一操作 ID。验证回执丢失及同时重放只创建一张；主动将相同文字再贴一次仍创建新卡。 |
-| **P2 · 挂接未完成却结束恢复** | DSH 已分配会话，工作区挂接仍待完成。在保存了 `needsAttachment` 的绑定阶段选择结束尝试，节点绑定保留，工作区成员为空，恢复记录被清除。用相同初始条件选择继续则能挂接。[恢复阶段](../src/host/session-start.js) | 对已知会话补挂或保留可恢复的挂接意图。用两种恢复操作分别核对成员、节点绑定和首句投递次数。 |
-| **P2 · 归档后普通讨论仍可改名** | B 归档整卡，A 随后保存普通讨论的改名。该讨论自身的修订号仍有效，本地记录与 DSH 会话名都会改变。[Host 改名](../src/host/board.js) | 对普通讨论也检查所属卡是否可写。测试归档中和已归档两态，核对修订号和原生改名调用次数。 |
-| **P2 · 白板快捷键截走宿主焦点** | 白板挂载时，在面板外的输入框按 Esc，焦点回到页面主体；在宿主导航按钮上按 N 或 /，焦点进入白板。生产构建的 Chromium 夹具复现。[快捷键监听](../src/client/views/page.js) | 将监听范围限定在当前面板；分别聚焦宿主输入、白板和弹层，验证各自处理对应的快捷键。 |
-
-前一轮的标题编辑冲突已经修复。其余三项复核仍可观察到：首句被拒后同操作重放返回 200，恢复记录仍为 rejected；快速贴卡静默截短超长内容；整卡归档后 HTTP 更新正文仍返回 200。下节保留原始场景与修复建议。归档正文和归档讨论改名应共用同一条可写判断。
-
-### 节点网络的复用边界
-
-开发快照已修复上述 Windows 节点 ID 冲突、归档写保护和宿主快捷键焦点问题。分组及画布的回归覆盖重复请求、过期撤销、存储恢复和旧卡映射。[分组检查](../scripts/check-groups.mjs) · [画布与双窗口检查](../scripts/check-canvas.mjs)
-
-- **Host 持有关系。** `createBoard` 用两个有序端点标识关系，同方向的创建与解除分别幂等，反向连线有自己的记录。树允许没有会话的根，关联网络允许成环。会话分叉和归档归属继续沿原有卡和父节点处理。
-- **客户端持有手势。** 将点击端口、拖线、右键和键盘操作归并为选起点、提交、取消、解除和撤销。视图负责命中与反馈，持久层只接收确认后的操作。折叠代理是显示状态，解除或撤销都按真实端点操作。沿用拖动模块的指针捕获、取消清理和逐帧预览经验。[拖动实现](../src/client/card-drag.js)
-- **先测画布成本，再扩大刷新范围。** 100 张卡各带 2048 个数值，只更新一个值就会使整板 GET 返回 970165 字节。Chrome 中对独立关系图草图进行三次热重建，10 卡 / 20 边、30 卡 / 60 边、60 卡 / 120 边的中位同步耗时分别约为 2、7、22 ms。这是样例的 DOM 重建和布线耗时。生产实现应复用已测量的端口位置，以指针帧更新受影响的邻边，在目标 DSH 面板另测持续拖动帧耗时。
-
-**验收范围。** Windows 大小写问题用实际 rc.5 JSON 域重开验证；并发、丢回执和挂接恢复使用实际 Board 或控制器与可控服务验证；宿主焦点使用生产客户端和浏览器夹具验证。构建产物可复现，正式包清单为 22 个文件。完整打包安装和真实会话端到端流程沿用发布记录。评审操作及批准标准见[代码评审指南](code-review.md)。
-
-## 较早提交的架构评审 · 2026-12-02
-
-评审基线为 `6e16de8`。从两个入口可达 38 个源码及样式文件（Client 23、Host 13、shared 2），有 79 条去重的内部导入边，循环组为 0。跨层导入全部指向 shared。这个结构适合继续按业务职责拆分；当前更值得先修的是跨窗口和跨存储的状态一致性。
-
-基线评审发现的编辑冲突已修复。详情编辑器记录打开时的修订号，仅提交用户改过的字段。遇到冲突时保留草稿，用户可以取消或按最新修订号重试。双窗口改标题和正文，以及外部数据块更新，均已覆盖。[保存草稿](../src/client/controller.js)
-
-其余三项为 P2，表示特定输入、重试或入口会偏离界面承诺。
-
-| 优先级 | 怎样触发，实际结果 | 建议与验收条件 |
-| --- | --- | --- |
-| P2 · 开聊回执 | 会话已绑定，首句被 DSH 拒收，第一次错误回执又丢失。同一 `operationId` 重试时返回已有会话 ID，日志却仍处于 `rejected`。客户端据成功响应清除草稿。[请求重放](../src/host/discussions.js) · [投递阶段](../src/host/session-start.js) | 重放时先判断同一个操作是否还有未完成日志。保留显式恢复入口，验证原会话 ID 不变且首句最终只被接纳一次。 |
-| P2 · 快速贴卡 | 白板底部的快速输入框接受超长内容。粘贴 201 个 ASCII 字符的标题和 4003 个字符的正文，提交时分别截到 200 和 4000，成功后清空草稿。详情页的独立编辑框已限制输入长度。[快速贴卡](../src/client/controller.js) · [详情编辑](../src/client/views/detail.js) · [协议上限](../src/shared/protocol.js) | 在快速贴卡提交前指出超限的字段，保留全文供用户缩短。验证标题、正文以及含 emoji 的边界输入。 |
-| P2 · 归档可写 | UI 将归档卡显示为只读，数据块写入也检查归档状态；HTTP 或 Agent 更新正文时只要带上最新修订号，Host 仍接受修改。[卡片写入](../src/host/board.js) · [数据块写入](../src/host/blocks.js) | 在 Host 的正文更新回调中统一应用可写条件。验证已归档及归档进行中的卡片，失败时保留原文和修订号。 |
-
-**接入实时曲线前要看刷新粒度。** 通过实际的卡片读路由运行内存实验，100 张卡各放 2048 个数值。数据未变时带 ETag 返回 304；替换一张卡的一个读数后，下次读取返回全部 100 张卡，未压缩 JSON 响应为 970165 字节。这测量的是响应体积。桌面渲染耗时和网络传输耗时需要另行测量。接入高频数据时可先给可见卡片单独刷新数据块，保留整板读取作为首次加载和恢复路径。[路由与 ETag](../src/host/routes.js) · [快照](../src/host/board.js) · [客户端刷新](../src/client/board-refresh.js)
-
-**重构顺序。** 下一步为开聊重放的失败路径补充回归测试。会话分叉和归档继续共用 Host 的每卡操作队列，拆模块时保留这条并发边界。外部展示沿用已有的块生产者与渲染器接口。
+执行时先核验并删除目标独占的原生会话，再应用白板记录变更。共享会话和项目文件保留。已确认的未完成计划可凭原令牌继续，影响范围改变时需要重新预览。[删除计划](../src/host/node-delete-plan.js) · [执行与收据](../src/host/node-delete.js) · [原生会话删除](../src/host/session-delete.js)
