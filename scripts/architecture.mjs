@@ -48,10 +48,28 @@ for (const [path, reachable] of reach) {
   cycles.push(group)
 }
 const graph = { entries, modules, cycles }
-const template = await readFile(new URL('./architecture.html', import.meta.url), 'utf8')
-const output = join(root, 'dist', 'architecture')
-await mkdir(output, { recursive: true })
-const html = template.replace('<!-- GRAPH_DATA -->', () => JSON.stringify(graph).replace(/</g, '\\u003c'))
-await writeFile(join(output, 'index.html'), html)
 const edges = modules.reduce((total, module) => total + module.dependencies.length, 0)
-console.log(`${modules.length} modules, ${edges} internal edges, ${cycles.length} cyclic groups\n${join(output, 'index.html')}`)
+console.log(`${modules.length} modules, ${edges} internal edges, ${cycles.length} cyclic groups`)
+
+if (process.argv.includes('--check')) {
+  // Host and Client have different runtimes. Their common contracts live in shared.
+  const allowedImports = { host: ['host', 'shared'], client: ['client', 'shared'], shared: ['shared'] }
+  for (const module of modules) {
+    for (const dependency of module.dependencies) {
+      const target = byPath.get(dependency)
+      if (Object.hasOwn(allowedImports, module.layer) && Object.hasOwn(allowedImports, target.layer) &&
+          !allowedImports[module.layer].includes(target.layer)) {
+        console.error(`Forbidden runtime import: ${module.path} -> ${dependency}`)
+        process.exitCode = 1
+      }
+    }
+  }
+  for (const cycle of cycles) console.log(`Review import cycle: ${cycle.join(', ')}`)
+} else {
+  const template = await readFile(new URL('./architecture.html', import.meta.url), 'utf8')
+  const output = join(root, 'dist', 'architecture')
+  await mkdir(output, { recursive: true })
+  const html = template.replace('<!-- GRAPH_DATA -->', () => JSON.stringify(graph).replace(/</g, '\\u003c'))
+  await writeFile(join(output, 'index.html'), html)
+  console.log(join(output, 'index.html'))
+}

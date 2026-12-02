@@ -19,6 +19,8 @@ jobs:
       - run: npm run build
       - run: git diff --exit-code -- src/client/client.js
       - run: npm run check
+      - name: Check Host, Client and shared import boundaries
+        run: npm run architecture -- --check
       - name: Load the packed plugin without development dependencies
         run: |
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
