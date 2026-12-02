@@ -1,10 +1,10 @@
-export function createNoteViews({ React, controller, tr, format, CardBody, DragHandle }) {
+export function createNoteViews({ React, controller, tr, format, CardBody, DragHandle, GroupPicker }) {
   const h = React.createElement
   const {
     set, useStore, splitNote, createNote, openCard,
-    changeNoteStatus, elements, KIND_ORDER,
+    changeNoteStatus, elements,
   } = controller
-  const { kindLabel, kindColor } = format
+  const { kindColor } = format
   const NotePreview = React.memo(CardBody)
 
   function Composer() {
@@ -39,14 +39,7 @@ export function createNoteViews({ React, controller, tr, format, CardBody, DragH
         },
       }),
       h('div', { className: 'cb-chips' },
-        h('div', { className: 'cb-composer-kinds', role: 'group', 'aria-label': tr('kindHint') },
-          (s.kinds.length > 0 ? s.kinds : KIND_ORDER).map((kind) => h('button', {
-            key: kind,
-            type: 'button',
-            className: 'cb-chip',
-            'aria-pressed': s.composerKind === kind,
-            onClick: () => set({ composerKind: kind }),
-          }, kindLabel(kind)))),
+        h(GroupPicker, { mode:'composer', value:s.composerKind, onChange:composerKind => set({ composerKind }) }),
         h('span', { id: 'cb-composer-keys', className: 'cb-composer-keys' }, tr('composerKeys')),
         h('button', {
           type: 'button',
@@ -74,14 +67,14 @@ export function createNoteViews({ React, controller, tr, format, CardBody, DragH
     return message ? h('p', { className: 'cb-note-error', role: 'alert' }, message) : null
   }
 
-  function NoteCard({ card, threads, busy, error, timeLabel, localeKey, compact = false, current = false }) {
+  function NoteCard({ card, threads, busy, error, timeLabel, localeKey, groupId, groupName, compact = false, canvas = false, current = false }) {
     const activeThreads = threads.filter(thread => !thread.archivedAt).length
 
     return h('article', {
       'data-cb-card': card.id,
       className: compact ? 'cb-note cb-note-compact' : 'cb-note',
       'data-current': current || undefined,
-      style: { '--cb-kind': kindColor(card.kind) },
+      style: { '--cb-kind': kindColor(groupId) },
       'aria-label': card.title,
       onClick: (event) => {
         const control = event.target.closest('button, a, input, select, textarea, label, summary, [contenteditable], [role="button"], [role="link"], [tabindex]')
@@ -97,12 +90,14 @@ export function createNoteViews({ React, controller, tr, format, CardBody, DragH
           'aria-current': current ? 'true' : undefined,
           onClick: () => { if (!current) openCard(card.id) },
         }, card.title)),
-      h(DragHandle, { label: tr('moveCard').replace('{title}', card.title) })),
+      (!canvas || (card.status === 'active' && !card.pendingAction)) && h(DragHandle, {
+        canvas, label: tr(canvas ? 'canvasMove' : 'moveCard').replace('{title}', () => card.title),
+      })),
     !compact && (card.body || card.blocks?.length) ? h(NotePreview, { body: card.body, blocks: card.blocks, preview: true, localeKey }) : null,
     !compact && h(NoteStatusError, { card, error }),
     compact && card.pendingAction ? h('span', { className: 'cb-note-error' }, tr('syncPending')) : null,
     h('div', { className: 'cb-note-foot' },
-      h('span', { className: 'cb-kind' }, kindLabel(card.kind)),
+      h('span', { className: 'cb-kind' }, groupName),
       h('time', { dateTime: card.updatedAt }, timeLabel),
       activeThreads > 0
         ? h('span', { className: 'cb-thread-count' }, tr('threadCount').replace('{n}', String(activeThreads)))
@@ -111,5 +106,5 @@ export function createNoteViews({ React, controller, tr, format, CardBody, DragH
         h(RestoreNoteButton, { card, className: 'cb-icon-btn cb-note-restore', busy }),
     ))
   }
-  return { Composer, NoteCard: React.memo(NoteCard), RestoreNoteButton, NoteStatusError }
+  return { Composer, NoteCard: React.memo(NoteCard), RestoreNoteButton, NoteStatusError, GroupPicker }
 }

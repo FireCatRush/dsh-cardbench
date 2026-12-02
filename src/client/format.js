@@ -1,3 +1,5 @@
+import { ALL_GROUPS, findActiveGroup } from '../shared/groups.js'
+
 export function createFormatters(tr) {
   const KIND_COLORS = {
     idea: 'var(--dsw-alias-state-business-primary, var(--dsw-alias-brand-primary))',
@@ -29,5 +31,10 @@ export function createFormatters(tr) {
       return ''
     }
   }
-  return { kindColor, kindLabel, relTime }
+  function groupLabel(id, groups) {
+    if (id === ALL_GROUPS) return tr('allGroups')
+    const group = findActiveGroup(groups, id)
+    return group ? group.name ?? kindLabel(group.id) : tr('ungrouped')
+  }
+  return { kindColor, kindLabel, groupLabel, relTime }
 }

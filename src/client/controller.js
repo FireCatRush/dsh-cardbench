@@ -3,6 +3,7 @@ import { newRequestId } from './request-id.js'
 import { keepBoardOnArchive } from './archive-navigation.js'
 import { KINDS as KIND_ORDER, MAX_BODY, MAX_TITLE, ROUTES as API } from '../shared/protocol.js'
 import { truncate } from '../shared/text.js'
+import { ALL_GROUPS, DEFAULT_GROUPS, cardGroupId } from '../shared/groups.js'
 
 /** Keep local writes confirmed after a board read began, unless the read has a newer revision. */
 function reconcileRead(records, initial, current) {
@@ -27,7 +28,8 @@ export function createBoardController(React, tr, clientServices) {
   const viewKey = 'dsh-cardbench.view.v1'
   function readView() {
     try {
-      return window.localStorage.getItem(viewKey) === 'split' ? 'split' : 'grid'
+      const view = window.localStorage.getItem(viewKey)
+      return view === 'split' || view === 'canvas' ? view : 'grid'
     } catch {
       return 'grid'
     }
@@ -35,7 +37,7 @@ export function createBoardController(React, tr, clientServices) {
 
   function changeView(view) {
     if (view === state.view) return
-    if (view === 'grid') closeDrawer()
+    if (view !== 'split') closeDrawer()
     set({ view })
     try {
       window.localStorage.setItem(viewKey, view)
@@ -54,8 +56,12 @@ export function createBoardController(React, tr, clientServices) {
     phase: 'idle',
     cards: [],
     threads: [],
+    positions: [],
+    edges: [],
     archivedSessionIds: new Set(),
     kinds: KIND_ORDER.slice(),
+    groups: DEFAULT_GROUPS,
+    groupFilter: ALL_GROUPS,
     boardStatus: navigation?.boardStatus === 'archived' ? 'archived' : 'active',
     section: navigation?.section === 'tree' ? 'tree' : 'board',
     treeCardId: typeof navigation?.treeCardId === 'string' ? navigation.treeCardId : null,
@@ -190,6 +196,49 @@ export function createBoardController(React, tr, clientServices) {
     set({ cards: sortCards([card, ...state.cards.filter((item) => item.id !== card.id)]) })
   }
 
+  function groupState(groups) {
+    const active = id => groups.some(group => group.id === id && !group.deleted)
+    return {
+      groups,
+      groupFilter: state.groupFilter === null || active(state.groupFilter) ? state.groupFilter : ALL_GROUPS,
+      composerKind: active(state.composerKind) ? state.composerKind : null,
+    }
+  }
+
+  function filterGroup(id) {
+    const composerKind = id === ALL_GROUPS ? cardGroupId({ kind: 'idea' }, state.groups) : id
+    set({ groupFilter: id, ...(state.composer.trim() ? {} : { composerKind }) })
+  }
+
+  async function writeGroup(verb, payload, ifRev) {
+    function accept(group) {
+      if (!group || state.groups.some(row => row.id === group.id && row.rev >= group.rev)) return
+      const groups = state.groups.some(row => row.id === group.id)
+        ? state.groups.map(row => row.id === group.id ? group : row)
+        : [...state.groups, group]
+      set(groupState(groups))
+    }
+    try {
+      const data = await send(verb, payload, ifRev)
+      if (!data?.group) throw new Error(tr('errIncompleteResponse'))
+      accept(data.group)
+      return data.group
+    } catch (error) {
+      accept(error.data?.group)
+      throw error
+    }
+  }
+
+  async function moveToGroup(card, groupId) {
+    try {
+      const data = await send('update', { id: card.id, groupId }, card.rev)
+      upsert(data.card)
+    } catch (error) {
+      if (error.data?.card) upsert(error.data.card)
+      throw error
+    }
+  }
+
   let latestRead = 0
   let boardETag
   async function load({ background = false, signal } = {}) {
@@ -205,17 +254,21 @@ export function createBoardController(React, tr, clientServices) {
         return
       }
       const { data } = result
-      if (!Array.isArray(data?.cards) || (data.threads !== undefined && !Array.isArray(data.threads))) {
+      if (!Array.isArray(data?.cards) || ['threads', 'groups', 'positions', 'edges'].some(
+        field => data[field] !== undefined && !Array.isArray(data[field]))) {
         throw new Error(tr('errBoardFormat'))
       }
-      boardETag = result.etag
       set({
         phase: 'ready',
         ...(state.phase === 'error' ? { error: null } : {}),
         cards: sortCards(reconcileRead(data.cards, initial.cards, state.cards)),
         threads: reconcileRead(data.threads ?? [], initial.threads, state.threads),
+        positions: reconcileRead(data.positions ?? [], initial.positions, state.positions),
+        edges: reconcileRead(data.edges ?? [], initial.edges, state.edges),
         kinds: Array.isArray(data?.kinds) && data.kinds.length > 0 ? data.kinds : KIND_ORDER.slice(),
+        ...groupState(reconcileRead(data.groups ?? DEFAULT_GROUPS, initial.groups, state.groups)),
       })
+      boardETag = result.etag
     } catch (error) {
       if (request === latestRead && !signal?.aborted && (!background || !state.cards.length)) {
         set({ phase: 'error', error: messageOf(error) })
@@ -238,6 +291,52 @@ export function createBoardController(React, tr, clientServices) {
     } finally {
       pendingWrites--
       if (pendingWrites === 0) set({ busy: false })
+    }
+  }
+
+  function mergePosition(position) {
+    const prior = state.positions.find(record => record.id === position.id)
+    if (!prior || prior.rev < position.rev) {
+      set({ positions: [...state.positions.filter(record => record.id !== position.id), position] })
+    }
+  }
+
+  const movingCards = new Set()
+  async function moveCard(id, x, y, ifRev) {
+    const card = findCard(id)
+    if (card?.status !== 'active' || card.pendingAction || movingCards.has(id)) return
+    movingCards.add(id)
+    try {
+      const result = await send('moveCard', { id, x, y }, ifRev)
+      if (result?.position?.id !== id || !Number.isInteger(result.position.rev)) throw new Error(tr('errIncompleteResponse'))
+      mergePosition(result.position)
+    } catch (error) {
+      if (error.data?.position?.id === id) mergePosition(error.data.position)
+      else void load({ background: true })
+      showToast(error.code === 'stale_revision' ? tr('canvasConflict') : messageOf(error), null, null)
+    } finally {
+      movingCards.delete(id)
+    }
+  }
+
+  async function changeEdge(verb, a, b, expectedRev) {
+    const same = (p, q) => p.cardId === q.cardId && p.nodeId === q.nodeId
+    const prior = state.edges.find(edge =>
+      (same(edge.a, a) && same(edge.b, b)) || (same(edge.b, a) && same(edge.a, b)))
+    function accept(edge) {
+      if (!edge || state.edges.some(row => row.id === edge.id && row.rev >= edge.rev)) return
+      set({ edges: [...state.edges.filter(row => row.id !== edge.id), edge] })
+    }
+    try {
+      const result = await send(verb, { a, b }, expectedRev ?? prior?.rev ?? 0)
+      if (!result?.ok || typeof result.changed !== 'boolean' || !Object.hasOwn(result, 'edge') ||
+        (result.changed && !Number.isSafeInteger(result.edge?.rev))) throw new Error(tr('errIncompleteResponse'))
+      accept(result.edge)
+      return result
+    } catch (error) {
+      accept(error.data?.edge)
+      showToast(messageOf(error))
+      return null
     }
   }
 
@@ -266,11 +365,16 @@ export function createBoardController(React, tr, clientServices) {
     const focus = globalThis.document?.activeElement
     const { title, body } = splitNote(draft)
     if (title.length === 0 || state.busy) return
+    const placement = state.view === 'canvas' && elements.canvasPlacement?.()
     try {
-      const data = await send('create', { title, body, kind })
+      const data = await send('create', { title, body, groupId: kind, kind: KIND_ORDER.includes(kind) ? kind : 'idea' })
       upsert(data.card)
+      if (placement) void moveCard(data.card.id, placement.x, placement.y, 0)
       if (state.composer !== draft || state.composerKind !== kind) return
       set({ composer: '', error: null })
+      if (state.groupFilter !== ALL_GROUPS && state.groupFilter !== kind) {
+        showToast(tr('postedOtherGroup'), tr('showGroup'), () => filterGroup(cardGroupId(data.card, state.groups)))
+      }
       if (version !== navigationVersion || focus !== globalThis.document?.activeElement) return
       try {
         if (elements.board) elements.board.scrollTop = 0
@@ -337,7 +441,8 @@ export function createBoardController(React, tr, clientServices) {
   }
 
   function beginDrawerEdit(card, field) {
-    set({ drawerEdit: { card, field, rev: card.rev, value: card[field] ?? '', kind: card.kind }, drawerError: null })
+    const kind = cardGroupId(card, state.groups)
+    set({ drawerEdit: { card, field, rev: card.rev, value: card[field] ?? '', kind, initialGroup: kind }, drawerError: null })
   }
 
   function changeDrawerEdit(patch) {
@@ -359,7 +464,10 @@ export function createBoardController(React, tr, clientServices) {
       if (title !== card.title) changes.title = title
     } else {
       if (value !== (card.body ?? '')) changes.body = value
-      if (kind !== card.kind) changes.kind = kind
+      if (kind !== edit.initialGroup) {
+        changes.groupId = kind
+        if (KIND_ORDER.includes(kind)) changes.kind = kind
+      }
     }
     if (!Object.keys(changes).length) return cancelDrawerEdit()
     const version = navigationVersion
@@ -657,14 +765,15 @@ export function createBoardController(React, tr, clientServices) {
   }
   return {
     changeView, changeBoardStatus, showBoard, openIdeaTree, leavePage,
+    changeEdge,
     createIdeaNode, chatWithNode, readLatestTurn, getNodesFor, getSnapshot, set, useStore, load,
-    splitNote, focusComposer, createNote, findCard, openCard,
+    splitNote, focusComposer, createNote, findCard, openCard, moveCard,
     closeDrawer, beginDrawerEdit, changeDrawerEdit, cancelDrawerEdit, saveDrawerEdit,
     archiveThread: thread => changeThreadStatus(thread, 'archiveThread'),
     restoreThread: thread => changeThreadStatus(thread, 'restoreThread'),
     followSessionArchives, isSessionArchived, restoreNativeSession,
     startFork, cancelFork, startRename, cancelRename,
     saveRename, openSession, openProject, submitDiscussion, recoverDiscussion, changeNoteStatus,
-    elements, KIND_ORDER, getThreadsFor,
+    elements, KIND_ORDER, getThreadsFor, filterGroup, writeGroup, moveToGroup,
   }
 }

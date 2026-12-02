@@ -228,12 +228,12 @@
     } catch {
     }
     const store = new BoardOrder(storage, storageKey, window);
-    function useArrangement(listedCards, visibleCards, layout) {
+    function useArrangement(listedCards, visibleCards, layout2) {
       const revision = React.useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
       const orderedCards = React.useMemo(() => store.arrange(visibleCards), [visibleCards, revision]);
       const ids = React.useMemo(() => orderedCards.map((card) => card.id), [orderedCards]);
       const gesture = React.useRef(null);
-      React.useEffect(() => () => gesture.current?.(), [layout, ids.join("|")]);
+      React.useEffect(() => () => gesture.current?.(), [layout2, ids.join("|")]);
       function findHandle(event) {
         const handle = event.target.closest(".cb-note-head > .cb-drag-handle");
         const card = handle?.parentElement.parentElement;
@@ -262,14 +262,14 @@
       };
       return { orderedCards, listProps };
     }
-    function DragHandle({ label }) {
+    function DragHandle({ label, canvas }) {
       const h = React.createElement;
       return h("button", {
         type: "button",
         className: "cb-drag-handle",
         "aria-label": label,
         title: label,
-        "aria-keyshortcuts": "ArrowUp ArrowDown ArrowLeft ArrowRight Home End"
+        "aria-keyshortcuts": canvas ? "ArrowUp ArrowDown ArrowLeft ArrowRight" : "ArrowUp ArrowDown ArrowLeft ArrowRight Home End"
       }, h(
         "svg",
         { width: 14, height: 18, viewBox: "0 0 14 18", fill: "currentColor", "aria-hidden": "true" },
@@ -378,11 +378,11 @@
   }
 
   // src/client/archive-navigation.js
-  function archiveClearedPanel(layout, workspaces, sessionId) {
-    return layout.panelInfo.getSnapshot().activePanelId === null && workspaces.getSnapshot().archivedSessionIds.includes(sessionId);
+  function archiveClearedPanel(layout2, workspaces, sessionId) {
+    return layout2.panelInfo.getSnapshot().activePanelId === null && workspaces.getSnapshot().archivedSessionIds.includes(sessionId);
   }
-  function watchExternalSessionArchives(layout, workspaces, sessions, host = globalThis.window) {
-    if (!host || !layout?.panelInfo || !workspaces?.subscribe || !sessions?.subscribe) return;
+  function watchExternalSessionArchives(layout2, workspaces, sessions, host = globalThis.window) {
+    if (!host || !layout2?.panelInfo || !workspaces?.subscribe || !sessions?.subscribe) return;
     let boardSession;
     let disposed = false;
     let queued = false;
@@ -391,7 +391,7 @@
     function inspect() {
       queued = false;
       if (disposed || suspended) return;
-      const panel = layout.panelInfo.getSnapshot().activePanelId;
+      const panel = layout2.panelInfo.getSnapshot().activePanelId;
       if (!boardSession && panel !== "cardbench") return;
       const { byId } = sessions.getSnapshot();
       if (panel === "cardbench") {
@@ -402,28 +402,28 @@
       }
       const previous = boardSession;
       boardSession = void 0;
-      if (previous && archiveClearedPanel(layout, workspaces, previous) && !Object.values(byId).some((row) => row.retainedBy?.mainView > 0)) {
-        layout.selectPanel("cardbench");
+      if (previous && archiveClearedPanel(layout2, workspaces, previous) && !Object.values(byId).some((row) => row.retainedBy?.mainView > 0)) {
+        layout2.selectPanel("cardbench");
       }
     }
     function schedule() {
-      if (disposed || queued || suspended || !boardSession && layout.panelInfo.getSnapshot().activePanelId !== "cardbench") return;
+      if (disposed || queued || suspended || !boardSession && layout2.panelInfo.getSnapshot().activePanelId !== "cardbench") return;
       queued = true;
       queueMicrotask(inspect);
     }
     function onPanel() {
-      const panel = layout.panelInfo.getSnapshot().activePanelId;
+      const panel = layout2.panelInfo.getSnapshot().activePanelId;
       if (panel !== null && panel !== "cardbench") boardSession = void 0;
       schedule();
     }
     function suspend() {
-      if (!suspended && !boardSession && layout.panelInfo.getSnapshot().activePanelId !== "cardbench") return;
+      if (!suspended && !boardSession && layout2.panelInfo.getSnapshot().activePanelId !== "cardbench") return;
       clearTimeout(rearmTimer);
       boardSession = void 0;
       suspended = true;
     }
     function resume() {
-      if (!suspended && !boardSession && layout.panelInfo.getSnapshot().activePanelId !== "cardbench") return;
+      if (!suspended && !boardSession && layout2.panelInfo.getSnapshot().activePanelId !== "cardbench") return;
       suspend();
       rearmTimer = setTimeout(() => {
         suspended = false;
@@ -432,7 +432,7 @@
     }
     const cancelEvents = ["pointerdown", "keydown"];
     const resumeEvents = ["pointerup", "pointercancel", "keyup", "click"];
-    const stop = [layout.panelInfo.subscribe(onPanel), workspaces.subscribe(schedule), sessions.subscribe(schedule)];
+    const stop = [layout2.panelInfo.subscribe(onPanel), workspaces.subscribe(schedule), sessions.subscribe(schedule)];
     for (const event of cancelEvents) host.addEventListener(event, suspend, true);
     for (const event of resumeEvents) host.addEventListener(event, resume, true);
     host.addEventListener("blur", suspend);
@@ -451,9 +451,9 @@
     };
   }
   function keepBoardOnArchive(services, sessionIds, host = globalThis.window) {
-    const layout = services.layout;
+    const layout2 = services.layout;
     const workspaces = services.workspaces?.list;
-    if (!sessionIds.length || layout?.panelInfo?.getSnapshot().activePanelId !== "cardbench" || !workspaces) return;
+    if (!sessionIds.length || layout2?.panelInfo?.getSnapshot().activePanelId !== "cardbench" || !workspaces) return;
     const byId = services.sessions?.list.getSnapshot().byId;
     const current = sessionIds.find((id) => byId?.[id]?.retainedBy?.mainView > 0);
     if (!current || workspaces.getSnapshot().archivedSessionIds.includes(current)) return;
@@ -468,23 +468,23 @@
     }
     function check() {
       if (!watching) return;
-      if (services.layout !== layout) {
+      if (services.layout !== layout2) {
         stop();
         return;
       }
-      const selected = layout.panelInfo.getSnapshot().activePanelId;
+      const selected = layout2.panelInfo.getSnapshot().activePanelId;
       if (selected === "cardbench") return;
       if (selected !== null) {
         stop();
         return;
       }
-      if (archiveClearedPanel(layout, workspaces, current)) {
+      if (archiveClearedPanel(layout2, workspaces, current)) {
         stop();
-        layout.selectPanel("cardbench");
+        layout2.selectPanel("cardbench");
       }
     }
     const inspect = () => queueMicrotask(check);
-    disposers.push(layout.panelInfo.subscribe(inspect), workspaces.subscribe(inspect));
+    disposers.push(layout2.panelInfo.subscribe(inspect), workspaces.subscribe(inspect));
     for (const input of inputs) host.addEventListener(input, stop, true);
     host.addEventListener("blur", stop);
     return () => {
@@ -500,6 +500,24 @@
     if (value.length <= limit) return value;
     const suffix = ellipsis ? "…" : "";
     return value.slice(0, limit - suffix.length).replace(/[\uD800-\uDBFF]$/u, "") + suffix;
+  }
+
+  // src/shared/groups.js
+  var DEFAULT_GROUPS = KINDS.map((id) => ({ id, name: null, rev: 1, deleted: false }));
+  var ALL_GROUPS = "*";
+  var MAX_GROUP_NAME = 64;
+  var indexes = /* @__PURE__ */ new WeakMap();
+  function findActiveGroup(groups, id) {
+    let index = indexes.get(groups);
+    if (!index) {
+      index = new Map(groups.filter((row) => !row.deleted).map((row) => [row.id, row]));
+      indexes.set(groups, index);
+    }
+    return index.get(id);
+  }
+  function cardGroupId(card, groups) {
+    const id = card.groupId === void 0 ? card.kind : card.groupId;
+    return findActiveGroup(groups, id)?.id ?? null;
   }
 
   // src/client/controller.js
@@ -520,14 +538,15 @@
     const viewKey = "dsh-cardbench.view.v1";
     function readView() {
       try {
-        return window.localStorage.getItem(viewKey) === "split" ? "split" : "grid";
+        const view = window.localStorage.getItem(viewKey);
+        return view === "split" || view === "canvas" ? view : "grid";
       } catch {
         return "grid";
       }
     }
     function changeView(view) {
       if (view === state.view) return;
-      if (view === "grid") closeDrawer();
+      if (view !== "split") closeDrawer();
       set({ view });
       try {
         window.localStorage.setItem(viewKey, view);
@@ -545,8 +564,12 @@
       phase: "idle",
       cards: [],
       threads: [],
+      positions: [],
+      edges: [],
       archivedSessionIds: /* @__PURE__ */ new Set(),
       kinds: KINDS.slice(),
+      groups: DEFAULT_GROUPS,
+      groupFilter: ALL_GROUPS,
       boardStatus: navigation?.boardStatus === "archived" ? "archived" : "active",
       section: navigation?.section === "tree" ? "tree" : "board",
       treeCardId: typeof navigation?.treeCardId === "string" ? navigation.treeCardId : null,
@@ -581,8 +604,8 @@
       for (const listener of [...listeners]) listener();
     }
     function useStore(select = getSnapshot) {
-      const read = () => select(state);
-      return React.useSyncExternalStore(subscribe, read, read);
+      const read2 = () => select(state);
+      return React.useSyncExternalStore(subscribe, read2, read2);
     }
     function followSessionArchives(list) {
       let active = true;
@@ -661,6 +684,43 @@
       if (findCard(card.id)?.rev > card.rev) return;
       set({ cards: sortCards([card, ...state.cards.filter((item) => item.id !== card.id)]) });
     }
+    function groupState(groups) {
+      const active = (id) => groups.some((group) => group.id === id && !group.deleted);
+      return {
+        groups,
+        groupFilter: state.groupFilter === null || active(state.groupFilter) ? state.groupFilter : ALL_GROUPS,
+        composerKind: active(state.composerKind) ? state.composerKind : null
+      };
+    }
+    function filterGroup(id) {
+      const composerKind = id === ALL_GROUPS ? cardGroupId({ kind: "idea" }, state.groups) : id;
+      set({ groupFilter: id, ...state.composer.trim() ? {} : { composerKind } });
+    }
+    async function writeGroup(verb, payload, ifRev) {
+      function accept(group) {
+        if (!group || state.groups.some((row) => row.id === group.id && row.rev >= group.rev)) return;
+        const groups = state.groups.some((row) => row.id === group.id) ? state.groups.map((row) => row.id === group.id ? group : row) : [...state.groups, group];
+        set(groupState(groups));
+      }
+      try {
+        const data = await send(verb, payload, ifRev);
+        if (!data?.group) throw new Error(tr("errIncompleteResponse"));
+        accept(data.group);
+        return data.group;
+      } catch (error) {
+        accept(error.data?.group);
+        throw error;
+      }
+    }
+    async function moveToGroup(card, groupId) {
+      try {
+        const data = await send("update", { id: card.id, groupId }, card.rev);
+        upsert(data.card);
+      } catch (error) {
+        if (error.data?.card) upsert(error.data.card);
+        throw error;
+      }
+    }
     let latestRead = 0;
     let boardETag;
     async function load({ background = false, signal } = {}) {
@@ -676,17 +736,22 @@
           return;
         }
         const { data } = result;
-        if (!Array.isArray(data?.cards) || data.threads !== void 0 && !Array.isArray(data.threads)) {
+        if (!Array.isArray(data?.cards) || ["threads", "groups", "positions", "edges"].some(
+          (field) => data[field] !== void 0 && !Array.isArray(data[field])
+        )) {
           throw new Error(tr("errBoardFormat"));
         }
-        boardETag = result.etag;
         set({
           phase: "ready",
           ...state.phase === "error" ? { error: null } : {},
           cards: sortCards(reconcileRead(data.cards, initial.cards, state.cards)),
           threads: reconcileRead(data.threads ?? [], initial.threads, state.threads),
-          kinds: Array.isArray(data?.kinds) && data.kinds.length > 0 ? data.kinds : KINDS.slice()
+          positions: reconcileRead(data.positions ?? [], initial.positions, state.positions),
+          edges: reconcileRead(data.edges ?? [], initial.edges, state.edges),
+          kinds: Array.isArray(data?.kinds) && data.kinds.length > 0 ? data.kinds : KINDS.slice(),
+          ...groupState(reconcileRead(data.groups ?? DEFAULT_GROUPS, initial.groups, state.groups))
         });
+        boardETag = result.etag;
       } catch (error) {
         if (request === latestRead && !signal?.aborted && (!background || !state.cards.length)) {
           set({ phase: "error", error: messageOf(error) });
@@ -710,6 +775,47 @@
         if (pendingWrites === 0) set({ busy: false });
       }
     }
+    function mergePosition(position) {
+      const prior = state.positions.find((record) => record.id === position.id);
+      if (!prior || prior.rev < position.rev) {
+        set({ positions: [...state.positions.filter((record) => record.id !== position.id), position] });
+      }
+    }
+    const movingCards = /* @__PURE__ */ new Set();
+    async function moveCard(id, x, y, ifRev) {
+      const card = findCard(id);
+      if (card?.status !== "active" || card.pendingAction || movingCards.has(id)) return;
+      movingCards.add(id);
+      try {
+        const result = await send("moveCard", { id, x, y }, ifRev);
+        if (result?.position?.id !== id || !Number.isInteger(result.position.rev)) throw new Error(tr("errIncompleteResponse"));
+        mergePosition(result.position);
+      } catch (error) {
+        if (error.data?.position?.id === id) mergePosition(error.data.position);
+        else void load({ background: true });
+        showToast(error.code === "stale_revision" ? tr("canvasConflict") : messageOf(error), null, null);
+      } finally {
+        movingCards.delete(id);
+      }
+    }
+    async function changeEdge(verb, a, b, expectedRev) {
+      const same = (p, q) => p.cardId === q.cardId && p.nodeId === q.nodeId;
+      const prior = state.edges.find((edge) => same(edge.a, a) && same(edge.b, b) || same(edge.b, a) && same(edge.a, b));
+      function accept(edge) {
+        if (!edge || state.edges.some((row) => row.id === edge.id && row.rev >= edge.rev)) return;
+        set({ edges: [...state.edges.filter((row) => row.id !== edge.id), edge] });
+      }
+      try {
+        const result = await send(verb, { a, b }, expectedRev ?? prior?.rev ?? 0);
+        if (!result?.ok || typeof result.changed !== "boolean" || !Object.hasOwn(result, "edge") || result.changed && !Number.isSafeInteger(result.edge?.rev)) throw new Error(tr("errIncompleteResponse"));
+        accept(result.edge);
+        return result;
+      } catch (error) {
+        accept(error.data?.edge);
+        showToast(messageOf(error));
+        return null;
+      }
+    }
     function splitNote(text) {
       const lines = String(text ?? "").replace(/\r\n/g, "\n").split("\n");
       const title = truncate((lines.shift() ?? "").trim(), MAX_TITLE, { ellipsis: false });
@@ -730,11 +836,16 @@
       const focus = globalThis.document?.activeElement;
       const { title, body } = splitNote(draft);
       if (title.length === 0 || state.busy) return;
+      const placement = state.view === "canvas" && elements.canvasPlacement?.();
       try {
-        const data = await send("create", { title, body, kind });
+        const data = await send("create", { title, body, groupId: kind, kind: KINDS.includes(kind) ? kind : "idea" });
         upsert(data.card);
+        if (placement) void moveCard(data.card.id, placement.x, placement.y, 0);
         if (state.composer !== draft || state.composerKind !== kind) return;
         set({ composer: "", error: null });
+        if (state.groupFilter !== ALL_GROUPS && state.groupFilter !== kind) {
+          showToast(tr("postedOtherGroup"), tr("showGroup"), () => filterGroup(cardGroupId(data.card, state.groups)));
+        }
         if (version !== navigationVersion || focus !== globalThis.document?.activeElement) return;
         try {
           if (elements.board) elements.board.scrollTop = 0;
@@ -794,7 +905,8 @@
       set({ openCardId: null, drawerEdit: null, drawerError: null });
     }
     function beginDrawerEdit(card, field) {
-      set({ drawerEdit: { card, field, rev: card.rev, value: card[field] ?? "", kind: card.kind }, drawerError: null });
+      const kind = cardGroupId(card, state.groups);
+      set({ drawerEdit: { card, field, rev: card.rev, value: card[field] ?? "", kind, initialGroup: kind }, drawerError: null });
     }
     function changeDrawerEdit(patch) {
       set({ drawerEdit: { ...state.drawerEdit, ...patch } });
@@ -813,7 +925,10 @@
         if (title !== card.title) changes.title = title;
       } else {
         if (value !== (card.body ?? "")) changes.body = value;
-        if (kind !== card.kind) changes.kind = kind;
+        if (kind !== edit.initialGroup) {
+          changes.groupId = kind;
+          if (KINDS.includes(kind)) changes.kind = kind;
+        }
       }
       if (!Object.keys(changes).length) return cancelDrawerEdit();
       const version = navigationVersion;
@@ -1097,6 +1212,7 @@
       showBoard,
       openIdeaTree,
       leavePage,
+      changeEdge,
       createIdeaNode,
       chatWithNode,
       readLatestTurn,
@@ -1110,6 +1226,7 @@
       createNote,
       findCard,
       openCard,
+      moveCard,
       closeDrawer,
       beginDrawerEdit,
       changeDrawerEdit,
@@ -1132,7 +1249,10 @@
       changeNoteStatus,
       elements,
       KIND_ORDER: KINDS,
-      getThreadsFor
+      getThreadsFor,
+      filterGroup,
+      writeGroup,
+      moveToGroup
     };
   }
 
@@ -1196,7 +1316,7 @@
       }
     };
   }
-  function createContentView(React, { read = readNoteBlocks, registry = new BlockRenderers() } = {}) {
+  function createContentView(React, { read: read2 = readNoteBlocks, registry = new BlockRenderers() } = {}) {
     const h = React.createElement;
     if (!registry.get("text")) {
       registry.register("text", ({ block, preview }) => h("p", { className: preview ? "cb-note-body" : "cb-drawer-text" }, block.text));
@@ -1240,7 +1360,7 @@
       );
     }
     return function CardBody({ body = "", blocks = [], preview = false }) {
-      const note = read(body);
+      const note = read2(body);
       const visible = preview ? note.slice(0, 1) : note;
       const stored = preview ? blocks.slice(0, note.length ? 0 : 1) : blocks;
       return h(
@@ -1281,11 +1401,16 @@
         return "";
       }
     }
-    return { kindColor, kindLabel, relTime };
+    function groupLabel(id, groups) {
+      if (id === ALL_GROUPS) return tr("allGroups");
+      const group = findActiveGroup(groups, id);
+      return group ? group.name ?? kindLabel(group.id) : tr("ungrouped");
+    }
+    return { kindColor, kindLabel, groupLabel, relTime };
   }
 
   // src/client/views/notes.js
-  function createNoteViews({ React, controller, tr, format, CardBody, DragHandle }) {
+  function createNoteViews({ React, controller, tr, format, CardBody, DragHandle, GroupPicker }) {
     const h = React.createElement;
     const {
       set,
@@ -1294,10 +1419,9 @@
       createNote,
       openCard,
       changeNoteStatus,
-      elements,
-      KIND_ORDER
+      elements
     } = controller;
-    const { kindLabel, kindColor } = format;
+    const { kindColor } = format;
     const NotePreview = React.memo(CardBody);
     function Composer() {
       const s = useStore();
@@ -1332,17 +1456,7 @@
         h(
           "div",
           { className: "cb-chips" },
-          h(
-            "div",
-            { className: "cb-composer-kinds", role: "group", "aria-label": tr("kindHint") },
-            (s.kinds.length > 0 ? s.kinds : KIND_ORDER).map((kind) => h("button", {
-              key: kind,
-              type: "button",
-              className: "cb-chip",
-              "aria-pressed": s.composerKind === kind,
-              onClick: () => set({ composerKind: kind })
-            }, kindLabel(kind)))
-          ),
+          h(GroupPicker, { mode: "composer", value: s.composerKind, onChange: (composerKind) => set({ composerKind }) }),
           h("span", { id: "cb-composer-keys", className: "cb-composer-keys" }, tr("composerKeys")),
           h("button", {
             type: "button",
@@ -1367,7 +1481,7 @@
       const message = error || (card.pendingAction ? tr("syncPending") : "");
       return message ? h("p", { className: "cb-note-error", role: "alert" }, message) : null;
     }
-    function NoteCard({ card, threads, busy, error, timeLabel, localeKey, compact = false, current = false }) {
+    function NoteCard({ card, threads, busy, error, timeLabel, localeKey, groupId, groupName, compact = false, canvas = false, current = false }) {
       const activeThreads = threads.filter((thread) => !thread.archivedAt).length;
       return h(
         "article",
@@ -1375,7 +1489,7 @@
           "data-cb-card": card.id,
           className: compact ? "cb-note cb-note-compact" : "cb-note",
           "data-current": current || void 0,
-          style: { "--cb-kind": kindColor(card.kind) },
+          style: { "--cb-kind": kindColor(groupId) },
           "aria-label": card.title,
           onClick: (event) => {
             const control = event.target.closest('button, a, input, select, textarea, label, summary, [contenteditable], [role="button"], [role="link"], [tabindex]');
@@ -1398,7 +1512,10 @@
               }
             }, card.title)
           ),
-          h(DragHandle, { label: tr("moveCard").replace("{title}", card.title) })
+          (!canvas || card.status === "active" && !card.pendingAction) && h(DragHandle, {
+            canvas,
+            label: tr(canvas ? "canvasMove" : "moveCard").replace("{title}", () => card.title)
+          })
         ),
         !compact && (card.body || card.blocks?.length) ? h(NotePreview, { body: card.body, blocks: card.blocks, preview: true, localeKey }) : null,
         !compact && h(NoteStatusError, { card, error }),
@@ -1406,14 +1523,14 @@
         h(
           "div",
           { className: "cb-note-foot" },
-          h("span", { className: "cb-kind" }, kindLabel(card.kind)),
+          h("span", { className: "cb-kind" }, groupName),
           h("time", { dateTime: card.updatedAt }, timeLabel),
           activeThreads > 0 ? h("span", { className: "cb-thread-count" }, tr("threadCount").replace("{n}", String(activeThreads))) : null,
           !compact && card.status === "archived" && card.pendingAction !== "archive" && h(RestoreNoteButton, { card, className: "cb-icon-btn cb-note-restore", busy })
         )
       );
     }
-    return { Composer, NoteCard: React.memo(NoteCard), RestoreNoteButton, NoteStatusError };
+    return { Composer, NoteCard: React.memo(NoteCard), RestoreNoteButton, NoteStatusError, GroupPicker };
   }
 
   // src/client/views/discussion-recovery.js
@@ -1461,6 +1578,7 @@
     pencil: "m4 16-1 5 5-1L20 8l-4-4z M13.5 6.5l4 4",
     grid: "M4 4h6.5v6.5H4z M13.5 4H20v6.5h-6.5z M4 13.5h6.5V20H4z M13.5 13.5H20V20h-6.5z",
     split: "M3 4.5h18v15H3z M14.5 4.5v15 M14.5 12H21",
+    canvas: "M3 4h9v7H3z M14 8h7v7h-7z M6 15h6v5H6z",
     note: "M6 3.5h12A1.5 1.5 0 0 1 19.5 5v9.5l-6 6H6A1.5 1.5 0 0 1 4.5 19V5A1.5 1.5 0 0 1 6 3.5z M13.5 20v-4a1.5 1.5 0 0 1 1.5-1.5h4 M8 8h8 M8 11.5h5"
   };
   function createBoardIcon(React) {
@@ -1502,11 +1620,10 @@
       openSession,
       openProject,
       submitDiscussion,
-      KIND_ORDER,
       getThreadsFor
     } = controller;
-    const { kindLabel, kindColor, relTime } = format;
-    const { RestoreNoteButton, NoteStatusError } = notes;
+    const { groupLabel, kindColor, relTime } = format;
+    const { RestoreNoteButton, NoteStatusError, GroupPicker } = notes;
     const Icon = createBoardIcon(React);
     const Recovery = createDiscussionRecovery({ React, controller, tr });
     function ArchiveNoteButton({ card, busy, hasSessions }) {
@@ -1666,13 +1783,7 @@
         h(
           "div",
           { className: "cb-chips" },
-          (s.kinds.length > 0 ? s.kinds : KIND_ORDER).map((kind) => h("button", {
-            key: kind,
-            type: "button",
-            className: "cb-chip",
-            "aria-pressed": s.drawerEdit.kind === kind,
-            onClick: () => changeDrawerEdit({ kind })
-          }, kindLabel(kind))),
+          h(GroupPicker, { mode: "edit", value: s.drawerEdit.kind, onChange: (kind) => changeDrawerEdit({ kind }) }),
           h(
             "div",
             { className: "cb-actions-edit" },
@@ -1812,7 +1923,7 @@
         closeButton.current.focus({ preventScroll: true });
         return () => {
           const next = getSnapshot();
-          if (next.section !== "board" || next.view !== "grid" || next.openCardId !== null || !board?.isConnected) return;
+          if (next.section !== "board" || next.view === "split" || next.openCardId !== null || !board?.isConnected) return;
           if (doc.activeElement !== doc.body && !panel.contains(doc.activeElement)) return;
           const nextFocus = opener?.isConnected ? opener : board.querySelector(".cb-note-open") || board.closest(".cb-root")?.querySelector(".cb-search");
           nextFocus?.focus({ preventScroll: true });
@@ -1854,7 +1965,7 @@
             id: inline ? "cb-main-detail" : void 0,
             role: inline ? "region" : "dialog",
             "aria-label": card.title,
-            style: { "--cb-kind": kindColor(card.kind) }
+            style: { "--cb-kind": kindColor(cardGroupId(card, s.groups)) }
           },
           h(
             "header",
@@ -1867,7 +1978,7 @@
               h(
                 "div",
                 { className: "cb-drawer-meta" },
-                h("span", { className: "cb-kind" }, kindLabel(card.kind)),
+                !readOnly && !edit ? h(GroupPicker, { mode: "card", value: cardGroupId(card, s.groups), card }) : h("span", { className: "cb-kind" }, groupLabel(cardGroupId(card, s.groups), s.groups)),
                 h("time", { dateTime: card.updatedAt }, relTime(card.updatedAt))
               )
             ),
@@ -1977,6 +2088,270 @@
     return Drawer;
   }
 
+  // src/client/views/groups.js
+  function createGroupPicker({ React, controller, tr, format }) {
+    const h = React.createElement;
+    return function GroupPicker({ value, mode, onChange, card }) {
+      const s = controller.useStore();
+      const [page, setPage] = React.useState(null);
+      const [base, setBase] = React.useState(null);
+      const [name, setName] = React.useState("");
+      const [error, setError] = React.useState("");
+      const trigger = React.useRef(null);
+      const pop = React.useRef(null);
+      const latest = React.useRef(0);
+      const managed = React.useRef(false);
+      const originalCard = React.useRef(null);
+      const available = s.groups.filter((group) => !group.deleted);
+      const label = (id) => format.groupLabel(id, s.groups);
+      const isFilter = mode === "filter";
+      const heading = tr(isFilter ? "filterGroups" : "chooseGroup");
+      const counts = React.useMemo(() => {
+        const byGroup = /* @__PURE__ */ new Map();
+        if (!page || !isFilter && page !== "delete") return byGroup;
+        for (const card2 of s.cards) {
+          for (const id of [ALL_GROUPS, cardGroupId(card2, s.groups)]) {
+            const count = byGroup.get(id) ?? { active: 0, archived: 0 };
+            count[card2.status]++;
+            byGroup.set(id, count);
+          }
+        }
+        return byGroup;
+      }, [page, isFilter, s.cards, s.groups]);
+      function enter(next) {
+        latest.current++;
+        setError("");
+        setPage(next);
+      }
+      function close(focus = true) {
+        enter(null);
+        if (focus) trigger.current?.focus();
+      }
+      async function choose(id) {
+        const version = latest.current;
+        if (mode === "card") {
+          try {
+            if (s.busy) return;
+            if (id !== value) await controller.moveToGroup(originalCard.current, id);
+          } catch (reason) {
+            if (version !== latest.current) return;
+            if (reason.data?.card) originalCard.current = reason.data.card;
+            setError(reason.code === "stale_revision" ? tr("errStale") : reason.message);
+            return;
+          }
+          if (version !== latest.current) return;
+        } else onChange(id);
+        close();
+        if (mode === "composer") controller.focusComposer();
+      }
+      function edit(group) {
+        setBase(group);
+        setName(group ? label(group.id) : "");
+        managed.current = page === "manage";
+        enter(group ? "rename" : "create");
+      }
+      function back() {
+        if (page === "select") close();
+        else if (page === "delete") enter("rename");
+        else if (page === "manage") enter("select");
+        else enter(managed.current ? "manage" : "select");
+      }
+      React.useEffect(() => () => {
+        latest.current++;
+      }, []);
+      React.useLayoutEffect(() => {
+        const panel = pop.current;
+        if (!panel) return;
+        panel.showPopover?.();
+        const anchor = trigger.current;
+        function position() {
+          const rect = anchor.getBoundingClientRect();
+          const bounds = anchor.closest(".cb-root").getBoundingClientRect();
+          const top = Math.max(bounds.top, 0) + 5;
+          const bottom = Math.min(bounds.bottom, window.innerHeight) - 5;
+          const left = Math.max(bounds.left, 0) + 5;
+          const right = Math.min(bounds.right, window.innerWidth) - 5;
+          const above = rect.top - top - 4;
+          const below = bottom - rect.bottom - 4;
+          const up = mode === "composer" || !isFilter && above > below;
+          panel.style.maxHeight = Math.max(40, up ? above : below) + "px";
+          panel.style.maxWidth = Math.max(80, right - left) + "px";
+          panel.style.left = Math.max(left, Math.min(rect.left, right - panel.offsetWidth)) + "px";
+          panel.style.top = (up ? rect.top - 4 - panel.offsetHeight : rect.bottom + 4) + "px";
+        }
+        position();
+        const observer = new ResizeObserver(position);
+        observer.observe(panel);
+        observer.observe(anchor.closest(".cb-root"));
+        const focus = panel.querySelector('input, [data-initial], [aria-selected="true"]') ?? panel.querySelector("button");
+        focus?.focus({ preventScroll: true });
+        if (page === "rename") focus?.select?.();
+        const outside = (event) => {
+          if (!panel.contains(event.target) && !anchor.contains(event.target)) close(false);
+        };
+        document.addEventListener("pointerdown", outside, true);
+        document.addEventListener("focusin", outside, true);
+        window.addEventListener("scroll", position, true);
+        return () => {
+          observer.disconnect();
+          document.removeEventListener("pointerdown", outside, true);
+          document.removeEventListener("focusin", outside, true);
+          window.removeEventListener("scroll", position, true);
+        };
+      }, [page]);
+      const requestId = React.useRef(null);
+      async function submit() {
+        if (s.busy) return;
+        const version = latest.current;
+        try {
+          let group;
+          if (page === "create") {
+            const title2 = name.trim();
+            if (!requestId.current || requestId.current.title !== title2) requestId.current = { title: title2, id: "g-" + newRequestId() };
+            group = await controller.writeGroup("createGroup", { id: requestId.current.id, name: title2 });
+          } else {
+            const verb = page === "delete" ? "deleteGroup" : "renameGroup";
+            group = await controller.writeGroup(verb, { id: base.id, ...page === "rename" ? { name: name.trim() } : {} }, base.rev);
+          }
+          if (version !== latest.current) return;
+          if (page === "create") requestId.current = null;
+          if (page === "create" && !managed.current) {
+            enter("select");
+            void choose(group.id);
+          } else enter("manage");
+        } catch (reason) {
+          if (version !== latest.current) return;
+          if (reason.code === "stale_revision" && reason.data?.group && !reason.data.group.deleted) setBase(reason.data.group);
+          const message = { group_name_taken: "groupNameTaken", stale_revision: "errStale", group_unavailable: "groupUnavailable" }[reason.code];
+          setError(message ? tr(message) : reason.message);
+        }
+      }
+      const button = (text, onClick, props = {}) => h("button", { type: "button", className: "cb-btn", onClick, ...props }, text);
+      function option(id) {
+        const text = label(id);
+        const count = isFilter ? counts.get(id)?.[s.boardStatus] ?? 0 : null;
+        return button(
+          h(
+            React.Fragment,
+            null,
+            h("span", { className: "cb-group-name" }, text),
+            count !== null && h("small", null, count),
+            h("span", { "aria-hidden": true }, value === id ? "✓" : "")
+          ),
+          () => choose(id),
+          { key: id ?? "ungrouped", role: "option", "aria-selected": value === id, className: "cb-group-option" }
+        );
+      }
+      function keys(event) {
+        if (event.nativeEvent?.isComposing) return;
+        if (event.key === "Escape") {
+          event.preventDefault();
+          event.stopPropagation();
+          back();
+          return;
+        }
+        if (event.target.getAttribute("role") !== "option") return;
+        const options = [...pop.current.querySelectorAll('[role="option"]')];
+        const i = options.indexOf(event.target);
+        const next = { ArrowDown: (i + 1) % options.length, ArrowUp: (i + options.length - 1) % options.length, Home: 0, End: options.length - 1 }[event.key];
+        if (next !== void 0) {
+          event.preventDefault();
+          options[next].focus();
+        }
+      }
+      const groups = available.map((group) => group.id);
+      const title = { select: heading, manage: tr("manageGroups"), create: tr("newGroup"), rename: tr("renameGroup"), delete: tr("deleteGroup") };
+      let body;
+      if (page === "select") {
+        body = h(
+          React.Fragment,
+          null,
+          h("div", { role: "listbox", "aria-label": heading }, [...isFilter ? [ALL_GROUPS] : [], ...groups, null].map(option)),
+          h("div", { className: "cb-group-footer" }, button(tr("newGroup"), () => edit(null)), button(tr("manageGroups"), () => enter("manage")))
+        );
+      } else if (page === "manage") {
+        body = h(
+          React.Fragment,
+          null,
+          ...available.map((group) => button(
+            label(group.id),
+            () => edit(group),
+            { key: group.id, className: "cb-group-option", "aria-label": tr("editGroupName").replace("{name}", label(group.id)) }
+          )),
+          h("div", { className: "cb-group-footer" }, button(tr("newGroup"), () => edit(null)), button(tr("backToGroups"), back))
+        );
+      } else if (page === "delete") {
+        const members = counts.get(base.id) ?? { active: 0, archived: 0 };
+        body = h(
+          React.Fragment,
+          null,
+          h("p", null, tr("deleteGroupImpact").replace("{name}", label(base.id)).replace("{active}", String(members.active)).replace("{archived}", String(members.archived))),
+          h(
+            "div",
+            { className: "cb-group-footer" },
+            button(tr("cancel"), back, { "data-initial": "" }),
+            button(tr("confirmDeleteGroup"), submit, { disabled: s.busy })
+          )
+        );
+      } else if (page) {
+        body = h(
+          React.Fragment,
+          null,
+          h("label", { className: "cb-group-field" }, tr("groupName"), h("input", {
+            value: name,
+            maxLength: MAX_GROUP_NAME,
+            disabled: s.busy,
+            onChange: (event) => setName(event.target.value),
+            onKeyDown: (event) => {
+              if (event.key === "Enter" && name.trim() && !event.nativeEvent?.isComposing) {
+                event.preventDefault();
+                void submit();
+              }
+            }
+          })),
+          h(
+            "div",
+            { className: "cb-group-footer" },
+            page === "rename" && button(tr("deleteGroup"), () => enter("delete")),
+            button(tr("cancel"), back),
+            button(
+              tr(page === "create" ? "createGroup" : "save"),
+              submit,
+              { className: "cb-btn cb-btn-primary", disabled: s.busy || !name.trim() }
+            )
+          )
+        );
+      }
+      return h(
+        "div",
+        { className: "cb-group-picker" },
+        button(label(value) + (mode === "composer" ? " ▴" : " ▾"), () => {
+          if (page) close();
+          else {
+            originalCard.current = card;
+            enter("select");
+          }
+        }, {
+          "aria-label": heading + " · " + label(value),
+          "aria-haspopup": "dialog",
+          "aria-expanded": Boolean(page),
+          ref: trigger,
+          className: "cb-btn cb-group-trigger"
+        }),
+        page && h(
+          "section",
+          { ref: pop, popover: "manual", className: "cb-group-pop", role: "dialog", "aria-label": title[page], onKeyDown: keys },
+          h("strong", null, title[page]),
+          body,
+          error && h("p", { role: "alert" }, error)
+        )
+      );
+    };
+  }
+
+  // src/client/groups.css
+  var groups_default = '.cb-group-picker { min-width: 0; max-width: min(100%, 17rem); }\n.cb-group-trigger { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n.cb-group-pop {\n  position: fixed; inset: auto; z-index: 40; margin: 0; box-sizing: border-box;\n  width: 260px; padding: 10px; overflow: auto; overscroll-behavior: contain;\n  border: 1px solid var(--dsw-alias-border-l2); border-radius: 12px;\n  color: var(--dsw-alias-label-primary); background: var(--cb-surface);\n  box-shadow: 0 6px 22px color-mix(in srgb,var(--dsw-alias-label-primary) 15%,transparent);\n  font: inherit;\n}\n.cb-group-pop strong { display: block; margin: 2px 6px 6px; }\n.cb-group-option { display: flex; align-items: center; gap: 6px; width: 100%; text-align: start;\n  min-height: 34px; padding: 4px 8px; border: 0; border-radius: 6px; background: none; color: inherit; font: inherit; overflow-wrap: anywhere; }\n.cb-group-option:hover, .cb-group-option[aria-selected="true"] { background: var(--cb-tonal); }\n.cb-group-name { flex: 1; }\n.cb-group-footer { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; padding-top: 8px; margin-top: 6px; border-top: 1px solid var(--dsw-alias-border-l1); }\n.cb-group-field { display: grid; gap: 4px; }\n.cb-group-field input { width: 100%; box-sizing: border-box; font: inherit; }\n.cb-group-pop p { margin: 8px 2px; overflow-wrap: anywhere; }\n.cb-group-pop [role="alert"] { color: var(--dsw-alias-state-error-primary, var(--dsw-alias-label-primary)); }\n@media (pointer: coarse) { .cb-group-option, .cb-group-footer button { min-height: 44px; } }\n';
+
   // src/client/board-refresh.js
   function watchBoard(load, { page = document, host = window, interval = 15e3 } = {}) {
     let timer;
@@ -2018,374 +2393,598 @@
     };
   }
 
-  // src/client/views/page.js
-  function createBoardViews({ React, controller, tr, format, notes, Drawer, IdeaTree, useArrangement, stylesheet, SplitResizer }) {
+  // src/client/canvas-gesture.js
+  function trackCanvasGesture(event, target, { paint, finish, cancel }) {
+    const win = target.ownerDocument.defaultView;
+    const pointer = event.pointerId;
+    const startX = event.clientX, startY = event.clientY;
+    let x = startX, y = startY, moved = false, frame = 0, closed = false;
+    function update(e) {
+      x = e.clientX;
+      y = e.clientY;
+      if (Math.hypot(x - startX, y - startY) >= 5) moved = true;
+    }
+    function move(e) {
+      if (e.pointerId !== pointer) return;
+      update(e);
+      if (moved && !frame) frame = win.requestAnimationFrame(() => {
+        frame = 0;
+        paint(x - startX, y - startY);
+      });
+    }
+    function cleanup() {
+      closed = true;
+      if (frame) win.cancelAnimationFrame(frame);
+      target.removeEventListener("lostpointercapture", interrupted);
+      target.removeEventListener("touchstart", claimTouch, true);
+      win.removeEventListener("pointermove", move);
+      win.removeEventListener("pointerup", up);
+      win.removeEventListener("pointercancel", interrupted);
+      win.removeEventListener("keydown", escape, true);
+      win.removeEventListener("blur", stop);
+      if (target.hasPointerCapture(pointer)) target.releasePointerCapture(pointer);
+    }
+    function stop() {
+      if (closed) return;
+      cleanup();
+      cancel();
+    }
+    function up(e) {
+      if (e.pointerId !== pointer) return;
+      update(e);
+      cleanup();
+      finish(x - startX, y - startY, moved);
+    }
+    function interrupted(e) {
+      if (e.pointerId === pointer) stop();
+    }
+    function escape(e) {
+      if (e.key !== "Escape") return;
+      e.preventDefault();
+      e.stopPropagation();
+      stop();
+    }
+    function claimTouch(e) {
+      if (e.touches.length === 1 && e.cancelable) e.preventDefault();
+    }
+    if (event.pointerType === "touch") target.addEventListener("touchstart", claimTouch, { capture: true, passive: false, once: true });
+    target.setPointerCapture(pointer);
+    target.addEventListener("lostpointercapture", interrupted);
+    win.addEventListener("pointermove", move, { passive: true });
+    win.addEventListener("pointerup", up);
+    win.addEventListener("pointercancel", interrupted);
+    win.addEventListener("keydown", escape, true);
+    win.addEventListener("blur", stop);
+    return stop;
+  }
+
+  // src/client/views/free-canvas.js
+  var cardWidth = 244;
+  var cardHeight = 166;
+  var gap = 22;
+  var arrows = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
+  var byCreation = (a, b) => (a.order || 0) - (b.order || 0) || (a.createdAt || "").localeCompare(b.createdAt || "") || a.id.localeCompare(b.id);
+  function layout(cards, positions) {
+    const placed = new Map(positions.map((p) => [p.id, p]));
+    return new Map(cards.slice().sort(byCreation).map((card, i) => [card.id, placed.get(card.id) || {
+      id: card.id,
+      x: gap + i % 3 * (cardWidth + gap),
+      y: gap + Math.floor(i / 3) * (cardHeight + gap),
+      rev: 0,
+      z: 0
+    }]));
+  }
+  function cameraKey(scope) {
+    return "dsh-cardbench.canvas.camera.v1." + scope;
+  }
+  function readCamera(scope) {
+    try {
+      const camera = JSON.parse(window.sessionStorage.getItem(cameraKey(scope)));
+      if (Number.isFinite(camera?.x) && Number.isFinite(camera.y) && camera.scale > 0 && camera.scale <= 3) return camera;
+    } catch {
+    }
+    return { x: 0, y: 0, scale: 1 };
+  }
+  function createFreeCanvas({ React, tr, controller }) {
     const h = React.createElement;
-    const Icon = createBoardIcon(React);
-    const {
-      changeView,
-      getSnapshot,
-      set,
-      useStore,
-      load,
-      focusComposer,
-      findCard,
-      openCard,
-      closeDrawer,
-      elements
-    } = controller;
-    const { kindLabel, relTime } = format;
-    const { NoteCard, Composer } = notes;
-    const boardFields = [
-      "cards",
-      "threads",
-      "section",
-      "view",
-      "phase",
-      "error",
-      "boardStatus",
-      "query",
-      "openCardId",
-      "treeCardId",
-      "busy",
-      "discussBusy",
-      "noteErrors"
-    ];
-    let boardSnapshot;
-    function selectBoard(state) {
-      if (!boardSnapshot || boardFields.some((key) => state[key] !== boardSnapshot[key])) {
-        boardSnapshot = Object.fromEntries(boardFields.map((key) => [key, state[key]]));
-      }
-      return boardSnapshot;
-    }
-    function SectionTabs({ section, onChange }) {
-      const sections = ["board", "tree"];
-      function onKeyDown(event) {
-        let next;
-        if (event.key === "Home") next = "board";
-        else if (event.key === "End") next = "tree";
-        else if (event.key === "ArrowLeft" || event.key === "ArrowRight") next = section === "board" ? "tree" : "board";
-        else return;
-        event.preventDefault();
-        event.currentTarget.querySelector("#cb-tab-" + next)?.focus();
-        onChange(next);
-      }
-      return h(
-        "div",
-        { className: "cb-tabs", role: "tablist", "aria-label": tr("tabViews"), onKeyDown },
-        sections.map((id) => h("button", {
-          key: id,
-          id: "cb-tab-" + id,
-          type: "button",
-          role: "tab",
-          className: "cb-tab",
-          "aria-selected": id === section,
-          "aria-controls": "cb-tab-panel",
-          tabIndex: id === section ? 0 : -1,
-          onClick: () => onChange(id)
-        }, h(Icon, { name: id }), tr(id === "board" ? "boardTab" : "ideaTreeTab")))
-      );
-    }
-    function EmptyState({ icon, message, action, onAction }) {
-      return h(
-        "div",
-        { className: "cb-empty" },
-        h("span", { className: "cb-empty-mark" }, h(Icon, { name: icon, size: 32 })),
-        h("p", null, message),
-        action && h("button", { type: "button", className: "cb-btn", onClick: onAction }, action)
-      );
-    }
-    function Toast() {
-      const s = useStore();
-      const toast = s.toast;
-      if (!toast) return null;
-      return h(
-        "div",
-        { className: "cb-toast", role: "status" },
-        h("span", null, toast.message),
-        toast.actionLabel ? h("button", {
-          type: "button",
-          className: "cb-toast-action",
-          disabled: s.busy || s.discussBusy,
-          onClick: () => {
-            const action = toast.action;
-            set({ toast: null });
-            void action?.();
+    return function FreeCanvas({ cards, visible, renderNote, scope }) {
+      const positions = controller.useStore((state) => state.positions);
+      const places = React.useMemo(() => layout(cards, positions), [cards, positions]);
+      const surface = React.useRef(null);
+      const world = React.useRef(null);
+      const zoomLabel = React.useRef(null);
+      const camera = React.useRef(null);
+      if (!camera.current) camera.current = readCamera(scope);
+      const gesture = React.useRef(null);
+      const skipClick = React.useRef(false);
+      const [placing, setPlacing] = React.useState(null);
+      const [pending, setPending] = React.useState(() => /* @__PURE__ */ new Map());
+      const visibleKey = React.useMemo(() => visible.map((card) => card.id).sort().join("|"), [visible]);
+      function displayCamera(next, save2 = false) {
+        camera.current = next;
+        world.current.style.transform = "translate(" + next.x + "px," + next.y + "px) scale(" + next.scale + ")";
+        zoomLabel.current.textContent = Math.round(next.scale * 100) + "%";
+        if (save2) {
+          try {
+            window.sessionStorage.setItem(cameraKey(scope), JSON.stringify(next));
+          } catch {
           }
-        }, toast.actionLabel) : null
-      );
-    }
-    function WhiteboardPage() {
-      const s = useStore(selectBoard);
-      const searchRef = React.useRef(null);
-      const [, setMinute] = React.useState(() => Math.floor(Date.now() / 6e4));
+        }
+      }
+      function fit() {
+        const w = surface.current.clientWidth, height = surface.current.clientHeight;
+        let left = Infinity, right = -Infinity, top = Infinity, bottom = -Infinity;
+        for (const card of visible) {
+          const { x, y } = places.get(card.id);
+          left = Math.min(left, x);
+          right = Math.max(right, x + cardWidth);
+          top = Math.min(top, y);
+          bottom = Math.max(bottom, y + cardHeight);
+        }
+        const scale = Math.max(1e-5, Math.min(1, (w - 32) / (right - left), (height - 68) / (bottom - top)));
+        displayCamera({
+          x: (w - (right - left) * scale) / 2 - left * scale,
+          y: (height - 36 - (bottom - top) * scale) / 2 - top * scale,
+          scale
+        }, true);
+      }
+      function zoom(factor) {
+        const { x, y, scale } = camera.current;
+        const centerX = surface.current.clientWidth / 2, centerY = surface.current.clientHeight / 2;
+        const next = Math.max(0.025, Math.min(3, scale * factor));
+        displayCamera({ x: centerX - (centerX - x) * next / scale, y: centerY - (centerY - y) * next / scale, scale: next }, true);
+      }
+      React.useLayoutEffect(() => {
+        displayCamera(camera.current);
+        return () => gesture.current?.();
+      }, []);
+      React.useLayoutEffect(() => {
+        setPlacing(null);
+        const { x, y, scale } = camera.current;
+        const { clientWidth: w, clientHeight: height } = surface.current;
+        if (w && height && !visible.some((card) => {
+          const p = places.get(card.id);
+          return p.x * scale + x < w && (p.x + cardWidth) * scale + x > 0 && p.y * scale + y < height && (p.y + cardHeight) * scale + y > 0;
+        })) fit();
+        return () => gesture.current?.();
+      }, [visibleKey]);
       React.useEffect(() => {
-        const stop = globalThis.document ? watchBoard((options) => {
-          setMinute(Math.floor(Date.now() / 6e4));
-          return load(options);
-        }) : void 0;
-        if (!globalThis.document && getSnapshot().phase === "idle") void load();
+        if (scope !== "active") return;
+        function placement() {
+          const { x, y, scale } = camera.current;
+          const stage = surface.current;
+          const left = Math.round((stage.clientWidth / 2 - x) / scale - cardWidth / 2);
+          const top = Math.round((stage.clientHeight / 2 - y) / scale - cardHeight / 2);
+          const all = [...places.values()];
+          for (let i = 0; ; i++) {
+            const px = left + i % 3 * (cardWidth + gap), py = top + Math.floor(i / 3) * (cardHeight + gap);
+            if (!all.some((p) => Math.abs(p.x - px) < cardWidth + 6 && Math.abs(p.y - py) < cardHeight + 6)) return { x: px, y: py };
+          }
+        }
+        controller.elements.canvasPlacement = placement;
         return () => {
-          stop?.();
-          controller.leavePage();
+          if (controller.elements.canvasPlacement === placement) controller.elements.canvasPlacement = null;
         };
-      }, []);
-      React.useEffect(() => {
-        function onKeyDown(event) {
-          if (event.defaultPrevented || event.isComposing || event.metaKey || event.ctrlKey || event.altKey) return;
-          if (getSnapshot().section !== "board") return;
-          const target = event.target;
-          const typing = target && (target.tagName === "TEXTAREA" || target.tagName === "INPUT" || target.isContentEditable);
-          const dialogOpen = getSnapshot().view === "grid" && getSnapshot().openCardId !== null;
-          if (event.key === "Escape") {
-            if (dialogOpen) {
-              event.preventDefault();
-              closeDrawer();
-            } else if (typing && typeof target.blur === "function") {
-              target.blur();
-            }
-            return;
-          }
-          if (typing || dialogOpen) return;
-          if ((event.key === "n" || event.key === "N") && getSnapshot().boardStatus === "active") {
-            event.preventDefault();
-            focusComposer();
-          } else if (event.key === "/") {
-            event.preventDefault();
-            try {
-              searchRef.current?.focus();
-            } catch {
-            }
+      }, [places, scope]);
+      async function move(p, x, y) {
+        x = Math.round(x);
+        y = Math.round(y);
+        if (pending.has(p.id) || x === p.x && y === p.y) return;
+        setPending((current) => new Map(current).set(p.id, { x, y, rev: p.rev }));
+        try {
+          await controller.moveCard(p.id, x, y, p.rev);
+        } finally {
+          setPending((current) => {
+            const next = new Map(current);
+            next.delete(p.id);
+            return next;
+          });
+        }
+      }
+      function onPointerDown(e) {
+        skipClick.current = false;
+        if (placing || !e.isPrimary || e.button !== 0) return;
+        const grip = e.target.closest(".cb-drag-handle");
+        if (!grip && !e.target.classList.contains("cb-canvas-ground")) return;
+        const slot = grip?.closest("[data-canvas-id]");
+        const p = slot && places.get(slot.dataset.canvasId);
+        if (p && pending.has(p.id)) return;
+        gesture.current?.();
+        const from = camera.current;
+        const startX = e.clientX, startY = e.clientY;
+        function preview(dx, dy) {
+          if (slot) {
+            slot.dataset.held = "";
+            slot.style.transform = "translate(" + (p.x + dx / from.scale - slot.offsetLeft) + "px," + (p.y + dy / from.scale - slot.offsetTop) + "px)";
+          } else displayCamera({ ...from, x: from.x + dx, y: from.y + dy });
+        }
+        function clear() {
+          gesture.current = null;
+          if (slot) {
+            delete slot.dataset.held;
+            slot.style.removeProperty("transform");
           }
         }
-        window.addEventListener("keydown", onKeyDown);
-        return () => window.removeEventListener("keydown", onKeyDown);
-      }, []);
-      const inArchive = s.boardStatus === "archived";
-      const tree = s.section === "tree";
-      const archiveLabel = inArchive ? tr(tree ? "backToActiveCards" : "backToBoard") : tr("archiveBox");
-      const split = !tree && s.view === "split";
-      const listed = React.useMemo(
-        () => s.cards.filter((card) => card.status === s.boardStatus),
-        [s.cards, s.boardStatus]
-      );
-      const query = s.query.trim().toLowerCase();
-      const localeKey = tr("title");
-      const searchText = React.useMemo(() => /* @__PURE__ */ new WeakMap(), [localeKey]);
-      const matches = React.useMemo(() => query ? listed.filter((card) => {
-        if (!searchText.has(card)) {
-          const fields = [card.title, card.body, card.kind, kindLabel(card.kind)];
-          for (const block of card.blocks ?? []) fields.push(block.type, block.source?.provider, block.source?.label, block.source?.externalId);
-          searchText.set(card, fields.join("\n").toLowerCase());
-        }
-        return searchText.get(card).includes(query);
-      }) : listed, [listed, query, searchText]);
-      const arrangement = useArrangement(listed, matches, tree ? "tree" : s.view);
-      const visible = arrangement.orderedCards;
-      const selected = visible.find((card) => card.id === s.openCardId) || visible[0];
-      const selectedId = selected?.id ?? null;
-      const root = listed.find((card) => card.id === s.treeCardId) ?? listed[0];
-      React.useEffect(() => {
-        if (tree && root && root.id !== s.treeCardId) controller.openIdeaTree(root.id);
-      }, [tree, root?.id, s.treeCardId]);
-      React.useEffect(() => {
-        if (!split || selectedId === getSnapshot().openCardId) return;
-        if (selectedId === null) closeDrawer();
-        else openCard(selectedId);
-      }, [split, selectedId, s.openCardId]);
-      function renderNote(card) {
-        return h(NoteCard, {
-          key: card.id,
-          card,
-          compact: split,
-          current: split && card.id === selectedId,
-          threads: controller.getThreadsFor(card.id),
-          error: s.noteErrors[card.id],
-          busy: s.busy || s.discussBusy,
-          timeLabel: relTime(card.updatedAt),
-          localeKey
-        });
-      }
-      let body;
-      if (s.phase === "error" && s.cards.length === 0) {
-        body = null;
-      } else if ((s.phase === "loading" || s.phase === "idle") && s.cards.length === 0) {
-        body = h("div", { className: "cb-empty" }, tr("loading"));
-      } else if (tree) {
-        body = root ? h(IdeaTree, { key: root.id, card: root, threads: controller.getNodesFor(root.id) }) : h(EmptyState, { icon: inArchive ? "archive" : "tree", message: tr(inArchive ? "archiveEmpty" : "treeEmpty") });
-      } else if (visible.length === 0 && query) {
-        body = h(EmptyState, {
-          icon: "search",
-          message: tr("noMatch"),
-          action: tr("clearSearch"),
-          onAction: () => {
-            set({ query: "" });
-            searchRef.current?.focus();
+        gesture.current = trackCanvasGesture(e, grip || e.target, {
+          paint: preview,
+          finish(dx, dy, moved) {
+            clear();
+            skipClick.current = Boolean(p) || moved;
+            if (!moved) {
+              if (p) setPlacing(p);
+              return;
+            }
+            if (p) {
+              const bounds = surface.current.getBoundingClientRect();
+              const x = startX + dx, y = startY + dy;
+              if (x >= bounds.left && x <= bounds.right && y >= bounds.top && y <= bounds.bottom) {
+                void move(p, p.x + dx / from.scale, p.y + dy / from.scale);
+              }
+            } else displayCamera({ ...from, x: from.x + dx, y: from.y + dy }, true);
+          },
+          cancel() {
+            clear();
+            if (!slot && world.current) displayCamera(from);
           }
         });
-      } else if (visible.length === 0) {
-        body = inArchive ? h(EmptyState, { icon: "archive", message: tr("archiveEmpty") }) : h(EmptyState, { icon: "note", message: tr("empty"), action: tr("writeFirstNote"), onAction: focusComposer });
-      } else if (split) {
-        body = h(
-          "div",
-          { className: "cb-split" },
-          h(Drawer, { key: selected.id, card: selected, inline: true }),
-          h(SplitResizer, { label: tr("resizePanes"), controls: "cb-main-detail" }),
-          h(
-            "nav",
-            { className: "cb-rail", "aria-label": tr("cards"), ...arrangement.listProps },
-            visible.map(renderNote)
-          )
-        );
-      } else {
-        body = h("div", { className: "cb-grid", ...arrangement.listProps }, visible.map(renderNote));
       }
+      function onClick(e) {
+        if (skipClick.current && e.detail) {
+          e.stopPropagation();
+          return;
+        }
+        if (e.target.closest(".cb-canvas-tools, .cb-canvas-prompt")) return;
+        if (placing) {
+          e.stopPropagation();
+          if (e.target.closest(".cb-drag-handle")?.closest("[data-canvas-id]")?.dataset.canvasId !== placing.id) {
+            const box = surface.current.getBoundingClientRect(), view = camera.current;
+            const target = e.target.getBoundingClientRect();
+            const x = e.detail ? e.clientX : target.left + target.width / 2;
+            const y = e.detail ? e.clientY : target.top + target.height / 2;
+            void move(
+              placing,
+              (x - box.left - view.x) / view.scale - cardWidth / 2,
+              (y - box.top - view.y) / view.scale - 24
+            );
+          }
+          setPlacing(null);
+        } else if (e.target.closest(".cb-drag-handle")) {
+          const id = e.target.closest("[data-canvas-id]").dataset.canvasId;
+          if (!pending.has(id)) setPlacing(places.get(id));
+        }
+      }
+      function revealFocus(e) {
+        if (!e.target.closest("[data-canvas-id]")) return;
+        const clip = surface.current.getBoundingClientRect();
+        const box = e.target.getBoundingClientRect();
+        const dx = box.right < clip.left || box.left > clip.right ? clip.left + clip.width / 2 - box.left - box.width / 2 : 0;
+        const dy = box.bottom < clip.top || box.top > clip.bottom ? clip.top + clip.height / 2 - box.top - box.height / 2 : 0;
+        if (dx || dy) {
+          const from = camera.current;
+          displayCamera({ ...from, x: from.x + dx, y: from.y + dy }, true);
+        }
+      }
+      function onKey(e) {
+        if (e.key === "Escape" && placing) {
+          e.preventDefault();
+          e.stopPropagation();
+          setPlacing(null);
+          return;
+        }
+        const delta = arrows[e.key];
+        const grip = e.target.closest(".cb-drag-handle");
+        if (!delta || !grip && e.target !== surface.current) return;
+        e.preventDefault();
+        const step = e.shiftKey ? 32 : 8;
+        if (grip) {
+          const p = places.get(grip.closest("[data-canvas-id]").dataset.canvasId);
+          setPlacing(null);
+          void move(p, p.x + delta[0] * step, p.y + delta[1] * step);
+        } else {
+          const from = camera.current;
+          displayCamera({ ...from, x: from.x - delta[0] * step * 3, y: from.y - delta[1] * step * 3 }, true);
+        }
+      }
+      const drawOrder = visible.slice().sort((a, b) => (places.get(a.id).z || 0) - (places.get(b.id).z || 0));
       return h(
         "div",
-        { className: "cb-root" },
-        h("style", null, stylesheet),
-        h(
-          "div",
-          { className: "cb-topbar" },
-          h(SectionTabs, { section: s.section, onChange: (section) => {
-            if (section === s.section) return;
-            if (section === "tree") controller.openIdeaTree(s.openCardId);
-            else controller.showBoard();
-          } }),
-          h(
-            "div",
-            { className: "cb-tools" },
-            h(
-              "button",
-              {
-                type: "button",
-                className: "cb-tool-btn cb-refresh",
-                disabled: s.phase === "loading",
-                title: tr("refreshBoard"),
-                "aria-label": tr("refreshBoard"),
-                onClick: () => void load()
-              },
-              h(Icon, { name: "refresh" })
-            ),
-            h(
-              "button",
-              {
-                type: "button",
-                className: "cb-tool-btn cb-archive-link",
-                title: archiveLabel,
-                "aria-label": archiveLabel,
-                onClick: () => {
-                  controller.changeBoardStatus(inArchive ? "active" : "archived");
-                  if (elements.board) elements.board.scrollTop = 0;
-                }
-              },
-              h(Icon, { name: inArchive ? "back" : "archive" }),
-              h("span", null, archiveLabel)
-            )
-          )
-        ),
-        h(
-          "header",
-          { className: "cb-head" },
-          h(
-            "div",
-            { className: "cb-heading" },
-            h("h1", { className: "cb-title" }, tr(inArchive ? "archiveBox" : tree ? "treeView" : "title")),
-            !tree && listed.length > 0 && h(
-              "span",
-              { className: "cb-count" },
-              query ? tr("matchedCount").replace("{n}", String(matches.length)).replace("{total}", String(listed.length)) : listed.length
-            )
-          ),
-          tree && root && h(
-            "label",
-            { className: "cb-root-picker" },
-            tr("treeCardPicker"),
-            h(
-              "select",
-              { value: root.id, onChange: (event) => controller.openIdeaTree(event.target.value) },
-              listed.map((card) => h("option", { key: card.id, value: card.id }, card.title))
-            )
-          ),
-          !tree && h("label", { className: "cb-search-box" }, h(Icon, { name: "search" }), h("input", {
-            ref: searchRef,
-            className: "cb-search",
-            type: "search",
-            value: s.query,
-            placeholder: tr("search"),
-            "aria-label": tr("search"),
-            "aria-keyshortcuts": "/",
-            onChange: (event) => set({ query: event.target.value })
-          }), h("kbd", { className: "cb-shortcut", "aria-hidden": true }, "/")),
-          !tree && h(
-            "div",
-            { className: "cb-views", role: "group", "aria-label": tr("layout") },
-            ["grid", "split"].map((view) => h(
-              "button",
-              {
-                key: view,
-                type: "button",
-                className: "cb-view-btn",
-                "aria-pressed": s.view === view,
-                onClick: () => changeView(view)
-              },
-              h(Icon, { name: view, size: 15 }),
-              tr(view === "grid" ? "gridView" : "splitView")
-            ))
-          )
-        ),
-        h(
-          "div",
-          {
-            id: "cb-tab-panel",
-            role: "tabpanel",
-            "aria-labelledby": "cb-tab-" + s.section,
-            className: split ? "cb-scroll cb-scroll-split" : "cb-scroll",
-            ref: (element) => {
-              elements.board = element;
-            }
-          },
-          s.error ? h(
-            "div",
-            { className: "cb-error", role: "alert" },
-            h("span", null, s.error),
-            h("button", {
-              type: "button",
-              className: "cb-btn",
-              onClick: () => {
-                set({ error: null });
-                void load();
-              }
-            }, tr("retry"))
-          ) : null,
-          body
-        ),
-        h(
-          "div",
-          { className: inArchive || tree ? "cb-toast-host" : split ? "cb-dock cb-dock-split" : "cb-dock" },
-          h(Toast),
-          !inArchive && !tree && h(Composer)
-        ),
-        !tree && !split && s.openCardId !== null ? h(Drawer, { card: findCard(s.openCardId) }) : null
-      );
-    }
-    function SidebarIcon({ size = 16, active }) {
-      return h(
-        "svg",
         {
-          width: size,
-          height: size,
-          viewBox: "0 0 16 16",
-          fill: "none",
-          "aria-hidden": "true"
+          className: "cb-free-canvas",
+          ref: surface,
+          tabIndex: 0,
+          role: "region",
+          "aria-label": tr("canvasView"),
+          onPointerDown,
+          onKeyDown: onKey,
+          onFocusCapture: revealFocus,
+          onClickCapture: onClick,
+          "data-placing": placing ? "" : void 0
         },
-        h("rect", { x: 1.6, y: 1.6, width: 12.8, height: 12.8, rx: 2, stroke: "currentColor", strokeWidth: active ? 1.8 : 1.2 }),
-        h("rect", { x: 3.6, y: 3.6, width: 4.4, height: 4.2, rx: 0.8, fill: "currentColor", opacity: 0.85 }),
-        h("rect", { x: 8.4, y: 3.6, width: 3.6, height: 3.2, rx: 0.8, fill: "currentColor", opacity: 0.55 }),
-        h("rect", { x: 4.4, y: 8.9, width: 4.2, height: 2.8, rx: 0.8, fill: "currentColor", opacity: 0.4 })
+        h("div", { className: "cb-canvas-ground", "aria-hidden": true }),
+        h("div", { className: "cb-canvas-world", ref: world }, drawOrder.map((card) => {
+          const saved = places.get(card.id), preview = pending.get(card.id);
+          const p = preview?.rev === saved.rev ? preview : saved;
+          return h("div", {
+            key: card.id,
+            className: "cb-canvas-slot",
+            "data-canvas-id": card.id,
+            style: { left: p.x, top: p.y, width: cardWidth, height: cardHeight }
+          }, renderNote(card));
+        })),
+        placing && h(
+          "div",
+          { className: "cb-canvas-prompt", role: "status" },
+          tr("canvasPlace"),
+          " ",
+          h("button", { type: "button", className: "cb-link", onClick: () => setPlacing(null) }, tr("cancel"))
+        ),
+        h(
+          "div",
+          { className: "cb-canvas-tools" },
+          h("button", { type: "button", className: "cb-btn", onClick: fit }, tr("canvasFit")),
+          h("button", { type: "button", className: "cb-btn", "aria-label": tr("canvasZoomOut"), onClick: () => zoom(1 / 1.25) }, "−"),
+          h("span", { ref: zoomLabel }),
+          h("button", { type: "button", className: "cb-btn", "aria-label": tr("canvasZoomIn"), onClick: () => zoom(1.25) }, "+")
+        )
       );
+    };
+  }
+
+  // src/client/network-model.js
+  var endpointKey = ({ cardId, nodeId }) => cardId + "/" + nodeId;
+  var rowHeight = 44;
+  var headerHeight = 48;
+  function buildNetwork(cards, threads, edges, folded, makeTree) {
+    const byCard = /* @__PURE__ */ new Map();
+    for (const thread of threads) {
+      if (!byCard.has(thread.cardId)) byCard.set(thread.cardId, []);
+      byCard.get(thread.cardId).push(thread);
     }
-    return { WhiteboardPage, SidebarIcon };
+    const nodes = /* @__PURE__ */ new Map();
+    const cardsInOrder = cards.filter((card) => card.status === "active" && !card.pendingAction).sort((a, b) => (a.createdAt || "").localeCompare(b.createdAt || "") || a.id.localeCompare(b.id));
+    const boxes = cardsInOrder.map((card) => {
+      const root = makeTree(card, byCard.get(card.id) || []).root;
+      const rows = [];
+      const stack = [{ node: root, parent: null, visibleParent: null, depth: 0 }];
+      while (stack.length) {
+        const { node, parent, visibleParent, depth } = stack.pop();
+        const archived = node !== root && Boolean(node.thread?.archivedAt);
+        const endpoint = { cardId: card.id, nodeId: node.id };
+        const key = endpointKey(endpoint);
+        const row = {
+          key,
+          endpoint,
+          parent,
+          title: node.title,
+          depth,
+          index: rows.length,
+          writable: !node.thread?.archivedAt,
+          representative: visibleParent || key,
+          hiddenEdges: /* @__PURE__ */ new Set(),
+          connections: [],
+          hasChildren: false
+        };
+        let nextVisibleParent = visibleParent;
+        if (!archived) {
+          nodes.set(key, row);
+          if (parent?.endpoint) {
+            let ancestor = parent;
+            while (ancestor && !nodes.has(ancestor.key)) ancestor = ancestor.parent;
+            if (ancestor) ancestor.hasChildren = true;
+          }
+          if (!visibleParent) rows.push(row);
+          if (folded.has(key)) nextVisibleParent ||= key;
+        }
+        for (let i = node.children.length - 1; i >= 0; i--) {
+          stack.push({
+            node: node.children[i],
+            parent: row,
+            visibleParent: nextVisibleParent,
+            depth: archived ? depth : depth + 1
+          });
+        }
+      }
+      return { card, rows };
+    });
+    const links = [];
+    for (const edge of edges || []) {
+      if (edge.deleted) continue;
+      const a = nodes.get(endpointKey(edge.a)), b = nodes.get(endpointKey(edge.b));
+      if (!a?.writable || !b?.writable) continue;
+      const link = { edge, a, b };
+      links.push(link);
+      const left = nodes.get(a.representative), right = nodes.get(b.representative);
+      left.connections.push(link);
+      if (left !== right) right.connections.push(link);
+      if (left !== a) left.hiddenEdges.add(edge.id);
+      if (right !== b) right.hiddenEdges.add(edge.id);
+    }
+    return { nodes, boxes, links };
+  }
+  function nodePath(row) {
+    const names = [];
+    for (let node = row; node; node = node.parent) names.push(node.title);
+    return names.reverse().join(" › ");
+  }
+  function layoutNetwork(boxes, width, positions) {
+    const narrow = width < 600;
+    const gutter = narrow ? 40 : 32;
+    const boxWidth = Math.min(238, Math.max(120, narrow ? width - gutter - 26 : width * 0.36));
+    const range = Math.max(0, width - 2 * gutter - boxWidth);
+    const bottoms = [22, narrow ? 22 : 56];
+    const result = /* @__PURE__ */ new Map();
+    for (const [i, { card, rows }] of boxes.entries()) {
+      const col = narrow ? 0 : i % 2;
+      const initial = { x: gutter + (col ? range : 0), y: bottoms[col] };
+      const saved = positions.get((narrow ? "n/" : "w/") + card.id);
+      const x = saved ? Math.min(gutter + range, Math.max(gutter, saved.x)) : initial.x;
+      const y = saved ? Math.max(16, saved.y) : initial.y;
+      const height = headerHeight + (rows.length - 1) * rowHeight;
+      result.set(card.id, { x, y, width: boxWidth, height, left: narrow || col === 1 });
+      bottoms[col] = Math.max(bottoms[col], y + height + 48);
+    }
+    return { boxes: result, narrow, gutter, maxX: gutter + range };
+  }
+  function portPoint(row, layout2) {
+    const box = layout2.boxes.get(row.endpoint.cardId);
+    return {
+      x: box.x + (box.left ? 0 : box.width),
+      y: box.y + (row.index ? headerHeight + (row.index - 0.5) * rowHeight : headerHeight / 2),
+      side: box.left ? -1 : 1
+    };
+  }
+  function wirePath(p, q, layout2, ordinal) {
+    if (p.x === q.x && p.y === q.y) return "";
+    const boxes = [...layout2.boxes.values()];
+    const intersects = (a, b, box) => Math.max(a.x, b.x) > box.x && Math.min(a.x, b.x) < box.x + box.width && Math.max(a.y, b.y) > box.y && Math.min(a.y, b.y) < box.y + box.height;
+    if (!layout2.narrow && p.side !== q.side && (q.x - p.x) * p.side > 24 && !boxes.some((box) => intersects(p, q, box))) {
+      const bend = Math.max(20, Math.abs(q.x - p.x) * 0.55);
+      return `M ${p.x} ${p.y} C ${p.x + p.side * bend} ${p.y}, ${q.x + q.side * bend} ${q.y}, ${q.x} ${q.y}`;
+    }
+    const gap2 = 14 + ordinal % 5 * 4;
+    const start = { x: p.x + p.side * gap2, y: p.y };
+    const end = { x: q.x + q.side * gap2, y: q.y };
+    const minX = boxes.reduce((low, box) => Math.min(low, box.x), Infinity);
+    const maxX = boxes.reduce((high, box) => Math.max(high, box.x + box.width), 0);
+    const rails = layout2.narrow ? [minX - gap2] : [start.x, end.x, (start.x + end.x) / 2, minX - gap2, maxX + gap2];
+    let best, score = Infinity;
+    function consider(midpoints) {
+      const points2 = [start, ...midpoints, end];
+      let cost = 0;
+      for (let i = 1; i < points2.length; i++) {
+        const a = points2[i - 1], b = points2[i];
+        cost += Math.abs(b.x - a.x) + Math.abs(b.y - a.y);
+        for (const box of boxes) if (intersects(a, b, box)) cost += 1e5;
+      }
+      if (cost < score) {
+        best = points2;
+        score = cost;
+      }
+    }
+    for (const x of rails) consider([{ x, y: p.y }, { x, y: q.y }]);
+    if (!layout2.narrow && score >= 1e5) {
+      for (const box of boxes) {
+        for (const y of [Math.max(4, box.y - gap2), box.y + box.height + gap2]) consider([{ x: start.x, y }, { x: end.x, y }]);
+      }
+    }
+    const points = [p, ...best, q].filter((pt, i, arr) => !i || pt.x !== arr[i - 1].x || pt.y !== arr[i - 1].y);
+    let path = "M " + p.x + " " + p.y;
+    for (let i = 1; i < points.length - 1; i++) {
+      const a = points[i - 1], b = points[i], c = points[i + 1];
+      const r = Math.min(10, Math.hypot(a.x - b.x, a.y - b.y) / 2, Math.hypot(c.x - b.x, c.y - b.y) / 2);
+      path += ` L ${b.x + Math.sign(a.x - b.x) * r} ${b.y + Math.sign(a.y - b.y) * r} Q ${b.x} ${b.y} ${b.x + Math.sign(c.x - b.x) * r} ${b.y + Math.sign(c.y - b.y) * r}`;
+    }
+    return path + " L " + q.x + " " + q.y;
+  }
+
+  // src/client/network-gestures.js
+  function watchNetworkPointers(map, handlers) {
+    let drag, frame = 0, latest, skipContext = false, suppressClick = false;
+    const abort = new AbortController();
+    const listen = (target, type, fn, capture = false) => target.addEventListener(type, fn, { signal: abort.signal, capture });
+    const local = (event) => {
+      const bounds = map.getBoundingClientRect();
+      return { x: event.clientX - bounds.x, y: event.clientY - bounds.y };
+    };
+    function release() {
+      cancelAnimationFrame(frame);
+      frame = 0;
+      if (drag?.handle.hasPointerCapture(drag.pointer)) drag.handle.releasePointerCapture(drag.pointer);
+      drag = null;
+    }
+    function paint() {
+      frame = 0;
+      if (drag?.type === "move") {
+        if (drag.moved) handlers.current.move(drag.id, latest.x - drag.start.x, latest.y - drag.start.y, drag.origin, false);
+      } else if (drag?.moved || handlers.current.pending()) {
+        handlers.current.preview(drag?.moved ? drag.id : void 0, latest);
+      }
+    }
+    function cancel() {
+      if (drag) suppressClick = true;
+      release();
+      handlers.current.cancel();
+    }
+    listen(map, "pointerdown", (event) => {
+      if (!event.isPrimary || event.button !== 0) return;
+      suppressClick = false;
+      const handle = event.target.closest("[data-port], [data-grip]");
+      if (!handle || handle.disabled) return;
+      const id = handle.dataset.port || handle.dataset.grip;
+      drag = {
+        handle,
+        id,
+        pointer: event.pointerId,
+        start: local(event),
+        moved: false,
+        type: handle.dataset.grip ? "move" : "wire",
+        origin: handlers.current.origin(id)
+      };
+      handle.setPointerCapture(event.pointerId);
+    });
+    listen(map, "pointermove", (event) => {
+      if (drag && drag.pointer !== event.pointerId) return;
+      latest = local(event);
+      if (drag && !drag.moved) drag.moved = Math.hypot(latest.x - drag.start.x, latest.y - drag.start.y) >= 5;
+      if (!drag?.moved && !handlers.current.pending() || frame) return;
+      frame = requestAnimationFrame(paint);
+    });
+    listen(map, "pointerup", (event) => {
+      if (!drag || drag.pointer !== event.pointerId) return;
+      const done = drag;
+      release();
+      if (!done.moved) return;
+      suppressClick = true;
+      const point = local(event);
+      if (done.type === "move") {
+        handlers.current.move(done.id, point.x - done.start.x, point.y - done.start.y, done.origin, true);
+        return;
+      }
+      const target = map.ownerDocument.elementFromPoint(event.clientX, event.clientY)?.closest("[data-network-row]");
+      if (target && map.contains(target)) handlers.current.connect(done.id, target.dataset.networkRow);
+      else handlers.current.cancel();
+    });
+    listen(map, "pointercancel", cancel);
+    listen(map, "lostpointercapture", (event) => {
+      if (drag?.pointer === event.pointerId) cancel();
+    });
+    listen(map, "mousedown", (event) => {
+      if (event.button !== 2) return;
+      skipContext = Boolean(drag?.type === "wire" || handlers.current.pending());
+      if (skipContext) {
+        event.preventDefault();
+        cancel();
+      }
+    }, true);
+    listen(map, "click", (event) => {
+      if (suppressClick && event.detail) {
+        suppressClick = false;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+      }
+    }, true);
+    listen(map, "contextmenu", (event) => {
+      event.preventDefault();
+      if (skipContext) {
+        skipContext = false;
+        return;
+      }
+      if (drag?.type === "wire" || handlers.current.pending()) {
+        cancel();
+        return;
+      }
+      if (!drag) handlers.current.context(event);
+    });
+    listen(map.ownerDocument, "keydown", (event) => {
+      if (event.key === "Escape" && !event.isComposing && (drag || handlers.current.pending())) {
+        event.preventDefault();
+        cancel();
+      }
+    });
+    return () => {
+      abort.abort();
+      release();
+    };
   }
 
   // src/client/views/turn-history.js
@@ -2462,7 +3061,7 @@
         current.current = null;
         setView(null);
       }
-      async function read() {
+      async function read2() {
         current.current?.abort();
         const request = new AbortController();
         current.current = request;
@@ -2489,7 +3088,7 @@
             className: "cb-link",
             "aria-expanded": expanded,
             "aria-controls": expanded ? contentId : void 0,
-            onClick: expanded ? close : read
+            onClick: expanded ? close : read2
           }, tr(expanded ? "turnHide" : "turnShow"))
         ),
         !hasSession && h("p", { className: "cb-turn-empty" }, tr("turnUnbound")),
@@ -2501,7 +3100,7 @@
           view.phase === "ready" && h(HistoryResult, { data: view.data }),
           h(
             "button",
-            { type: "button", className: "cb-btn", onClick: read },
+            { type: "button", className: "cb-btn", onClick: read2 },
             tr(view.phase === "error" ? "retry" : "turnRefresh")
           )
         )
@@ -2615,10 +3214,11 @@
         )
       );
     }
-    function Tree({ card, threads }) {
+    function Tree({ card, threads, initialTarget, onTargetRead }) {
       const { drawerError, archivedSessionIds } = controller.useStore();
       const { root, nodes } = useMemo(() => buildIdeaTree(card, threads), [card, threads]);
       const [selectedId, setSelected] = useState(() => {
+        if (initialTarget && nodes.has(initialTarget.nodeId)) return initialTarget.nodeId;
         try {
           return window.sessionStorage.getItem(selectionKey(card.id)) || card.id;
         } catch {
@@ -2626,7 +3226,7 @@
         }
       });
       const [collapsed, setCollapsed] = useState(() => /* @__PURE__ */ new Set());
-      const [form, setForm] = useState(null);
+      const [form, setForm] = useState(initialTarget?.addChild ? "child" : null);
       const [error, setError] = useState("");
       const [operation, setOperation] = useState(null);
       const busy = operation !== null;
@@ -2638,6 +3238,13 @@
       const mounted = useRef(false);
       React.useEffect(() => {
         mounted.current = true;
+        if (initialTarget) {
+          try {
+            window.sessionStorage.setItem(selectionKey(card.id), selectedId);
+          } catch {
+          }
+          onTargetRead?.();
+        }
         return () => {
           mounted.current = false;
         };
@@ -2906,9 +3513,849 @@
         )
       );
     }
-    return function IdeaTree({ card, threads }) {
-      return h(Tree, { key: card.id, card, threads });
+    return function IdeaTree(props) {
+      return h(Tree, { ...props, key: props.card.id });
     };
+  }
+
+  // src/client/network.css
+  var network_default = ".cb-network { position: relative; min-width: 0; }\n.cb-network-tools, .cb-network-actions, .cb-network-link {\n  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;\n}\n.cb-network-tools { justify-content: flex-end; margin-bottom: 8px; }\n.cb-network-map {\n  position: relative; isolation: isolate; overflow: hidden; border: 1px solid var(--dsw-alias-border-l1);\n  border-radius: 14px; background: radial-gradient(var(--dsw-alias-border-l1) 1px, transparent 1px) 0 0/16px 16px, var(--cb-canvas);\n}\n.cb-network-wires { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }\n.cb-wire { fill: none; stroke: var(--cb-accent); stroke-width: 2px; stroke-linejoin: round; }\n.cb-wire[data-emphasis] { stroke-width: 3.5px; }\n.cb-wire[data-muted] { opacity: .46; }\n.cb-wire[data-proxy], .cb-wire-preview { stroke-dasharray: 5 4; }\n.cb-wire-hit { fill: none; stroke: transparent; stroke-width: 14px; pointer-events: stroke; cursor: pointer; }\n.cb-network-card {\n  position: absolute; box-sizing: border-box; border-radius: 10px;\n  background: var(--cb-surface); box-shadow: 0 0 0 1px var(--dsw-alias-border-l2), 0 2px 6px var(--dsw-alias-border-l1);\n}\n.cb-network-card:focus-within { z-index: 1; }\n.cb-net-row {\n  box-sizing: border-box; position: relative; display: flex; align-items: center; gap: 3px;\n  height: 44px; padding: 0 15px 0 calc(13px + var(--cb-depth) * 8px); border-top: 1px solid var(--dsw-alias-border-l1);\n}\n.cb-net-row:first-child { height: 48px; border: 0; border-radius: 10px 10px 0 0; background: var(--cb-tonal); box-shadow: inset 0 3px var(--cb-net-kind); }\n.cb-net-row:only-child { border-radius: 10px; }\n.cb-net-row[data-selected] { box-shadow: inset 0 -2px var(--cb-accent); }\n.cb-net-row button { background: transparent; border: 0; color: inherit; font: inherit; padding: 0; cursor: pointer; }\n.cb-net-fold, .cb-net-branch { flex: 0 0 20px; color: var(--dsw-alias-label-secondary); text-align: center; }\n.cb-net-fold, .cb-net-title { min-height: 32px; }\n.cb-net-title { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; text-align: start; }\n.cb-net-row .cb-net-title[data-grip] { font-weight: 600; cursor: grab; touch-action: none; }\n.cb-net-group { max-width: 34%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--dsw-alias-label-secondary); }\n.cb-net-count { color: var(--cb-on-tonal); white-space: nowrap; }\n.cb-net-row .cb-net-port {\n  position: absolute; right: -13px; top: 50%; transform: translateY(-50%); width: 26px; height: 40px;\n  display: grid; place-items: center; cursor: crosshair; touch-action: none;\n}\n.cb-network-card[data-left] .cb-net-port { left: -13px; right: auto; }\n.cb-net-port::after { content: ''; width: 10px; height: 10px; border: 2px solid var(--cb-accent); border-radius: 50%; background: var(--cb-surface); }\n.cb-net-port[data-wired]::after { background: var(--cb-accent); box-shadow: inset 0 0 0 2px var(--cb-surface); }\n.cb-net-port[data-existing]::after { outline: 2px dashed var(--cb-accent); outline-offset: 2px; }\n.cb-net-port[aria-pressed=true]::after, .cb-net-port:hover::after { outline: 2px solid var(--cb-accent); outline-offset: 2px; }\n.cb-network-actions { padding: 10px 0; }\n.cb-network-actions p { margin: 0 auto 0 0; overflow-wrap: anywhere; color: var(--dsw-alias-label-secondary); }\n.cb-network-links { margin-bottom: 10px; max-height: 260px; overflow: auto; }\n.cb-network-link { padding: 5px 0; border-bottom: 1px solid var(--dsw-alias-border-l1); }\n.cb-network-link .cb-link { margin: 0; text-align: start; overflow-wrap: anywhere; }\n.cb-network-link .cb-btn { margin-inline-start: auto; }\n.cb-network-menu {\n  position: absolute; z-index: 10; box-sizing: border-box; width: min(320px, calc(100% - 8px));\n  display: grid; overflow: auto; gap: 4px; padding: 10px; border: 1px solid var(--dsw-alias-border-l2); border-radius: 10px;\n  background: var(--cb-surface); box-shadow: 0 5px 16px var(--dsw-alias-border-l1);\n}\n.cb-network-menu .cb-btn { white-space: normal; text-align: start; overflow-wrap: anywhere; }\n@media (pointer: coarse) {\n  .cb-net-row .cb-net-port { width: 38px; height: 44px; right: -19px; }\n  .cb-network-card[data-left] .cb-net-port { left: -19px; right: auto; }\n  .cb-net-fold, .cb-net-title, .cb-network-menu .cb-btn { min-height: 44px; }\n}\n";
+
+  // src/client/views/network.js
+  var positionKey = "dsh-cardbench.network.positions.v1";
+  var foldKey = "dsh-cardbench.network.folded.v1";
+  function read(key) {
+    try {
+      const value = JSON.parse(window.localStorage.getItem(key));
+      if (Array.isArray(value)) return value;
+    } catch {
+    }
+    return [];
+  }
+  function readPositions() {
+    return new Map(read(positionKey).filter((entry) => Array.isArray(entry) && typeof entry[0] === "string" && Number.isFinite(entry[1]?.x) && Number.isFinite(entry[1]?.y)));
+  }
+  function save(key, values) {
+    try {
+      window.localStorage.setItem(key, JSON.stringify([...values]));
+    } catch {
+    }
+  }
+  var edgeName = (link) => nodePath(link.a) + " ↔ " + nodePath(link.b);
+  function createNetworkView({ React, controller, tr, format }) {
+    const h = React.createElement;
+    const { useState, useMemo, useRef, useLayoutEffect, useEffect } = React;
+    const action = (text, fn, props) => h("button", { type: "button", className: "cb-btn", onClick: fn, ...props }, text);
+    return function Network({ initialCardId, onOpen }) {
+      const cards = controller.useStore((s) => s.cards);
+      const threads = controller.useStore((s) => s.threads);
+      const edges = controller.useStore((s) => s.edges);
+      const groups = controller.useStore((s) => s.groups);
+      const [folded, setFolded] = useState(() => new Set(read(foldKey)));
+      const [positions, setPositions] = useState(readPositions);
+      const [motion, setMotion] = useState(null);
+      const [width, setWidth] = useState(800);
+      const [picked, setPicked] = useState(() => endpointKey({ cardId: initialCardId, nodeId: initialCardId }));
+      const [pending, setPending] = useState(null);
+      const [cursor, setCursor] = useState(null);
+      const [selectedEdge, setSelectedEdge] = useState(null);
+      const [choices, setChoices] = useState(null);
+      const [showList, setShowList] = useState(false);
+      const [notice, setNotice] = useState("");
+      const [undo, setUndo] = useState(null);
+      const [busy, setBusy] = useState(false);
+      const map = useRef(null), menu = useRef(null), handlers = useRef(null);
+      const live = useRef(false), lock = useRef(false), focusAfter = useRef(null);
+      const graph = useMemo(() => buildNetwork(cards, threads, edges, folded, buildIdeaTree), [cards, threads, edges, folded]);
+      const layout2 = useMemo(() => layoutNetwork(graph.boxes, width, positions), [graph.boxes, width, positions]);
+      const scene = useMemo(() => {
+        if (!motion || !layout2.boxes.has(motion.id)) return layout2;
+        const boxes = new Map(layout2.boxes);
+        boxes.set(motion.id, { ...boxes.get(motion.id), ...motion.point });
+        return { ...layout2, boxes };
+      }, [layout2, motion]);
+      const selected = graph.nodes.get(picked);
+      const source = graph.nodes.get(pending);
+      const activeLink = graph.links.find((link) => link.edge.id === selectedEdge);
+      const undoCurrent = undo && edges.find((edge) => edge.id === undo.id);
+      const canUndo = undoCurrent?.deleted && undoCurrent.rev === undo?.rev;
+      const height = [...scene.boxes.values()].reduce((max, box) => Math.max(max, box.y + box.height + 30), 265);
+      useLayoutEffect(() => {
+        live.current = true;
+        const canvas = map.current;
+        const measure = () => setWidth(Math.round(canvas.clientWidth));
+        measure();
+        const observer = new ResizeObserver(measure);
+        observer.observe(canvas);
+        const stop = watchNetworkPointers(canvas, handlers);
+        return () => {
+          live.current = false;
+          observer.disconnect();
+          stop();
+        };
+      }, []);
+      useLayoutEffect(() => {
+        const key = focusAfter.current;
+        if (!key) return;
+        focusAfter.current = null;
+        const target = map.current?.querySelector('[data-select="' + CSS.escape(key) + '"]');
+        target?.focus({ preventScroll: true });
+        target?.scrollIntoView({ block: "nearest", inline: "nearest" });
+      }, [picked, folded]);
+      useEffect(() => {
+        if (!choices) return;
+        const dialog = menu.current;
+        if (!dialog) return;
+        dialog.querySelector(".cb-network-keep")?.focus({ preventScroll: true });
+        const outside = (e) => {
+          if (!dialog.contains(e.target)) setChoices(null);
+        };
+        const key = (e) => {
+          if (e.key !== "Escape") return;
+          e.preventDefault();
+          setChoices(null);
+          if (choices.origin?.isConnected) choices.origin.focus({ preventScroll: true });
+        };
+        document.addEventListener("pointerdown", outside, true);
+        document.addEventListener("keydown", key);
+        return () => {
+          document.removeEventListener("pointerdown", outside, true);
+          document.removeEventListener("keydown", key);
+        };
+      }, [choices]);
+      useEffect(() => {
+        if (pending && !source?.writable) {
+          setPending(null);
+          setCursor(null);
+        }
+      }, [pending, source]);
+      useEffect(() => {
+        if (!busy && undo && undoCurrent && !canUndo) {
+          setUndo(null);
+          setNotice(tr("netUndoExpired"));
+        }
+      }, [busy, undo, undoCurrent, canUndo]);
+      function cancel() {
+        setPending(null);
+        setCursor(null);
+        setMotion(null);
+        setNotice("");
+        setChoices(null);
+      }
+      async function write(verb, a, b, expectedRev) {
+        if (lock.current) return;
+        lock.current = true;
+        setBusy(true);
+        cancel();
+        setSelectedEdge(null);
+        try {
+          const receipt = await controller.changeEdge(verb, a.endpoint, b.endpoint, expectedRev);
+          if (!live.current || !receipt) return;
+          if (!receipt.changed) {
+            setNotice(tr(verb === "removeEdge" ? "netAlreadyRemoved" : "netExists"));
+            return;
+          }
+          setNotice(tr(verb === "removeEdge" ? "netRemoved" : "netAdded") + " · " + nodePath(a) + " ↔ " + nodePath(b));
+          setUndo(verb === "removeEdge" ? receipt.edge : null);
+        } catch (error) {
+          if (live.current) setNotice(error?.message || tr("errGeneric"));
+        } finally {
+          lock.current = false;
+          if (live.current) setBusy(false);
+        }
+      }
+      function connect(from, to) {
+        const a = graph.nodes.get(from), b = graph.nodes.get(to);
+        cancel();
+        if (!a?.writable || !b?.writable || from === to) {
+          setNotice(tr("netChooseDifferent"));
+          return;
+        }
+        const existing = graph.links.find((link) => link.a === a && link.b === b || link.a === b && link.b === a);
+        if (existing) {
+          setSelectedEdge(existing.edge.id);
+          setNotice(tr("netExists"));
+          return;
+        }
+        void write("addEdge", a, b);
+      }
+      function start(key) {
+        if (lock.current) return;
+        if (source) {
+          connect(source.key, key);
+          return;
+        }
+        setPending(key);
+        setCursor(null);
+        setChoices(null);
+        setNotice("");
+        setSelectedEdge(null);
+      }
+      function focus(row) {
+        cancel();
+        const next = new Set(folded);
+        for (let parent = row.parent; parent; parent = parent.parent) next.delete(parent.key);
+        focusAfter.current = row.key;
+        setPicked(row.key);
+        setSelectedEdge(null);
+        setFolded(next);
+        save(foldKey, next);
+      }
+      function toggle(row) {
+        cancel();
+        const next = new Set(folded);
+        if (next.has(row.key)) next.delete(row.key);
+        else next.add(row.key);
+        setFolded(next);
+        save(foldKey, next);
+      }
+      function move(id, dx, dy, origin, commit) {
+        if (!origin) return;
+        const point = {
+          x: Math.max(layout2.gutter, Math.min(layout2.maxX, Math.round(origin.x + dx))),
+          y: Math.max(12, Math.round(origin.y + dy))
+        };
+        if (!commit) {
+          setMotion({ id, point });
+          return;
+        }
+        const key = (layout2.narrow ? "n/" : "w/") + id;
+        setMotion(null);
+        setPositions((previous) => new Map(previous).set(key, point));
+        save(positionKey, readPositions().set(key, point));
+      }
+      function context(e) {
+        if (lock.current) return;
+        const key = e.target.closest("[data-network-row]")?.dataset.networkRow;
+        const row = graph.nodes.get(key);
+        let matches = row?.connections || [];
+        if (!row && e.target.closest("[data-edge]")) {
+          const ids = new Set(document.elementsFromPoint(e.clientX, e.clientY).map((el) => el.dataset?.edge));
+          matches = graph.links.filter((link) => ids.has(link.edge.id));
+        }
+        if (matches.length === 1) {
+          void write("removeEdge", matches[0].a, matches[0].b);
+          return;
+        }
+        if (matches.length > 1) {
+          const section = map.current.parentElement.getBoundingClientRect();
+          const viewport = map.current.closest(".cb-scroll").getBoundingClientRect();
+          const maxHeight = Math.max(96, Math.min(236, viewport.height - 12));
+          const anchor = e.target.getBoundingClientRect();
+          setChoices({
+            ids: matches.map((link) => link.edge.id),
+            origin: e.target.closest("button"),
+            maxHeight,
+            x: Math.max(4, Math.min((e.clientX || anchor.left) - section.left, section.width - 324)),
+            y: Math.max(viewport.top - section.top + 4, Math.min((e.clientY || anchor.bottom) - section.top, viewport.bottom - section.top - maxHeight - 4))
+          });
+        }
+      }
+      handlers.current = {
+        pending: () => Boolean(source),
+        origin: (id) => layout2.boxes.get(id),
+        cancel,
+        connect,
+        move,
+        context,
+        preview(key, point) {
+          if (lock.current) return;
+          if (key) {
+            setPending(key);
+            setNotice("");
+            setSelectedEdge(null);
+          }
+          setCursor(point);
+        }
+      };
+      function pathFor(link, index) {
+        const a = graph.nodes.get(link.a.representative), b = graph.nodes.get(link.b.representative);
+        const d = wirePath(portPoint(a, scene), portPoint(b, scene), scene, index);
+        if (!d) return null;
+        const emphasized = activeLink ? activeLink === link : a.key === picked || b.key === picked;
+        return h(
+          "g",
+          { key: link.edge.id },
+          h("path", {
+            d,
+            className: "cb-wire",
+            "data-emphasis": emphasized || void 0,
+            "data-muted": !emphasized && Boolean(activeLink || picked) || void 0,
+            "data-proxy": a !== link.a || b !== link.b || void 0
+          }),
+          h("path", { d, className: "cb-wire-hit", "data-edge": link.edge.id, onClick: () => {
+            if (handlers.current.pending()) {
+              cancel();
+              return;
+            }
+            setSelectedEdge(link.edge.id);
+            setPicked(null);
+            setNotice("");
+          } })
+        );
+      }
+      function renderCard({ card, rows }) {
+        const box = scene.boxes.get(card.id);
+        const groupId = cardGroupId(card, groups);
+        const group = format.groupLabel(groupId, groups);
+        return h(
+          "article",
+          {
+            key: card.id,
+            className: "cb-network-card",
+            "aria-label": card.title,
+            "data-card-id": card.id,
+            "data-left": box.left || void 0,
+            style: {
+              left: box.x,
+              top: box.y,
+              width: box.width,
+              "--cb-net-kind": format.kindColor(groupId)
+            }
+          },
+          rows.map((row) => {
+            const root = row.index === 0;
+            const linkedTarget = source && row.connections.some((link) => link.a === source && link.b === row || link.b === source && link.a === row);
+            const toggleText = tr(folded.has(row.key) ? "treeExpand" : "treeCollapse").replace("{title}", () => row.title);
+            const choose = () => source ? connect(source.key, row.key) : focus(row);
+            return h(
+              "div",
+              {
+                key: row.key,
+                className: "cb-net-row",
+                "data-network-row": row.key,
+                "data-selected": row.key === picked || void 0,
+                style: { "--cb-depth": Math.min(5, row.depth) }
+              },
+              row.hasChildren ? action(folded.has(row.key) ? "▸" : "▾", () => toggle(row), {
+                className: "cb-net-fold",
+                "data-fold": row.key,
+                "aria-expanded": !folded.has(row.key),
+                "aria-label": toggleText,
+                title: toggleText
+              }) : h("span", { className: "cb-net-branch", "aria-hidden": true }, root ? "" : "└"),
+              action(row.title, choose, {
+                className: "cb-net-title",
+                "data-select": row.key,
+                "data-grip": root ? card.id : void 0,
+                title: root ? tr("netMoveTitle") : nodePath(row),
+                onKeyDown: root ? (e) => {
+                  const delta = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key];
+                  if (delta) {
+                    e.preventDefault();
+                    const step = e.shiftKey ? 32 : 8;
+                    move(card.id, step * delta[0], step * delta[1], box, true);
+                  }
+                } : void 0
+              }),
+              root && h("small", { className: "cb-net-group", title: group }, group),
+              row.hiddenEdges.size > 0 && h(
+                "small",
+                { className: "cb-net-count", title: tr("netHidden") },
+                tr("netHiddenCount").replace("{n}", String(row.hiddenEdges.size))
+              ),
+              action(null, () => start(row.key), {
+                className: "cb-net-port",
+                "data-port": row.key,
+                disabled: busy || !row.writable,
+                "aria-label": tr("netPort") + " · " + nodePath(row) + (linkedTarget ? " · " + tr("netExists") : ""),
+                "aria-pressed": row.key === pending,
+                "data-existing": linkedTarget || void 0,
+                "data-wired": row.connections.length > 0 || void 0
+              })
+            );
+          })
+        );
+      }
+      const wireElements = useMemo(() => graph.links.map(pathFor), [graph, scene, picked, activeLink]);
+      const preview = source && cursor ? portPoint(graph.nodes.get(source.representative), scene) : null;
+      const undoA = undo && graph.nodes.get(endpointKey(undo.a)), undoB = undo && graph.nodes.get(endpointKey(undo.b));
+      const chooseLinks = choices && graph.links.filter((link) => choices.ids.includes(link.edge.id));
+      return h(
+        "section",
+        { className: "cb-network", "aria-label": tr("treeNetwork") },
+        h("style", null, network_default),
+        h(
+          "div",
+          { className: "cb-network-tools" },
+          action(tr("netLinks") + " · " + graph.links.length, () => setShowList(!showList), { "aria-expanded": showList })
+        ),
+        showList && h(
+          "div",
+          { className: "cb-network-links" },
+          !graph.links.length && h("p", null, tr("netEmpty")),
+          graph.links.map((link) => h(
+            "div",
+            { key: link.edge.id, className: "cb-network-link" },
+            action(nodePath(link.a), () => focus(link.a), { className: "cb-link" }),
+            "↔",
+            action(nodePath(link.b), () => focus(link.b), { className: "cb-link" }),
+            action(tr("netRemove"), () => write("removeEdge", link.a, link.b), {
+              disabled: busy,
+              "aria-label": tr("netRemove") + " · " + edgeName(link)
+            })
+          ))
+        ),
+        h(
+          "div",
+          { ref: map, className: "cb-network-map", style: { height } },
+          h(
+            "svg",
+            { className: "cb-network-wires", "aria-hidden": true },
+            wireElements,
+            preview && h("path", { className: "cb-wire cb-wire-preview", d: "M " + preview.x + " " + preview.y + " L " + cursor.x + " " + cursor.y })
+          ),
+          graph.boxes.map(renderCard)
+        ),
+        h(
+          "div",
+          { className: "cb-network-actions" },
+          h("p", { role: "status" }, notice || (source ? tr("netLinking").replace("{title}", () => nodePath(source)) : activeLink ? edgeName(activeLink) : selected ? nodePath(selected) : tr("netHint"))),
+          source ? action(tr("cancel"), cancel) : activeLink ? action(tr("netRemove"), () => write("removeEdge", activeLink.a, activeLink.b), { disabled: busy }) : selected && h(
+            React.Fragment,
+            null,
+            action(tr("netOpen"), () => onOpen(selected.endpoint, false)),
+            selected.writable && action(tr("treeAddChild"), () => onOpen(selected.endpoint, true))
+          ),
+          undoA?.writable && undoB?.writable && canUndo && action(tr("undo"), () => write("addEdge", undoA, undoB, undo.rev), { disabled: busy })
+        ),
+        chooseLinks?.length > 0 && h(
+          "section",
+          {
+            ref: menu,
+            role: "dialog",
+            "aria-label": tr("netChooseLink"),
+            className: "cb-network-menu",
+            style: { left: choices.x, top: choices.y, maxHeight: choices.maxHeight }
+          },
+          h("strong", null, tr("netChooseLink")),
+          chooseLinks.map((link) => action(
+            edgeName(link),
+            () => write("removeEdge", link.a, link.b),
+            { key: link.edge.id, disabled: busy }
+          )),
+          action(tr("cancel"), () => {
+            setChoices(null);
+            choices.origin?.focus();
+          }, { className: "cb-btn cb-network-keep" })
+        )
+      );
+    };
+  }
+
+  // src/client/views/page.js
+  function createBoardViews({ React, controller, tr, format, notes, Drawer, IdeaTree, useArrangement, stylesheet, SplitResizer }) {
+    const h = React.createElement;
+    const Icon = createBoardIcon(React);
+    const FreeCanvas = createFreeCanvas({ React, tr, controller });
+    const Network = createNetworkView({ React, controller, tr, format });
+    const {
+      changeView,
+      getSnapshot,
+      set,
+      useStore,
+      load,
+      focusComposer,
+      findCard,
+      openCard,
+      closeDrawer,
+      elements
+    } = controller;
+    const { groupLabel, relTime } = format;
+    const { NoteCard, Composer, GroupPicker } = notes;
+    const boardFields = [
+      "cards",
+      "threads",
+      "section",
+      "view",
+      "phase",
+      "error",
+      "boardStatus",
+      "query",
+      "openCardId",
+      "treeCardId",
+      "busy",
+      "discussBusy",
+      "noteErrors",
+      "groups",
+      "groupFilter"
+    ];
+    let boardSnapshot;
+    function selectBoard(state) {
+      if (!boardSnapshot || boardFields.some((key) => state[key] !== boardSnapshot[key])) {
+        boardSnapshot = Object.fromEntries(boardFields.map((key) => [key, state[key]]));
+      }
+      return boardSnapshot;
+    }
+    function SectionTabs({ section, onChange }) {
+      const sections = ["board", "tree"];
+      function onKeyDown(event) {
+        let next;
+        if (event.key === "Home") next = "board";
+        else if (event.key === "End") next = "tree";
+        else if (event.key === "ArrowLeft" || event.key === "ArrowRight") next = section === "board" ? "tree" : "board";
+        else return;
+        event.preventDefault();
+        event.currentTarget.querySelector("#cb-tab-" + next)?.focus();
+        onChange(next);
+      }
+      return h(
+        "div",
+        { className: "cb-tabs", role: "tablist", "aria-label": tr("tabViews"), onKeyDown },
+        sections.map((id) => h("button", {
+          key: id,
+          id: "cb-tab-" + id,
+          type: "button",
+          role: "tab",
+          className: "cb-tab",
+          "aria-selected": id === section,
+          "aria-controls": "cb-tab-panel",
+          tabIndex: id === section ? 0 : -1,
+          onClick: () => onChange(id)
+        }, h(Icon, { name: id }), tr(id === "board" ? "boardTab" : "ideaTreeTab")))
+      );
+    }
+    function EmptyState({ icon, message, action, onAction }) {
+      return h(
+        "div",
+        { className: "cb-empty" },
+        h("span", { className: "cb-empty-mark" }, h(Icon, { name: icon, size: 32 })),
+        h("p", null, message),
+        action && h("button", { type: "button", className: "cb-btn", onClick: onAction }, action)
+      );
+    }
+    function Toast() {
+      const s = useStore();
+      const toast = s.toast;
+      if (!toast) return null;
+      return h(
+        "div",
+        { className: "cb-toast", role: "status" },
+        h("span", null, toast.message),
+        toast.actionLabel ? h("button", {
+          type: "button",
+          className: "cb-toast-action",
+          disabled: s.busy || s.discussBusy,
+          onClick: () => {
+            const action = toast.action;
+            set({ toast: null });
+            void action?.();
+          }
+        }, toast.actionLabel) : null
+      );
+    }
+    function WhiteboardPage() {
+      const s = useStore(selectBoard);
+      const panelRef = React.useRef(null);
+      const searchRef = React.useRef(null);
+      const [nodeMode, setNodeMode] = React.useState("outline");
+      const [outlineTarget, setOutlineTarget] = React.useState(null);
+      React.useEffect(() => {
+        if (s.section === "board") setNodeMode("outline");
+      }, [s.section]);
+      const [, setMinute] = React.useState(() => Math.floor(Date.now() / 6e4));
+      React.useEffect(() => {
+        const stop = globalThis.document ? watchBoard((options) => {
+          setMinute(Math.floor(Date.now() / 6e4));
+          return load(options);
+        }) : void 0;
+        if (!globalThis.document && getSnapshot().phase === "idle") void load();
+        return () => {
+          stop?.();
+          controller.leavePage();
+        };
+      }, []);
+      React.useEffect(() => {
+        const panel = panelRef.current;
+        const doc = panel?.ownerDocument;
+        if (doc && doc.activeElement === doc.body) panel.focus({ preventScroll: true });
+      }, []);
+      function handlePanelKey(event) {
+        if (event.defaultPrevented || event.nativeEvent.isComposing || event.metaKey || event.ctrlKey || event.altKey) return;
+        if (s.section !== "board") return;
+        const target = event.target;
+        if (!event.currentTarget.contains(target)) return;
+        const dialog = target.closest('dialog, [role="dialog"], [role="alertdialog"]');
+        if (dialog && !dialog.classList.contains("cb-drawer")) return;
+        if (target.tagName === "SELECT") return;
+        const typing = target.matches("input,textarea") || target.isContentEditable;
+        const drawerOpen = s.view !== "split" && s.openCardId !== null;
+        if (event.key === "Escape" && (drawerOpen || typing)) {
+          if (drawerOpen) closeDrawer();
+          else event.currentTarget.focus({ preventScroll: true });
+        } else if (!typing && !drawerOpen && event.key.toLowerCase() === "n" && s.boardStatus === "active") {
+          focusComposer();
+        } else if (!typing && !drawerOpen && event.key === "/") {
+          searchRef.current?.focus();
+        } else return;
+        event.preventDefault();
+        event.stopPropagation();
+      }
+      const inArchive = s.boardStatus === "archived";
+      const tree = s.section === "tree";
+      const graph = tree && !inArchive && nodeMode === "network";
+      const archiveLabel = inArchive ? tr(tree ? "backToActiveCards" : "backToBoard") : tr("archiveBox");
+      const split = !tree && s.view === "split";
+      const canvas = !tree && s.view === "canvas";
+      const listed = React.useMemo(
+        () => s.cards.filter((card) => card.status === s.boardStatus),
+        [s.cards, s.boardStatus]
+      );
+      const query = s.query.trim().toLowerCase();
+      const localeKey = tr("title");
+      const searchText = React.useMemo(() => /* @__PURE__ */ new WeakMap(), [localeKey, s.groups]);
+      const filtered = React.useMemo(() => tree || s.groupFilter === ALL_GROUPS ? listed : listed.filter((card) => cardGroupId(card, s.groups) === s.groupFilter), [listed, tree, s.groups, s.groupFilter]);
+      const matches = React.useMemo(() => query ? filtered.filter((card) => {
+        if (!searchText.has(card)) {
+          const fields = [card.title, card.body, groupLabel(cardGroupId(card, s.groups), s.groups)];
+          for (const block of card.blocks ?? []) fields.push(block.type, block.source?.provider, block.source?.label, block.source?.externalId);
+          searchText.set(card, fields.join("\n").toLowerCase());
+        }
+        return searchText.get(card).includes(query);
+      }) : filtered, [filtered, query, searchText]);
+      const arrangement = useArrangement(listed, matches, tree ? "tree" : s.view);
+      const visible = arrangement.orderedCards;
+      const selected = visible.find((card) => card.id === s.openCardId) || visible[0];
+      const selectedId = selected?.id ?? null;
+      const root = listed.find((card) => card.id === s.treeCardId) ?? listed[0];
+      React.useEffect(() => {
+        if (tree && root && root.id !== s.treeCardId) controller.openIdeaTree(root.id);
+      }, [tree, root?.id, s.treeCardId]);
+      React.useEffect(() => {
+        if (!split || selectedId === getSnapshot().openCardId) return;
+        if (selectedId === null) closeDrawer();
+        else openCard(selectedId);
+      }, [split, selectedId, s.openCardId]);
+      function renderNote(card) {
+        const groupId = cardGroupId(card, s.groups);
+        return h(NoteCard, {
+          groupId,
+          groupName: groupLabel(groupId, s.groups),
+          key: card.id,
+          card,
+          compact: split,
+          canvas,
+          current: split && card.id === selectedId,
+          threads: controller.getThreadsFor(card.id),
+          error: s.noteErrors[card.id],
+          busy: s.busy || s.discussBusy,
+          timeLabel: relTime(card.updatedAt),
+          localeKey
+        });
+      }
+      let body;
+      if (s.phase === "error" && s.cards.length === 0) {
+        body = null;
+      } else if ((s.phase === "loading" || s.phase === "idle") && s.cards.length === 0) {
+        body = h("div", { className: "cb-empty" }, tr("loading"));
+      } else if (graph && root) {
+        body = h(Network, { initialCardId: root.id, onOpen(node, addChild) {
+          setOutlineTarget({ ...node, addChild });
+          controller.openIdeaTree(node.cardId);
+          setNodeMode("outline");
+        } });
+      } else if (tree) {
+        body = root ? h(IdeaTree, {
+          key: root.id,
+          card: root,
+          threads: controller.getNodesFor(root.id),
+          initialTarget: outlineTarget?.cardId === root.id ? outlineTarget : null,
+          onTargetRead: () => setOutlineTarget(null)
+        }) : h(EmptyState, { icon: inArchive ? "archive" : "tree", message: tr(inArchive ? "archiveEmpty" : "treeEmpty") });
+      } else if (visible.length === 0 && query) {
+        body = h(EmptyState, {
+          icon: "search",
+          message: tr("noMatch"),
+          action: tr("clearSearch"),
+          onAction: () => {
+            set({ query: "" });
+            searchRef.current?.focus();
+          }
+        });
+      } else if (visible.length === 0 && s.groupFilter !== ALL_GROUPS) {
+        body = h(EmptyState, {
+          icon: "note",
+          message: tr("groupEmpty"),
+          action: tr("allGroups"),
+          onAction: () => controller.filterGroup(ALL_GROUPS)
+        });
+      } else if (visible.length === 0) {
+        body = inArchive ? h(EmptyState, { icon: "archive", message: tr("archiveEmpty") }) : h(EmptyState, { icon: "note", message: tr("empty"), action: tr("writeFirstNote"), onAction: focusComposer });
+      } else if (canvas) {
+        body = h(FreeCanvas, { key: s.boardStatus, cards: s.cards, visible, renderNote, scope: s.boardStatus });
+      } else if (split) {
+        body = h(
+          "div",
+          { className: "cb-split" },
+          h(Drawer, { key: selected.id, card: selected, inline: true }),
+          h(SplitResizer, { label: tr("resizePanes"), controls: "cb-main-detail" }),
+          h(
+            "nav",
+            { className: "cb-rail", "aria-label": tr("cards"), ...arrangement.listProps },
+            visible.map(renderNote)
+          )
+        );
+      } else {
+        body = h("div", { className: "cb-grid", ...arrangement.listProps }, visible.map(renderNote));
+      }
+      return h(
+        "div",
+        { className: "cb-root", ref: panelRef, tabIndex: -1, onKeyDown: handlePanelKey },
+        h("style", null, stylesheet),
+        h(
+          "div",
+          { className: "cb-topbar" },
+          h(SectionTabs, { section: s.section, onChange: (section) => {
+            if (section === s.section) return;
+            if (section === "tree") controller.openIdeaTree(s.openCardId);
+            else controller.showBoard();
+          } }),
+          h(
+            "div",
+            { className: "cb-tools" },
+            h(
+              "button",
+              {
+                type: "button",
+                className: "cb-tool-btn cb-refresh",
+                disabled: s.phase === "loading",
+                title: tr("refreshBoard"),
+                "aria-label": tr("refreshBoard"),
+                onClick: () => void load()
+              },
+              h(Icon, { name: "refresh" })
+            ),
+            h(
+              "button",
+              {
+                type: "button",
+                className: "cb-tool-btn cb-archive-link",
+                title: archiveLabel,
+                "aria-label": archiveLabel,
+                onClick: () => {
+                  controller.changeBoardStatus(inArchive ? "active" : "archived");
+                  if (elements.board) elements.board.scrollTop = 0;
+                }
+              },
+              h(Icon, { name: inArchive ? "back" : "archive" }),
+              h("span", null, archiveLabel)
+            )
+          )
+        ),
+        h(
+          "header",
+          { className: "cb-head" },
+          h(
+            "div",
+            { className: "cb-heading" },
+            h("h1", { className: "cb-title" }, tr(inArchive ? "archiveBox" : graph ? "treeNetwork" : tree ? "treeView" : "title")),
+            !tree && listed.length > 0 && h(
+              "span",
+              { className: "cb-count" },
+              query || s.groupFilter !== ALL_GROUPS ? tr("matchedCount").replace("{n}", String(matches.length)).replace("{total}", String(listed.length)) : listed.length
+            )
+          ),
+          tree && !inArchive && root && h(
+            "div",
+            { className: "cb-views", role: "group", "aria-label": tr("ideaTreeTab") },
+            ["outline", "network"].map((mode) => h("button", {
+              key: mode,
+              type: "button",
+              className: "cb-view-btn",
+              "aria-pressed": mode === nodeMode,
+              onClick: () => setNodeMode(mode)
+            }, tr(mode === "outline" ? "treeOutline" : "treeNetwork")))
+          ),
+          tree && !graph && root && h(
+            "label",
+            { className: "cb-root-picker" },
+            tr("treeCardPicker"),
+            h(
+              "select",
+              { value: root.id, onChange: (event) => controller.openIdeaTree(event.target.value) },
+              listed.map((card) => h("option", { key: card.id, value: card.id }, card.title))
+            )
+          ),
+          !tree && h(GroupPicker, { mode: "filter", value: s.groupFilter, onChange: controller.filterGroup }),
+          !tree && h("label", { className: "cb-search-box" }, h(Icon, { name: "search" }), h("input", {
+            ref: searchRef,
+            className: "cb-search",
+            type: "search",
+            value: s.query,
+            placeholder: tr("search"),
+            "aria-label": tr("search"),
+            "aria-keyshortcuts": "/",
+            onChange: (event) => set({ query: event.target.value })
+          }), h("kbd", { className: "cb-shortcut", "aria-hidden": true }, "/")),
+          !tree && h(
+            "div",
+            { className: "cb-views", role: "group", "aria-label": tr("layout") },
+            ["grid", "split", "canvas"].map((view) => h(
+              "button",
+              {
+                key: view,
+                type: "button",
+                className: "cb-view-btn",
+                "aria-pressed": s.view === view,
+                onClick: () => changeView(view)
+              },
+              h(Icon, { name: view, size: 15 }),
+              tr(view + "View")
+            ))
+          )
+        ),
+        h(
+          "div",
+          {
+            id: "cb-tab-panel",
+            role: "tabpanel",
+            "aria-labelledby": "cb-tab-" + s.section,
+            className: split ? "cb-scroll cb-scroll-split" : canvas ? "cb-scroll cb-scroll-canvas" : "cb-scroll",
+            ref: (element) => {
+              elements.board = element;
+            }
+          },
+          s.error ? h(
+            "div",
+            { className: "cb-error", role: "alert" },
+            h("span", null, s.error),
+            h("button", {
+              type: "button",
+              className: "cb-btn",
+              onClick: () => {
+                set({ error: null });
+                void load();
+              }
+            }, tr("retry"))
+          ) : null,
+          body
+        ),
+        h(
+          "div",
+          { className: inArchive || tree ? "cb-toast-host" : split ? "cb-dock cb-dock-split" : "cb-dock" },
+          h(Toast),
+          !inArchive && !tree && h(Composer)
+        ),
+        !tree && !split && s.openCardId !== null ? h(Drawer, { card: findCard(s.openCardId) }) : null
+      );
+    }
+    function SidebarIcon({ size = 16, active }) {
+      return h(
+        "svg",
+        {
+          width: size,
+          height: size,
+          viewBox: "0 0 16 16",
+          fill: "none",
+          "aria-hidden": "true"
+        },
+        h("rect", { x: 1.6, y: 1.6, width: 12.8, height: 12.8, rx: 2, stroke: "currentColor", strokeWidth: active ? 1.8 : 1.2 }),
+        h("rect", { x: 3.6, y: 3.6, width: 4.4, height: 4.2, rx: 0.8, fill: "currentColor", opacity: 0.85 }),
+        h("rect", { x: 8.4, y: 3.6, width: 3.6, height: 3.2, rx: 0.8, fill: "currentColor", opacity: 0.55 }),
+        h("rect", { x: 4.4, y: 8.9, width: 4.2, height: 2.8, rx: 0.8, fill: "currentColor", opacity: 0.4 })
+      );
+    }
+    return { WhiteboardPage, SidebarIcon };
   }
 
   // src/client/split-resizer.js
@@ -3056,6 +4503,44 @@
   // src/client/labels.js
   var labels = {
     zh: {
+      netAlreadyRemoved: "这条关联已被解除。",
+      netUndoExpired: "这条关联已再次更改，先前的撤销已失效。",
+      treeOutline: "大纲",
+      treeNetwork: "关系图",
+      netLinks: "关联列表",
+      netOpen: "打开节点",
+      netHint: "点两个端口或拖线建立关联。右键连线可解除。",
+      netEmpty: "还没有关联",
+      netChooseDifferent: "请选择两个不同的活动端点。",
+      netExists: "这两个端点已有连线。",
+      netAdded: "已关联",
+      netRemoved: "已解除关联",
+      netRemove: "解除关联",
+      netPort: "关联端口",
+      netChooseLink: "选择要解除的关联",
+      netLinking: "选择「{title}」的另一端，右键或 Esc 取消。",
+      netHidden: "收起的节点涉及的关联数",
+      netHiddenCount: "{n} 线",
+      netMoveTitle: "拖动卡名或按方向键移动卡片",
+      allGroups: "全部分组",
+      ungrouped: "未分组",
+      chooseGroup: "选择分组",
+      filterGroups: "筛选分组",
+      manageGroups: "管理分组",
+      newGroup: "＋ 新建分组",
+      createGroup: "创建",
+      groupName: "分组名称",
+      renameGroup: "编辑分组",
+      editGroupName: "编辑分组 {name}",
+      backToGroups: "返回",
+      deleteGroup: "删除分组",
+      confirmDeleteGroup: "确认删除",
+      groupNameTaken: "这个分组名称已被使用。",
+      groupUnavailable: "分组已删除，请重新选择。",
+      deleteGroupImpact: "「{name}」有 {active} 张在板卡片、{archived} 张归档卡片。删除后均归入「未分组」，归档状态保留。",
+      postedOtherGroup: "便签已贴到所选分组。",
+      showGroup: "查看该组",
+      groupEmpty: "此分组中还没有卡片。",
       errIncompleteResponse: "DSH 回执不完整，请重试原操作。",
       refreshBoard: "刷新白板",
       pendingDiscussion: "有一次未完成的开聊",
@@ -3135,6 +4620,13 @@
       layout: "白板布局",
       resizePanes: "调整主窗宽度",
       gridView: "网格",
+      canvasView: "自由画布",
+      canvasMove: "移动「{title}」。拖动手柄、按方向键，或先点手柄再点落点。",
+      canvasPlace: "点选卡片的落点，或按 Esc 取消。",
+      canvasFit: "适应画布",
+      canvasZoomIn: "放大",
+      canvasZoomOut: "缩小",
+      canvasConflict: "其他窗口已移动这张卡片。已显示最新位置，可再次移动。",
       splitView: "并排",
       cards: "便签列表",
       moveCard: "移动「{title}」。拖动或按方向键，Home / End 移至首尾。",
@@ -3214,6 +4706,44 @@
       forkHint: "继承这条讨论到当前为止的上下文"
     },
     en: {
+      netAlreadyRemoved: "This connection was already removed.",
+      netUndoExpired: "The connection changed again. The earlier removal can no longer be undone.",
+      treeOutline: "Outline",
+      treeNetwork: "Network",
+      netLinks: "Connections",
+      netOpen: "Open node",
+      netHint: "Click two ports or drag to connect. Right-click a connection to remove it.",
+      netEmpty: "No connections yet",
+      netChooseDifferent: "Choose two different active endpoints.",
+      netExists: "These endpoints are already connected.",
+      netAdded: "Connected",
+      netRemoved: "Connection removed",
+      netRemove: "Disconnect",
+      netPort: "Connection port",
+      netChooseLink: "Choose a connection to remove",
+      netLinking: "Choose another endpoint for “{title}”. Right-click or press Esc to cancel.",
+      netHidden: "Connections on collapsed nodes",
+      netHiddenCount: "{n} linked",
+      netMoveTitle: "Drag the title or use arrow keys to move this card",
+      allGroups: "All groups",
+      ungrouped: "Ungrouped",
+      chooseGroup: "Choose group",
+      filterGroups: "Filter by group",
+      manageGroups: "Manage groups",
+      newGroup: "+ New group",
+      createGroup: "Create",
+      groupName: "Group name",
+      renameGroup: "Edit group",
+      editGroupName: "Edit group {name}",
+      backToGroups: "Back",
+      deleteGroup: "Delete group",
+      confirmDeleteGroup: "Confirm deletion",
+      groupNameTaken: "This group name is already in use.",
+      groupUnavailable: "This group was deleted. Choose another group.",
+      deleteGroupImpact: "“{name}” has {active} active and {archived} archived cards. They will become ungrouped and keep their archive status.",
+      postedOtherGroup: "Note posted to the selected group.",
+      showGroup: "View group",
+      groupEmpty: "There are no cards in this group yet.",
       errIncompleteResponse: "The DSH response was incomplete. Retry the same operation.",
       refreshBoard: "Refresh board",
       pendingDiscussion: "Unfinished discussion",
@@ -3293,6 +4823,13 @@
       layout: "Board layout",
       resizePanes: "Resize main pane",
       gridView: "Grid",
+      canvasView: "Free canvas",
+      canvasMove: "Move “{title}”. Drag, use the arrow keys, or click the handle and then a destination.",
+      canvasPlace: "Choose a position for the card, or press Escape to cancel.",
+      canvasFit: "Fit cards",
+      canvasZoomIn: "Zoom in",
+      canvasZoomOut: "Zoom out",
+      canvasConflict: "This card moved in another window. Its latest position is shown. You can move it again.",
       splitView: "Split",
       cards: "Note list",
       moveCard: "Move “{title}”. Drag or use arrow keys. Home / End moves to either end.",
@@ -4069,6 +5606,9 @@
   // src/client/split-resizer.css
   var split_resizer_default = '.cb-split-resizer { display: none; }\n@container cardbench (width > 660px) {\n  .cb-split {\n    grid-template-columns: minmax(0, var(--cb-primary-width, 65%)) 12px minmax(0, 1fr);\n    grid-template-areas: "detail resizer rail";\n    column-gap: 0;\n  }\n  .cb-split-resizer {\n    grid-area: resizer;\n    display: grid;\n    place-items: center;\n    cursor: col-resize;\n    touch-action: none;\n    user-select: none;\n    outline-offset: -2px;\n  }\n  .cb-split-resizer::after {\n    content: "";\n    width: 3px;\n    height: 32px;\n    border-radius: 3px;\n    background: var(--dsw-alias-border-l1);\n  }\n  .cb-split-resizer:is(:hover, :focus-visible, [data-dragging])::after {\n    background: var(--cb-accent);\n  }\n  .cb-split-resizer:focus-visible { outline: 2px solid var(--dsw-alias-border-selected); }\n}\n';
 
+  // src/client/free-canvas.css
+  var free_canvas_default = ".cb-scroll-canvas { display:flex; flex-direction:column; padding:0 var(--cb-gutter) 8px; }\n.cb-free-canvas {\n  flex:1 0 170px; min-width:0; position:relative; isolation:isolate; overflow:clip;\n  border:1px solid var(--dsw-alias-border-l1); border-radius:var(--cb-radius);\n  background:var(--dsw-alias-bg-base);\n}\n.cb-canvas-ground {\n  position:absolute; inset:0; cursor:grab; touch-action:none;\n  background-image:radial-gradient(circle,var(--dsw-alias-border-l2) 1px,transparent 1.1px);\n  background-size:18px 18px;\n}\n.cb-canvas-ground:active { cursor:grabbing; }\n.cb-canvas-world { position:absolute; inset:0; transform-origin:0 0; pointer-events:none; }\n.cb-canvas-slot { position:absolute; pointer-events:auto; }\n.cb-canvas-slot[data-held] { z-index:2; pointer-events:none; }\n.cb-canvas-slot:focus-within { z-index:1; }\n.cb-canvas-slot .cb-note { height:100%; overflow:hidden; }\n.cb-canvas-slot .cb-note-open { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; overflow:hidden; }\n.cb-canvas-slot .cb-note-body, .cb-canvas-slot .cb-blocks { min-height:0; overflow:hidden; }\n.cb-canvas-slot .cb-note-foot { margin-top:auto; flex-shrink:0; }\n.cb-canvas-tools, .cb-canvas-prompt {\n  position:absolute; padding:4px; display:flex; align-items:center; gap:4px;\n  color:var(--dsw-alias-label-primary); background:var(--dsw-alias-bg-layer-1);\n  border:1px solid var(--dsw-alias-border-l1); border-radius:10px;\n}\n.cb-canvas-tools { bottom:8px; inset-inline-end:8px; }\n.cb-canvas-tools .cb-btn { min-width:32px; padding:4px 8px; border:0; }\n.cb-canvas-tools span { min-width:36px; text-align:center; font-size:12px; font-variant-numeric:tabular-nums; }\n.cb-canvas-prompt { inset-block-start:8px; inset-inline-start:8px; max-width:calc(100% - 24px); }\n.cb-free-canvas[data-placing] .cb-canvas-ground { cursor:crosshair; }\n@media (pointer:coarse) { .cb-canvas-tools .cb-btn { min-width:44px; min-height:44px; } }\n";
+
   // src/client/idea-tree.css
   var idea_tree_default = ".cb-idea-tree {\n  display: grid;\n  grid-template-columns: minmax(188px, .85fr) minmax(0, 1.65fr);\n  align-items: start;\n  gap: clamp(12px, 1.6cqi, 24px);\n  min-width: 0;\n}\n.cb-tree-map, .cb-tree-detail {\n  min-width: 0;\n  box-sizing: border-box;\n  border: 1px solid var(--dsw-alias-border-l1);\n  border-radius: 16px;\n  background: var(--dsw-alias-bg-layer-1);\n}\n.cb-tree-map { overflow: hidden; background: var(--dsw-alias-bg-base); }\n.cb-tree-heading {\n  margin: 0;\n  padding: 16px 18px 6px;\n  font-size: 14px;\n  font-weight: 600;\n}\n.cb-tree-rows { padding: 6px; max-height: 65vh; overflow: auto; }\n.cb-tree-row {\n  position: relative;\n  display: flex;\n  align-items: center;\n  min-height: 40px;\n  padding-inline-start: calc(4px + var(--cb-tree-indent) * clamp(6px, .85cqi, 13px));\n  border-radius: 12px;\n}\n.cb-tree-row:hover { background: var(--dsw-alias-bg-layer-2); }\n.cb-tree-row[data-selected] {\n  background: var(--cb-tonal);\n  color: var(--cb-on-tonal);\n}\n.cb-tree-row button, .cb-tree-path button {\n  color: inherit; font: inherit; background: transparent; border: 0; cursor: pointer;\n}\n.cb-tree-row button:focus-visible, .cb-tree-path button:focus-visible,\n.cb-tree-form :is(textarea, input):focus-visible {\n  outline: 2px solid var(--dsw-alias-border-selected); outline-offset: -1px;\n}\n.cb-tree-toggle, .cb-tree-leaf {\n  display: grid;\n  place-items: center;\n  width: 28px;\n  flex: 0 0 28px;\n  height: 32px;\n  box-sizing: border-box;\n}\n.cb-tree-toggle { padding: 0; border-radius: 50%; }\n.cb-tree-toggle:hover { background: var(--dsw-alias-bg-layer-2); }\n.cb-tree-chevron {\n  width: 7px; height: 7px;\n  border: solid currentColor;\n  border-width: 0 1.5px 1.5px 0;\n  transform: rotate(-45deg);\n}\n.cb-tree-chevron[data-expanded] { transform: rotate(45deg) translate(-1px, -1px); }\n.cb-tree-leaf::before {\n  content: '';\n  width: 6px; height: 9px;\n  border-inline-start: 1px solid var(--dsw-alias-border-l2);\n  border-bottom: 1px solid var(--dsw-alias-border-l2);\n  transform: translateY(-2px);\n}\n.cb-tree-select {\n  flex: 1; min-width: 0;\n  display: flex; align-items: center; gap: 7px;\n  text-align: start; padding: 7px 10px 7px 2px; min-height: 36px;\n  border-radius: 8px;\n}\n.cb-tree-row-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n.cb-tree-row[data-selected] .cb-tree-row-title { font-weight: 600; }\n.cb-tree-tag {\n  flex: none; padding: 1px 7px; color: var(--dsw-alias-label-secondary); font-size: 12px;\n  border-radius: 999px; border: 1px solid var(--dsw-alias-border-l1);\n}\n.cb-tree-session-icon {\n  position: relative; flex: none; width: 10px; height: 7px; border-radius: 3px;\n  border: 1px solid var(--dsw-alias-label-secondary); margin-inline-start: auto;\n}\n.cb-tree-session-icon::after {\n  content: ''; position: absolute; left: 2px; bottom: -3px; height: 3px;\n  border-inline-start: 1px solid var(--dsw-alias-label-secondary); transform: skew(-25deg);\n}\n.cb-tree-detail { padding: clamp(16px, 2.2cqi, 32px); }\n.cb-tree-path { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 16px; }\n.cb-tree-path, .cb-tree-meta { color: var(--dsw-alias-label-secondary); font-size: 12px; }\n.cb-tree-path button { padding: 4px; border-radius: 6px; text-align: start; }\n.cb-tree-path button:hover { background: var(--dsw-alias-bg-layer-2); }\n.cb-tree-path > * { max-width: 100%; overflow-wrap: anywhere; }\n.cb-tree-meta { display: flex; gap: 8px; align-items: center; }\n.cb-tree-node-title { margin: 4px 0 16px; line-height: 1.3; font-size: clamp(20px, 2.2cqi, 26px); font-weight: 550; overflow-wrap: anywhere; }\n.cb-tree-content { margin: 12px 0 20px; }\n.cb-tree-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }\n.cb-tree-actions .cb-link { margin: 0; }\n.cb-tree-form {\n  display: grid; gap: 12px; margin-top: 16px; padding: 14px;\n  border-radius: 12px; background: var(--dsw-alias-bg-base);\n}\n.cb-tree-form label { display: grid; gap: 4px; color: var(--dsw-alias-label-secondary); font-size: 12px; }\n.cb-tree-context { margin: 0; color: var(--dsw-alias-label-secondary); font-size: 12px; overflow-wrap: anywhere; }\n.cb-tree-form :is(input, textarea) {\n  box-sizing: border-box; width: 100%; padding: 10px 12px;\n  border: 1px solid var(--dsw-alias-border-l2); border-radius: 10px;\n  background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); font: inherit; font-size: 14px;\n}\n.cb-tree-form textarea { resize: vertical; min-height: 68px; }\n.cb-tree-detail .cb-drawer-error { margin: 10px 0 0; overflow-wrap: anywhere; }\n.cb-turn-history { margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--dsw-alias-border-l1); }\n.cb-turn-history header { display: flex; align-items: baseline; flex-wrap: wrap; gap: 10px; }\n.cb-turn-history h3 { margin: 0; font-size: 14px; font-weight: 600; }\n.cb-turn-history .cb-link { margin: 0; }\n.cb-turn-content { margin-top: 9px; }\n.cb-turn-meta { display: flex; flex-wrap: wrap; gap: 4px 9px; color: var(--dsw-alias-label-secondary); font-size: 12px; }\n.cb-turn-meta strong { color: var(--dsw-alias-label-primary); }\n.cb-turn-records h4 { margin: 12px 0 4px; font-size: 12px; color: var(--dsw-alias-label-secondary); }\n.cb-turn-text {\n  white-space: pre-wrap;\n  overflow-wrap: anywhere;\n  margin: 3px 0 7px;\n  padding-inline-start: 8px;\n  border-inline-start: 2px solid var(--dsw-alias-border-l2);\n}\n.cb-turn-empty { margin: 4px 0; font-size: 12px; color: var(--dsw-alias-label-secondary); }\n.cb-turn-error { margin: 5px 0; color: var(--dsw-alias-state-error-primary); overflow-wrap: anywhere; }\n.cb-turn-content > .cb-btn { margin-top: 5px; }\n@container cardbench (max-width: 650px) {\n  .cb-idea-tree { grid-template-columns: minmax(0, 1fr); align-content: start; gap: 8px; }\n  .cb-tree-rows { max-height: 34vh; }\n  .cb-tree-detail { padding: 16px; }\n  .cb-tree-path { margin-bottom: 9px; }\n}\n@media (pointer: coarse) {\n  .cb-tree-toggle, .cb-tree-leaf { width: 44px; flex-basis: 44px; height: 44px; }\n  .cb-tree-select, .cb-tree-path button { min-height: 44px; }\n}\n";
 
@@ -4091,6 +5631,7 @@
       }
       const controller = createBoardController(React, tr, clientServices);
       const format = createFormatters(tr);
+      const GroupPicker = createGroupPicker({ React, controller, tr, format });
       const { DragHandle, useArrangement } = createBoardArrangement({ React, storageKey: "dsh-cardbench.order.v1" });
       const renderers = new BlockRenderers();
       const CardBody = createContentView(React, { registry: renderers });
@@ -4100,7 +5641,8 @@
         tr,
         format,
         CardBody,
-        DragHandle
+        DragHandle,
+        GroupPicker
       });
       const Drawer = createDetailView({
         React,
@@ -4112,7 +5654,7 @@
       });
       const SplitResizer = createSplitResizer(React);
       const IdeaTree = createIdeaTreeView({ React, tr, controller, CardBody });
-      const stylesheet = [board_default, split_resizer_default, idea_tree_default].join("\n");
+      const stylesheet = [board_default, split_resizer_default, idea_tree_default, free_canvas_default, groups_default].join("\n");
       const { WhiteboardPage, SidebarIcon } = createBoardViews({
         React,
         controller,

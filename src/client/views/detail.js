@@ -1,5 +1,6 @@
 import { createDiscussionRecovery } from './discussion-recovery.js'
 import { createBoardIcon } from './board-icon.js'
+import { cardGroupId } from '../../shared/groups.js'
 import { MAX_BODY, MAX_TITLE } from '../../shared/protocol.js'
 
 export function createDetailView({ React, controller, tr, format, CardBody, notes }) {
@@ -8,10 +9,10 @@ export function createDetailView({ React, controller, tr, format, CardBody, note
     getSnapshot, set, useStore, closeDrawer, beginDrawerEdit,
     changeDrawerEdit, cancelDrawerEdit, saveDrawerEdit, archiveThread, restoreThread, startFork,
     cancelFork, startRename, cancelRename, saveRename, openSession,
-    openProject, submitDiscussion, KIND_ORDER, getThreadsFor,
+    openProject, submitDiscussion, getThreadsFor,
   } = controller
-  const { kindLabel, kindColor, relTime } = format
-  const { RestoreNoteButton, NoteStatusError } = notes
+  const { groupLabel, kindColor, relTime } = format
+  const { RestoreNoteButton, NoteStatusError, GroupPicker } = notes
   const Icon = createBoardIcon(React)
   const Recovery = createDiscussionRecovery({ React, controller, tr })
 
@@ -147,13 +148,7 @@ export function createDetailView({ React, controller, tr, format, CardBody, note
         },
       })),
       h('div', { className: 'cb-chips' },
-        (s.kinds.length > 0 ? s.kinds : KIND_ORDER).map((kind) => h('button', {
-          key: kind,
-          type: 'button',
-          className: 'cb-chip',
-          'aria-pressed': s.drawerEdit.kind === kind,
-          onClick: () => changeDrawerEdit({ kind }),
-        }, kindLabel(kind))),
+        h(GroupPicker, { mode:'edit', value:s.drawerEdit.kind, onChange:kind => changeDrawerEdit({ kind }) }),
         h('div', { className: 'cb-actions-edit' },
           h('button', { type: 'button', className: 'cb-btn', disabled: s.busy, onClick: cancelDrawerEdit }, tr('cancel')),
           h('button', {
@@ -270,7 +265,7 @@ export function createDetailView({ React, controller, tr, format, CardBody, note
       closeButton.current.focus({ preventScroll: true })
       return () => {
         const next = getSnapshot()
-        if (next.section !== 'board' || next.view !== 'grid' || next.openCardId !== null || !board?.isConnected) return
+        if (next.section !== 'board' || next.view === 'split' || next.openCardId !== null || !board?.isConnected) return
         if (doc.activeElement !== doc.body && !panel.contains(doc.activeElement)) return
         const nextFocus = opener?.isConnected ? opener :
           board.querySelector('.cb-note-open') || board.closest('.cb-root')?.querySelector('.cb-search')
@@ -313,14 +308,16 @@ export function createDetailView({ React, controller, tr, format, CardBody, note
         id: inline ? 'cb-main-detail' : undefined,
         role: inline ? 'region' : 'dialog',
         'aria-label': card.title,
-        style: { '--cb-kind': kindColor(card.kind) },
+        style: { '--cb-kind': kindColor(cardGroupId(card, s.groups)) },
       },
         h('header', { className: 'cb-drawer-head' },
           h('div', { className: 'cb-drawer-titles' },
             h(DetailTitle, { key: card.id, card, edit, readOnly, busy: s.busy }),
             edit?.field === 'title' && s.drawerError && h('div', { className: 'cb-drawer-error', role: 'alert' }, s.drawerError),
             h('div', { className: 'cb-drawer-meta' },
-              h('span', { className: 'cb-kind' }, kindLabel(card.kind)),
+              !readOnly && !edit
+                ? h(GroupPicker, { mode:'card', value:cardGroupId(card, s.groups), card })
+                : h('span', { className: 'cb-kind' }, groupLabel(cardGroupId(card, s.groups), s.groups)),
               h('time', { dateTime: card.updatedAt }, relTime(card.updatedAt)))),
           !inline && h('button', {
             ref: closeButton,

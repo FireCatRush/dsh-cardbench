@@ -1,0 +1,60 @@
+.cb-network { position: relative; min-width: 0; }
+.cb-network-tools, .cb-network-actions, .cb-network-link {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+}
+.cb-network-tools { justify-content: flex-end; margin-bottom: 8px; }
+.cb-network-map {
+  position: relative; isolation: isolate; overflow: hidden; border: 1px solid var(--dsw-alias-border-l1);
+  border-radius: 14px; background: radial-gradient(var(--dsw-alias-border-l1) 1px, transparent 1px) 0 0/16px 16px, var(--cb-canvas);
+}
+.cb-network-wires { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+.cb-wire { fill: none; stroke: var(--cb-accent); stroke-width: 2px; stroke-linejoin: round; }
+.cb-wire[data-emphasis] { stroke-width: 3.5px; }
+.cb-wire[data-muted] { opacity: .46; }
+.cb-wire[data-proxy], .cb-wire-preview { stroke-dasharray: 5 4; }
+.cb-wire-hit { fill: none; stroke: transparent; stroke-width: 14px; pointer-events: stroke; cursor: pointer; }
+.cb-network-card {
+  position: absolute; box-sizing: border-box; border-radius: 10px;
+  background: var(--cb-surface); box-shadow: 0 0 0 1px var(--dsw-alias-border-l2), 0 2px 6px var(--dsw-alias-border-l1);
+}
+.cb-network-card:focus-within { z-index: 1; }
+.cb-net-row {
+  box-sizing: border-box; position: relative; display: flex; align-items: center; gap: 3px;
+  height: 44px; padding: 0 15px 0 calc(13px + var(--cb-depth) * 8px); border-top: 1px solid var(--dsw-alias-border-l1);
+}
+.cb-net-row:first-child { height: 48px; border: 0; border-radius: 10px 10px 0 0; background: var(--cb-tonal); box-shadow: inset 0 3px var(--cb-net-kind); }
+.cb-net-row:only-child { border-radius: 10px; }
+.cb-net-row[data-selected] { box-shadow: inset 0 -2px var(--cb-accent); }
+.cb-net-row button { background: transparent; border: 0; color: inherit; font: inherit; padding: 0; cursor: pointer; }
+.cb-net-fold, .cb-net-branch { flex: 0 0 20px; color: var(--dsw-alias-label-secondary); text-align: center; }
+.cb-net-fold, .cb-net-title { min-height: 32px; }
+.cb-net-title { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; text-align: start; }
+.cb-net-row .cb-net-title[data-grip] { font-weight: 600; cursor: grab; touch-action: none; }
+.cb-net-group { max-width: 34%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--dsw-alias-label-secondary); }
+.cb-net-count { color: var(--cb-on-tonal); white-space: nowrap; }
+.cb-net-row .cb-net-port {
+  position: absolute; right: -13px; top: 50%; transform: translateY(-50%); width: 26px; height: 40px;
+  display: grid; place-items: center; cursor: crosshair; touch-action: none;
+}
+.cb-network-card[data-left] .cb-net-port { left: -13px; right: auto; }
+.cb-net-port::after { content: ''; width: 10px; height: 10px; border: 2px solid var(--cb-accent); border-radius: 50%; background: var(--cb-surface); }
+.cb-net-port[data-wired]::after { background: var(--cb-accent); box-shadow: inset 0 0 0 2px var(--cb-surface); }
+.cb-net-port[data-existing]::after { outline: 2px dashed var(--cb-accent); outline-offset: 2px; }
+.cb-net-port[aria-pressed=true]::after, .cb-net-port:hover::after { outline: 2px solid var(--cb-accent); outline-offset: 2px; }
+.cb-network-actions { padding: 10px 0; }
+.cb-network-actions p { margin: 0 auto 0 0; overflow-wrap: anywhere; color: var(--dsw-alias-label-secondary); }
+.cb-network-links { margin-bottom: 10px; max-height: 260px; overflow: auto; }
+.cb-network-link { padding: 5px 0; border-bottom: 1px solid var(--dsw-alias-border-l1); }
+.cb-network-link .cb-link { margin: 0; text-align: start; overflow-wrap: anywhere; }
+.cb-network-link .cb-btn { margin-inline-start: auto; }
+.cb-network-menu {
+  position: absolute; z-index: 10; box-sizing: border-box; width: min(320px, calc(100% - 8px));
+  display: grid; overflow: auto; gap: 4px; padding: 10px; border: 1px solid var(--dsw-alias-border-l2); border-radius: 10px;
+  background: var(--cb-surface); box-shadow: 0 5px 16px var(--dsw-alias-border-l1);
+}
+.cb-network-menu .cb-btn { white-space: normal; text-align: start; overflow-wrap: anywhere; }
+@media (pointer: coarse) {
+  .cb-net-row .cb-net-port { width: 38px; height: 44px; right: -19px; }
+  .cb-network-card[data-left] .cb-net-port { left: -19px; right: auto; }
+  .cb-net-fold, .cb-net-title, .cb-network-menu .cb-btn { min-height: 44px; }
+}

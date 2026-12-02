@@ -97,14 +97,15 @@ export function createIdeaTreeView({ React, tr, controller, CardBody }) {
         h('button', { type: 'button', className: 'cb-btn', disabled: busy, onClick: onCancel }, tr('cancel'))))
   }
 
-  function Tree({ card, threads }) {
+  function Tree({ card, threads, initialTarget, onTargetRead }) {
     const { drawerError, archivedSessionIds } = controller.useStore()
     const { root, nodes } = useMemo(() => buildIdeaTree(card, threads), [card, threads])
     const [selectedId, setSelected] = useState(() => {
+      if (initialTarget && nodes.has(initialTarget.nodeId)) return initialTarget.nodeId
       try { return window.sessionStorage.getItem(selectionKey(card.id)) || card.id } catch { return card.id }
     })
     const [collapsed, setCollapsed] = useState(() => new Set())
-    const [form, setForm] = useState(null)
+    const [form, setForm] = useState(initialTarget?.addChild ? 'child' : null)
     const [error, setError] = useState('')
     const [operation, setOperation] = useState(null)
     const busy = operation !== null
@@ -116,6 +117,10 @@ export function createIdeaTreeView({ React, tr, controller, CardBody }) {
     const mounted = useRef(false)
     React.useEffect(() => {
       mounted.current = true
+      if (initialTarget) {
+        try { window.sessionStorage.setItem(selectionKey(card.id), selectedId) } catch { /* Optional navigation memory. */ }
+        onTargetRead?.()
+      }
       return () => { mounted.current = false }
     }, [])
     const selected = nodes.get(selectedId) || root
@@ -301,7 +306,7 @@ export function createIdeaTreeView({ React, tr, controller, CardBody }) {
         })))
   }
 
-  return function IdeaTree({ card, threads }) {
-    return h(Tree, { key: card.id, card, threads })
+  return function IdeaTree(props) {
+    return h(Tree, { ...props, key: props.card.id })
   }
 }

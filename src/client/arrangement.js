@@ -41,11 +41,11 @@ export function createBoardArrangement({ React, storageKey }) {
     }
     return { orderedCards, listProps }
   }
-  function DragHandle({ label }) {
+  function DragHandle({ label, canvas }) {
     const h = React.createElement
     return h('button', {
       type: 'button', className: 'cb-drag-handle', 'aria-label': label, title: label,
-      'aria-keyshortcuts': 'ArrowUp ArrowDown ArrowLeft ArrowRight Home End',
+      'aria-keyshortcuts': canvas ? 'ArrowUp ArrowDown ArrowLeft ArrowRight' : 'ArrowUp ArrowDown ArrowLeft ArrowRight Home End',
     }, h('svg', { width: 14, height: 18, viewBox: '0 0 14 18', fill: 'currentColor', 'aria-hidden': 'true' },
       [4, 9, 14].flatMap(y => [4, 10].map(x => h('circle', { key: x + '-' + y, cx: x, cy: y, r: 1.4 })))))
   }

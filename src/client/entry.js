@@ -5,12 +5,15 @@ import { BlockRenderers, createContentView } from './content.js'
 import { createFormatters } from './format.js'
 import { createNoteViews } from './views/notes.js'
 import { createDetailView } from './views/detail.js'
+import { createGroupPicker } from './views/groups.js'
+import groupStyles from './groups.css'
 import { createBoardViews } from './views/page.js'
 import { createIdeaTreeView } from './views/idea-tree.js'
 import { createSplitResizer } from './split-resizer.js'
 import { labels } from './labels.js'
 import boardStyles from './board.css'
 import resizerStyles from './split-resizer.css'
+import canvasStyles from './free-canvas.css'
 import treeStyles from './idea-tree.css'
 
 window.__ModuleLoader__.load({
@@ -33,18 +36,19 @@ window.__ModuleLoader__.load({
 
     const controller = createBoardController(React, tr, clientServices)
     const format = createFormatters(tr)
+    const GroupPicker = createGroupPicker({ React, controller, tr, format })
     const { DragHandle, useArrangement } = createBoardArrangement({ React, storageKey: 'dsh-cardbench.order.v1' })
     const renderers = new BlockRenderers()
     const CardBody = createContentView(React, { registry: renderers })
     const notes = createNoteViews({
-      React, controller, tr, format, CardBody, DragHandle,
+      React, controller, tr, format, CardBody, DragHandle, GroupPicker,
     })
     const Drawer = createDetailView({
       React, controller, tr, format, CardBody, notes,
     })
     const SplitResizer = createSplitResizer(React)
     const IdeaTree = createIdeaTreeView({ React, tr, controller, CardBody })
-    const stylesheet = [boardStyles, resizerStyles, treeStyles].join('\n')
+    const stylesheet = [boardStyles, resizerStyles, treeStyles, canvasStyles, groupStyles].join('\n')
     const { WhiteboardPage, SidebarIcon } = createBoardViews({
       React, controller, tr, format, notes, Drawer, IdeaTree, useArrangement, stylesheet, SplitResizer,
     })

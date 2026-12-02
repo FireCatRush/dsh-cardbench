@@ -50,4 +50,41 @@ export async function checkCanvas(board) {
   assert.deepEqual(board.snapshot().edges.find(e => e.id === restored.id), restored)
   assert.equal(board.getCard(one.id).threads[0].sessionId, null)
   console.log('OK: free positions, cross-card cycles, replay, revision conflicts and archive/restore boundaries')
+  await checkUndoAcrossWindows(board, a, b)
+}
+
+/** Keep Undo tied to the tombstone created by that particular window. A polling
+ * refresh must not substitute a new revision into an older undo action. */
+async function checkUndoAcrossWindows(board, a, b) {
+  const { createBoardController } = await import('../src/client/controller.js')
+  const { registerRoutes } = await import('../src/host/routes.js')
+  const routes = new Map()
+  registerRoutes({ effect: fn => fn(), connection: { fetch: { register: r => routes.set(r.path, r.fetch) } } }, fn => fn(board))
+  const originalFetch = globalThis.fetch
+  const writes = []
+  globalThis.fetch = (path, options) => {
+    if (options.body) writes.push(JSON.parse(options.body))
+    return routes.get(path)(new Request(new URL(path, 'http://cardbench.test'), options))
+  }
+  try {
+    const first = createBoardController(null, key => key, {})
+    const second = createBoardController(null, key => key, {})
+    await Promise.all([first.load(), second.load()])
+    const removed = await first.changeEdge('removeEdge', a, b)
+    assert.equal(removed.changed, true)
+    const replay = await second.changeEdge('removeEdge', b, a)
+    assert.equal(replay.changed, false)
+    assert.equal(replay.edge.rev, removed.edge.rev)
+    assert.equal((await second.changeEdge('addEdge', a, b)).changed, true)
+    const newer = await second.changeEdge('removeEdge', a, b)
+    assert.equal(newer.edge.rev, removed.edge.rev + 2)
+    await first.load()
+    assert.equal(first.getSnapshot().edges.find(e => e.id === removed.edge.id).rev, newer.edge.rev)
+    assert.equal(await first.changeEdge('addEdge', a, b, removed.edge.rev), null)
+    assert.equal(writes.at(-1).ifRev, removed.edge.rev)
+    assert.deepEqual(board.snapshot().edges.find(e => e.id === removed.edge.id), newer.edge)
+    console.log('OK: concurrent disconnects identify the changing writer; stale undo cannot restore a later tombstone')
+  } finally {
+    globalThis.fetch = originalFetch
+  }
 }
