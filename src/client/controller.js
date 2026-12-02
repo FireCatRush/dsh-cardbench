@@ -65,6 +65,7 @@ export function createBoardController(React, tr, clientServices) {
     threads: [],
     positions: [],
     edges: [],
+    supportsEdgeTypes: false,
     deletions: [],
     deleteTarget: null,
     archivedSessionIds: new Set(),
@@ -334,6 +335,7 @@ export function createBoardController(React, tr, clientServices) {
       threads: reconcileRead(data.threads ?? [], initial.threads, state.threads),
       positions: reconcileRead(data.positions ?? [], initial.positions, state.positions),
       edges: reconcileRead(data.edges ?? [], initial.edges, state.edges),
+      supportsEdgeTypes: Array.isArray(data.edgeTypes) && data.edgeTypes.includes('undirected'),
       deletions: data.deletions ?? [],
       archiveOperations: hostArchives(data),
       kinds: Array.isArray(data?.kinds) && data.kinds.length > 0 ? data.kinds : KIND_ORDER.slice(),
@@ -454,22 +456,34 @@ export function createBoardController(React, tr, clientServices) {
     }
   }
 
-  async function changeEdge(verb, a, b, expectedRev) {
+  async function changeEdge(verb, a, b, expectedRev, directed) {
     const same = (p, q) => p.cardId === q.cardId && p.nodeId === q.nodeId
-    const prior = state.edges.find(edge => same(edge.a, a) && same(edge.b, b))
+    const prior = state.edges.find(edge => edge.directed === directed && (
+      (same(edge.a, a) && same(edge.b, b)) || (!directed && same(edge.a, b) && same(edge.b, a))))
     function accept(edge) {
       if (!edge || state.edges.some(row => row.id === edge.id && row.rev >= edge.rev)) return
       set({ edges: [...state.edges.filter(row => row.id !== edge.id), edge] })
     }
     try {
-      const result = await send(verb, { a, b }, expectedRev ?? prior?.rev ?? 0)
+      const result = await send(verb, { a, b, directed }, expectedRev ?? prior?.rev ?? 0)
       if (!result?.ok || typeof result.changed !== 'boolean' || !Object.hasOwn(result, 'edge') ||
         (result.changed && !Number.isSafeInteger(result.edge?.rev))) throw new Error(tr('errIncompleteResponse'))
+      if (result.edge && result.edge.directed !== directed) {
+        void load({ background: true })
+        throw new Error(tr('netUpdateHost'))
+      }
       accept(result.edge)
       return result
     } catch (error) {
       accept(error.data?.edge)
-      showToast(messageOf(error))
+      if (error.code === 'edge_type_conflict') {
+        for (const conflict of error.data.conflicts ?? []) accept(conflict)
+        // The opposing writer may also have removed a previously visible direction.
+        void load({ background: true })
+        showToast(tr(directed ? 'netTypeConflictDirected' : 'netTypeConflictUndirected'))
+      } else {
+        showToast(messageOf(error))
+      }
       return null
     }
   }
@@ -1051,9 +1065,13 @@ export function createBoardController(React, tr, clientServices) {
         required: true, nodeId: plan.nodeId, token: plan.token,
       })
     },
-    async changeEdge(verb, a, b, expectedRev) {
+    async changeEdge(verb, a, b, expectedRev, directed = true) {
+      if (!state.supportsEdgeTypes) {
+        showToast(tr('netUpdateHost'))
+        return null
+      }
       if (!activeNode(a.cardId, a.nodeId) || !activeNode(b.cardId, b.nodeId)) return null
-      return cardWrite([a.cardId, b.cardId], verb, () => changeEdge(verb, a, b, expectedRev))
+      return cardWrite([a.cardId, b.cardId], verb, () => changeEdge(verb, a, b, expectedRev, directed))
     },
   }
 }

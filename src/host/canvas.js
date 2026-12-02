@@ -34,7 +34,9 @@ export function createCanvas(domain, cards, threads, withLock) {
     const a = endpoint(input?.a)
     const b = endpoint(input?.b)
     if (a.cardId === b.cardId && a.nodeId === b.nodeId) invalid('choose two different endpoints')
-    const identity = edgeIdentity(a, b)
+    const { directed = true } = input
+    if (typeof directed !== 'boolean') invalid('directed must be a boolean')
+    const identity = edgeIdentity(a, b, directed)
     const { id } = identity
     async function write() {
       checkEndpoint(a)
@@ -42,6 +44,11 @@ export function createCanvas(domain, cards, threads, withLock) {
       const current = edges.get(id)
       if ((current?.deleted ?? true) === deleted) return { edge: current ?? null, changed: false }
       if (input.ifRev !== undefined) checkBaseRevision(current, input.ifRev, 'edge')
+      if (!deleted) {
+        const alternatives = directed ? [edgeIdentity(a, b, false)] : [edgeIdentity(a, b), edgeIdentity(b, a)]
+        const conflicts = alternatives.map(item => edges.get(item.id)).filter(edge => edge && !edge.deleted)
+        if (conflicts.length) throw new BoardError(409, 'edge_type_conflict', { conflicts })
+      }
       const edge = { ...identity, rev: (current?.rev ?? 0) + 1, deleted }
       await edges.put(id, edge)
       return { edge, changed: true }
@@ -53,6 +60,7 @@ export function createCanvas(domain, cards, threads, withLock) {
 
   return {
     snapshot: () => ({
+      edgeTypes: ['directed', 'undirected'],
       edges: Array.from(edges?.entries() ?? [], ([, edge]) => edge),
       positions: Array.from(positions?.entries() ?? [], ([, position]) => position),
     }),

@@ -1,47 +1,54 @@
 import { createHash } from 'node:crypto'
 
 const hash = value => createHash('sha256').update(value).digest('hex')
-// V3 deletion journals can contain only a pair key after its row is gone.
-// Deriving both directional keys from it keeps those approvals replayable.
 const arcKey = (pair, direction) => hash('cardbench-arc/' + pair + '/' + direction)
 
-export function edgeIdentity(a, b) {
+/** V3's symmetric key and V4's two directional keys identify different relations. */
+export function edgeIdentity(a, b, directed = true) {
   const first = JSON.stringify([a.cardId, a.nodeId])
   const second = JSON.stringify([b.cardId, b.nodeId])
-  const pair = hash(JSON.stringify(first < second ? [first, second] : [second, first]))
-  return { id: arcKey(pair, first < second ? 0 : 1), a, b, directed: true }
+  const forward = first < second
+  const pair = hash(JSON.stringify(forward ? [first, second] : [second, first]))
+  if (directed) return { id: arcKey(pair, forward ? 0 : 1), a, b, directed: true }
+  return { id: pair, a: forward ? a : b, b: forward ? b : a, directed: false }
 }
 
-function expandPair(pair) {
-  const { a, b } = pair
-  return [
-    { ...pair, ...edgeIdentity(a, b) },
-    { ...pair, ...edgeIdentity(b, a) },
-  ]
+function undirected(pair) {
+  return { ...pair, ...edgeIdentity(pair.a, pair.b, false) }
 }
 
-/** Finish the v3-to-v4 conversion before readers or writers can use this domain.
- * Each record is independently repeatable after interruption, including tombstones. */
-export async function migrateDirectedEdges(domain) {
+/** Preserve the representation already approved or written. Only a partially
+ * completed V4 upgrade needs to finish expanding a V3 pair into both directions. */
+export async function migrateRelations(domain) {
   const jobs = domain.table('deletions')
+  const approvedArcs = new Set()
   for (const [key, job] of jobs?.entries() ?? []) {
-    if (job.edgeFormat === 'directed') continue
-    // Preserve the originally confirmed token, receipts, native phase and target identities.
-    await jobs.put(key, { ...job, edgeFormat: 'directed',
-      view: { ...job.view, edgeCount: job.view.edgeCount * 2, rewiredEdgeCount: job.view.rewiredEdgeCount * 2 },
-      puts: { ...job.puts, edges: job.puts.edges.flatMap(expandPair) },
-      removes: { ...job.removes, edges: job.removes.edges.flatMap(pair => [arcKey(pair, 0), arcKey(pair, 1)]) },
-    })
+    if (job.edgeFormat === 'directed') {
+      for (const id of job.removes.edges) approvedArcs.add(id)
+      for (const row of job.puts.edges) approvedArcs.add(row.id)
+    } else if (job.edgeFormat === undefined) {
+      // A V3 job already holds the symmetric keys and counts, even if its
+      // local phase removed the original rows before the process stopped.
+      await jobs.put(key, { ...job, edgeFormat: 'mixed',
+        puts: { ...job.puts, edges: job.puts.edges.map(undirected) },
+      })
+    }
   }
   const edges = domain.table('edges')
   for (const [key, pair] of edges?.entries() ?? []) {
-    if (pair.directed) continue
-    for (const arc of expandPair(pair)) {
-      // A previous run can have committed one or both independent records already.
-      const existing = edges.get(arc.id)
-      if (!existing) await edges.put(arc.id, arc)
-      else if (!existing.directed) throw new Error('a legacy edge occupies a directional key')
+    if (pair.directed !== undefined) continue
+    const plain = undirected(pair)
+    if (plain.id !== key) throw new Error('a legacy edge has an inconsistent pair key')
+    const arcs = [edgeIdentity(pair.a, pair.b), edgeIdentity(pair.b, pair.a)]
+    if (arcs.some(arc => approvedArcs.has(arc.id) || edges.get(arc.id))) {
+      for (const arc of arcs) {
+        const existing = edges.get(arc.id)
+        if (!existing) await edges.put(arc.id, { ...pair, ...arc })
+        else if (!existing.directed) throw new Error('a legacy edge occupies a directional key')
+      }
+      await edges.delete(key)
+    } else {
+      await edges.put(key, plain)
     }
-    await edges.delete(key)
   }
 }

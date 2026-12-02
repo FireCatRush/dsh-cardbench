@@ -1,4 +1,5 @@
 import { trackCanvasGesture } from '../canvas-gesture.js'
+import { paintCamera, viewportPoint, watchCanvasWheel, worldPoint, zoomAt } from '../canvas-camera.js'
 
 const cardWidth = 244, cardHeight = 166, gap = 22
 const arrows = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }
@@ -38,13 +39,13 @@ export function createFreeCanvas({ React, tr, controller }) {
     const [placing, setPlacing] = React.useState(null)
     const [pending, setPending] = React.useState(() => new Map())
     const visibleKey = React.useMemo(() => visible.map(card => card.id).sort().join('|'), [visible])
+    function saveCamera() {
+      try { window.sessionStorage.setItem(cameraKey(scope), JSON.stringify(camera.current)) } catch { /* In-memory pan and zoom. */ }
+    }
     function displayCamera(next, save = false) {
       camera.current = next
-      world.current.style.transform = 'translate(' + next.x + 'px,' + next.y + 'px) scale(' + next.scale + ')'
-      zoomLabel.current.textContent = Math.round(next.scale * 100) + '%'
-      if (save) {
-        try { window.sessionStorage.setItem(cameraKey(scope), JSON.stringify(next)) } catch { /* In-memory pan and zoom. */ }
-      }
+      paintCamera(world.current, zoomLabel.current, next)
+      if (save) saveCamera()
     }
     function fit() {
       const w = surface.current.clientWidth, height = surface.current.clientHeight
@@ -58,16 +59,15 @@ export function createFreeCanvas({ React, tr, controller }) {
       displayCamera({ x:(w - (right - left) * scale) / 2 - left * scale,
         y:(height - 36 - (bottom - top) * scale) / 2 - top * scale, scale }, true)
     }
-    function zoom(factor) {
-      const { x, y, scale } = camera.current
-      const centerX = surface.current.clientWidth / 2, centerY = surface.current.clientHeight / 2
-      const next = Math.max(.025, Math.min(3, scale * factor))
-      displayCamera({ x:centerX - (centerX - x) * next / scale, y:centerY - (centerY - y) * next / scale, scale:next }, true)
+    function zoom(factor, point) {
+      const center = point || { x: surface.current.clientWidth / 2, y: surface.current.clientHeight / 2 }
+      displayCamera(zoomAt(camera.current, center, factor, .025), !point)
     }
     React.useLayoutEffect(() => {
       displayCamera(camera.current)
-      return () => gesture.current?.()
-    }, [])
+      const stopWheel = watchCanvasWheel(surface.current, zoom, () => Boolean(gesture.current), saveCamera)
+      return () => { gesture.current?.(); stopWheel() }
+    }, [scope])
     React.useLayoutEffect(() => {
       setPlacing(null)
       const { x, y, scale } = camera.current
@@ -155,12 +155,10 @@ export function createFreeCanvas({ React, tr, controller }) {
       if (placing) {
         e.stopPropagation()
         if (e.target.closest('.cb-drag-handle')?.closest('[data-canvas-id]')?.dataset.canvasId !== placing.id) {
-          const box = surface.current.getBoundingClientRect(), view = camera.current
           const target = e.target.getBoundingClientRect()
-          const x = e.detail ? e.clientX : target.left + target.width / 2
-          const y = e.detail ? e.clientY : target.top + target.height / 2
-          void move(placing, (x - box.left - view.x) / view.scale - cardWidth / 2,
-            (y - box.top - view.y) / view.scale - 24)
+          const pointer = e.detail ? e : { clientX: target.left + target.width / 2, clientY: target.top + target.height / 2 }
+          const point = worldPoint(camera.current, viewportPoint(surface.current, pointer))
+          void move(placing, point.x - cardWidth / 2, point.y - 24)
         }
         setPlacing(null)
       } else if (e.target.closest('.cb-drag-handle')) {
@@ -215,9 +213,9 @@ export function createFreeCanvas({ React, tr, controller }) {
         return h('div',{key:card.id, className:'cb-canvas-slot','data-canvas-id':card.id,
           style:{ left:p.x, top:p.y, width:cardWidth,height:cardHeight }},renderNote(card))
       })),
-      placing && h('div',{className:'cb-canvas-prompt',role:'status'},tr('canvasPlace'),' ',
+      placing && h('div',{className:'cb-canvas-prompt',role:'status','data-native-wheel':''},tr('canvasPlace'),' ',
         h('button',{type:'button',className:'cb-link',onClick:() => setPlacing(null)},tr('cancel'))),
-      h('div',{className:'cb-canvas-tools'},
+      h('div',{className:'cb-canvas-tools','data-native-wheel':''},
         h('button',{type:'button',className:'cb-btn',onClick:fit},tr('canvasFit')),
         h('button',{type:'button',className:'cb-btn','aria-label':tr('canvasZoomOut'),onClick:()=>zoom(1/1.25)},'−'),
         h('span',{ref:zoomLabel}),

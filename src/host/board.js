@@ -12,7 +12,7 @@ import { snapshotBlock, writeBlock } from './blocks.js'
 import { groupDirectory } from './groups.js'
 import { createCanvas } from './canvas.js'
 import { nodeDeletion } from './node-delete.js'
-import { migrateDirectedEdges } from './directed-edges.js'
+import { migrateRelations } from './directed-edges.js'
 
 function byUpdatedAtDesc(a, b) {
   if (a.updatedAt === b.updatedAt) return a.id < b.id ? 1 : -1
@@ -30,7 +30,7 @@ function rows(table) {
 
 /** Open an existing domain for reading and writing, including interrupted edge upgrades. */
 export async function openBoard(ctx, domain) {
-  await migrateDirectedEdges(domain)
+  await migrateRelations(domain)
   return createBoard(ctx, domain)
 }
 

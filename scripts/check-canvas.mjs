@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { edgeIdentity, migrateDirectedEdges } from '../src/host/directed-edges.js'
+import { checkCanvasZoom } from './check-canvas-zoom.mjs'
+import { edgeIdentity, migrateRelations } from '../src/host/directed-edges.js'
 
 /** Positions and relations have their own revisions, independent of cards and sessions. */
 export async function checkCanvas(board) {
+  checkCanvasZoom()
   const one = await board.createCard({ title: 'First' }, 'human')
   const two = await board.createCard({ title: 'Second' }, 'human')
   const node = await board.createNode({ id: one.id, nodeId: 'child', title: 'Deep observation' })
@@ -56,7 +58,42 @@ export async function checkCanvas(board) {
   assert.equal(board.getCard(one.id).threads[0].sessionId, null)
   console.log('OK: free positions, cross-card cycles, replay, revision conflicts and archive/restore boundaries')
   await checkUndoAcrossWindows(board, a, b)
+  await checkUndirected(board)
   await checkPairMigration()
+}
+
+async function checkUndirected(board) {
+  const card = await board.createCard({ title: 'Relations' }, 'human')
+  const other = await board.createCard({ title: 'Other relations' }, 'human')
+  const a = { cardId: card.id, nodeId: card.id }
+  const b = { cardId: other.id, nodeId: other.id }
+  const plain = { a, b, directed: false }
+  const reversePlain = { a: b, b: a, directed: false }
+  assert.throws(() => board.addEdge({ a, b, directed: null }), { code: 'invalid_payload' })
+  const [left, right, directed] = await Promise.allSettled([
+    board.addEdge({ ...plain, ifRev: 0 }), board.addEdge({ ...reversePlain, ifRev: 0 }), board.addEdge({ a: b, b: a }),
+  ])
+  assert.equal(left.value.changed, true)
+  assert.deepEqual(right.value, { edge: left.value.edge, changed: false })
+  assert.equal(directed.reason.code, 'edge_type_conflict')
+  assert.deepEqual(directed.reason.details.conflicts, [left.value.edge])
+  const archived = await board.changeCardStatus(card.id, card.rev, 'archive')
+  await assert.rejects(board.removeEdge(reversePlain), { code: 'invalid_payload' })
+  await board.changeCardStatus(card.id, archived.card.rev, 'restore')
+  const removed = await board.removeEdge({ ...reversePlain, ifRev: 1 })
+  assert.deepEqual(await board.removeEdge({ ...plain, ifRev: 1 }), { edge: removed.edge, changed: false })
+  await Promise.all([board.addEdge({ a, b }), board.addEdge({ a: b, b: a })])
+  await assert.rejects(board.addEdge({ ...plain, ifRev: removed.edge.rev }), error =>
+    error.code === 'edge_type_conflict' && error.details.conflicts.length === 2)
+  await board.removeEdge({ a, b })
+  await assert.rejects(board.addEdge(plain), { code: 'edge_type_conflict' })
+  await board.removeEdge({ a: b, b: a })
+  await assert.rejects(board.addEdge({ ...plain, ifRev: 0 }), { code: 'stale_revision' })
+  const restored = await board.addEdge({ ...reversePlain, ifRev: removed.edge.rev })
+  assert.equal(restored.edge.id, removed.edge.id)
+  assert.equal(restored.edge.rev, removed.edge.rev + 1)
+  assert.equal(restored.edge.directed, false)
+  console.log('OK: symmetric relation identity, kind conflicts, concurrent retries and archive boundaries')
 }
 
 /** Keep Undo tied to the tombstone created by that particular window. A polling
@@ -109,6 +146,9 @@ async function checkPairMigration() {
   }
   const active = pair(a, b, 5, false), tomb = pair(a, c, 12, true), other = pair(b, c, 1, false)
   const stored = new Map([active, tomb, other].map(row => [row.id, row]))
+  // A V4 process saved the first arc and stopped before removing the V3 pair.
+  const saved = { ...edgeIdentity(a, b), rev: 8, deleted: true }
+  stored.set(saved.id, saved)
   let fail = true
   const edges = {
     get: key => stored.get(key), entries: () => [...stored], delete: key => stored.delete(key),
@@ -118,21 +158,18 @@ async function checkPairMigration() {
     },
   }
   const domain = { table: name => name === 'edges' ? edges : undefined }
-  await assert.rejects(migrateDirectedEdges(domain), /interrupted upgrade/)
+  await assert.rejects(migrateRelations(domain), /interrupted upgrade/)
   assert.ok(stored.has(active.id))
-  const saved = stored.get(edgeIdentity(a, b).id)
-  assert.equal(saved.rev, active.rev)
-  stored.set(saved.id, { ...saved, deleted: true, rev: 8 })
   fail = false
-  await migrateDirectedEdges(domain)
-  assert.equal(stored.size, 6)
-  assert.equal(stored.get(saved.id).rev, 8)
+  await migrateRelations(domain)
+  assert.equal(stored.size, 4)
+  assert.deepEqual(stored.get(saved.id), saved)
   assert.equal(stored.get(edgeIdentity(b, a).id).rev, 5)
-  assert.ok([edgeIdentity(a, c), edgeIdentity(c, a)].every(({ id }) => stored.get(id).deleted && stored.get(id).rev === 12))
-  assert.ok([edgeIdentity(b, c), edgeIdentity(c, b)].every(({ id }) => !stored.get(id).deleted && stored.get(id).rev === 1))
-  assert.ok([active, tomb, other].every(row => !stored.has(row.id)))
+  assert.deepEqual(stored.get(tomb.id), { ...tomb, directed: false })
+  assert.deepEqual(stored.get(other.id), { ...other, directed: false })
+  assert.ok(!stored.has(active.id))
   const after = [...stored.values()]
-  await migrateDirectedEdges(domain)
+  await migrateRelations(domain)
   assert.deepEqual([...stored.values()], after)
-  console.log('OK: independent ordered edges, editable legacy directions and resumable tombstone migration')
+  console.log('OK: V3 symmetric rows and tombstones, V4 partial arcs and repeatable upgrades')
 }

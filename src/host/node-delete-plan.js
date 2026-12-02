@@ -114,7 +114,7 @@ export async function buildDeletion(ctx, domain, { cardId, nodeId, mode }) {
       if (!edge.deleted) edgeCount++
     } else {
       const [source, target] = ends.map(end => end.cardId === cardId ? { ...end, cardId: owners.get(end.nodeId) } : end)
-      puts.edges.push({ ...edgeIdentity(source, target), deleted: edge.deleted, rev: edge.rev + 1 })
+      puts.edges.push({ ...edgeIdentity(source, target, edge.directed), deleted: edge.deleted, rev: edge.rev + 1 })
       if (!edge.deleted) rewiredEdgeCount++
     }
   }
@@ -143,6 +143,6 @@ export async function buildDeletion(ctx, domain, { cardId, nodeId, mode }) {
     missingSessionCount: native.filter(target => target.createdAt === null).length,
     sharedSessionCount: sessions.length - native.length }
   const edgeCards = [...new Set(affectedEdges.flatMap(edge => [edge.a.cardId, edge.b.cardId]))]
-  return { view, edgeFormat: 'directed', puts, removes, native, retired, deletedNodeIds, promotedCardIds: [...new Set(owners.values())],
+  return { view, edgeFormat: 'mixed', puts, removes, native, retired, deletedNodeIds, promotedCardIds: [...new Set(owners.values())],
     edgeCards, sessions }
 }

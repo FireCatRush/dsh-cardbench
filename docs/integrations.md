@@ -88,7 +88,8 @@ ctx.effect(() =>
 | `threads` | 节点或讨论绑定含 `id`、`cardId`、`kind`、`title`、`sessionId`、`rev`。`sessionId: null` 表示尚未绑定，`parentThreadId` 指向父节点。卡片自身即根，根可没有单独的记录。 |
 | `groups`（开发快照） | `{ id, name, rev, deleted }`。默认组尚未改名时 `name` 为 `null`，按 `id` 展示本地化名称。 |
 | `positions`（开发快照） | `{ id, x, y, z, rev }`。`id` 是卡 ID，`z` 表示叠放次序。 |
-| `edges`（开发快照，存储 v4） | `{ id, a, b, directed: true, deleted, rev }`。`a` 为起点，`b` 为终点，两端都是 `{ cardId, nodeId }`。 |
+| `edges`（开发快照，存储 v5） | `{ id, a, b, directed, deleted, rev }`。两端都是 `{ cardId, nodeId }`。`directed: true` 表示从 `a` 指向 `b`；`false` 表示无向。 |
+| `edgeTypes`（开发快照，存储 v5） | 当前为 `["directed", "undirected"]`。写入带类型的关联前检查该字段，较早的 Host 会忽略请求中的 `directed`。 |
 | `deletions`、`archiveOperations`（开发快照） | 前者列出已确认、尚未完成的永久删除计划。后者列出当前 Host 已接纳的归档或恢复请求。 |
 
 ### 卡片、节点与讨论
@@ -113,11 +114,13 @@ ctx.effect(() =>
 | `createGroup` | `{ name, id? }` | 可选 ID 为 `g-` 加 32 个小写十六进制字符。同 ID 和名称重试可取得原组，响应字段为 `group`。 |
 | `renameGroup`、`deleteGroup` | `{ id, name }` 或 `{ id }` | 传 `group.rev`。删除后留下 `deleted: true`，其在板和归档成员均显示为未分组。 |
 | `moveCard` | `{ id, x, y }` | 坐标可为负数，须为有限数，绝对值不超过 `Number.MAX_SAFE_INTEGER`。首次定位传 `ifRev: 0`，之后传 `position.rev`。返回 `position`。 |
-| `addEdge`、`removeEdge` | `{ a: { cardId, nodeId }, b: { cardId, nodeId } }` | `ifRev` 可选。传入本方向已读的 `edge.rev` 可保护后续更改，首次创建传 0。返回 `{ ok, edge, changed }`，解除从未存在的边时 `edge` 为 `null`。 |
+| `addEdge`、`removeEdge` | `{ a: { cardId, nodeId }, b: { cardId, nodeId }, directed?: boolean }` | 默认有向。`ifRev` 可选，建议传入该记录已读的 `edge.rev`，首次创建传 0。返回 `{ ok, edge, changed }`，解除从未存在的边时 `edge` 为 `null`。 |
 
 卡片只属于一个分组。`groupId: null` 表示未分组。旧卡无该字段时，以 `kind` 匹配仍可用的默认组。筛选时，已删除组的成员也归入未分组。
 
-根端点使用 `nodeId = cardId`，其余端点使用 `thread.id`。正反两条边拥有独立的 ID 和修订号。关系图隐藏已删除的边，以及端点已完成归档的边。归档或恢复进行中，仍展示其已有连线，暂时禁用这些端点的接线和解除操作。撤销解除时，用解除回执的 `edge.rev` 再次添加同方向的连接。
+根端点使用 `nodeId = cardId`，其余端点使用 `thread.id`。有向边按顺序匹配，正反两条各有自己的 ID 和修订号。无向边允许从任一端添加或解除。同一对端点已有另一种类型的活动连接时，添加请求返回 `409 edge_type_conflict`，`conflicts` 列出冲突记录。更换类型前须先解除这些连接。
+
+关系图隐藏已删除的边，以及端点已完成归档的边。归档或恢复进行中仍展示已有连线，暂时禁用这些端点的接线和解除操作。撤销解除时，使用回执中的端点、`directed` 和 `edge.rev` 重新添加。
 
 开发快照中的 `create` 可用 `payload.requestId` 标识一次贴卡，值为随机生成的 32 个小写十六进制字符。丢失回执时以原键、原字段重试，会取得原卡当前的状态，包括后续改名或归档。同键搭配不同内容会得到 `409 card_create_conflict`。卡已永久删除时得到 `409 card_create_retired`。主动另贴一张应使用新键。省略该字段时每次都创建新卡。
 
@@ -135,8 +138,8 @@ ctx.effect(() =>
 | --- | --- |
 | `path`、`nodeCount`、`directChildren` | 目标的标题路径、将删除的节点数、目标的直接子节点数。 |
 | `sessionCount`、`sharedSessionCount`、`missingSessionCount` | 将删除的独占原生会话数、保留的共享会话数，以及待清理绑定中已找不到的独占会话数。 |
-| `edgeCount`、`rewiredEdgeCount` | 将删除、将随节点迁移的有效有向边数。 |
+| `edgeCount`、`rewiredEdgeCount` | 将删除、将随节点迁移的活动边记录数。互为反向的两条记录各计一次，无向边计一次。 |
 
 用户确认后，调用 `deleteNode` 并发送 `{ cardId, nodeId, mode, token }`，其中 `token` 来自这份计划。若收到 `409 stale_revision`，重新读取范围、展示新计划并取得确认。若已确认的操作中断，可用快照 `deletions` 中的原令牌继续。成功结果含 `deletedNodeIds`、`promotedCardIds` 和 `deletedCard`。再次发送已完成的同一请求会得到 `alreadyDeleted: true`。
 
-存储 v4 可升级读取 v1、v2、v3。升级前的无向边会展开为两条相反方向的边，各自继承旧修订号和删除标记。升级后应重新读取快照和边 ID。正在执行的旧删除计划可继续使用原确认令牌。[存储与动作实现](../src/host/directed-edges.js)
+存储 v5 支持从 v1 至 v4 升级。直接从 v3 升级时保留无向关联；v4 已保存的记录保留方向、修订号和删除标记。升级后重新读取快照和边 ID。正在执行的旧删除计划可继续使用原确认令牌。[存储与动作实现](../src/host/directed-edges.js)

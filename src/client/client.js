@@ -758,6 +758,7 @@
       threads: [],
       positions: [],
       edges: [],
+      supportsEdgeTypes: false,
       deletions: [],
       deleteTarget: null,
       archivedSessionIds: /* @__PURE__ */ new Set(),
@@ -991,6 +992,7 @@
         threads: reconcileRead(data.threads ?? [], initial.threads, state.threads),
         positions: reconcileRead(data.positions ?? [], initial.positions, state.positions),
         edges: reconcileRead(data.edges ?? [], initial.edges, state.edges),
+        supportsEdgeTypes: Array.isArray(data.edgeTypes) && data.edgeTypes.includes("undirected"),
         deletions: data.deletions ?? [],
         archiveOperations: hostArchives(data),
         kinds: Array.isArray(data?.kinds) && data.kinds.length > 0 ? data.kinds : KINDS.slice(),
@@ -1102,21 +1104,31 @@
         showToast(error.code === "stale_revision" ? tr("canvasConflict") : messageOf(error), null, null);
       }
     }
-    async function changeEdge(verb, a, b, expectedRev) {
-      const same = (p, q) => p.cardId === q.cardId && p.nodeId === q.nodeId;
-      const prior = state.edges.find((edge) => same(edge.a, a) && same(edge.b, b));
+    async function changeEdge(verb, a, b, expectedRev, directed) {
+      const same2 = (p, q) => p.cardId === q.cardId && p.nodeId === q.nodeId;
+      const prior = state.edges.find((edge) => edge.directed === directed && (same2(edge.a, a) && same2(edge.b, b) || !directed && same2(edge.a, b) && same2(edge.b, a)));
       function accept(edge) {
         if (!edge || state.edges.some((row) => row.id === edge.id && row.rev >= edge.rev)) return;
         set({ edges: [...state.edges.filter((row) => row.id !== edge.id), edge] });
       }
       try {
-        const result = await send(verb, { a, b }, expectedRev ?? prior?.rev ?? 0);
+        const result = await send(verb, { a, b, directed }, expectedRev ?? prior?.rev ?? 0);
         if (!result?.ok || typeof result.changed !== "boolean" || !Object.hasOwn(result, "edge") || result.changed && !Number.isSafeInteger(result.edge?.rev)) throw new Error(tr("errIncompleteResponse"));
+        if (result.edge && result.edge.directed !== directed) {
+          void load({ background: true });
+          throw new Error(tr("netUpdateHost"));
+        }
         accept(result.edge);
         return result;
       } catch (error) {
         accept(error.data?.edge);
-        showToast(messageOf(error));
+        if (error.code === "edge_type_conflict") {
+          for (const conflict of error.data.conflicts ?? []) accept(conflict);
+          void load({ background: true });
+          showToast(tr(directed ? "netTypeConflictDirected" : "netTypeConflictUndirected"));
+        } else {
+          showToast(messageOf(error));
+        }
         return null;
       }
     }
@@ -1440,9 +1452,9 @@
     const changeThreadStatus = (thread, verb) => startArchive({ kind: "thread", record: thread, action: verb === "archiveThread" ? "archive" : "restore" });
     const restoreNativeSession = (thread) => startArchive({ kind: "native", record: thread, action: "restore" });
     function startFork(thread) {
-      const blocked = forkBlockReason(thread, isSessionArchived(thread.sessionId));
-      if (blocked) {
-        set({ drawerError: tr(blocked) });
+      const blocked2 = forkBlockReason(thread, isSessionArchived(thread.sessionId));
+      if (blocked2) {
+        set({ drawerError: tr(blocked2) });
         return;
       }
       set({ discussMode: "fork", forkThreadId: thread.id, drawerError: null });
@@ -1539,9 +1551,9 @@
       const forking = state.discussMode === "fork" && sourceThreadId !== null;
       if (forking) {
         const source = getThreadsFor(card.id).find((thread) => thread.id === sourceThreadId);
-        const blocked = forkBlockReason(source, isSessionArchived(source?.sessionId));
-        if (blocked) {
-          set({ drawerError: tr(blocked) });
+        const blocked2 = forkBlockReason(source, isSessionArchived(source?.sessionId));
+        if (blocked2) {
+          set({ drawerError: tr(blocked2) });
           return;
         }
       }
@@ -1687,9 +1699,13 @@
           token: plan.token
         });
       },
-      async changeEdge(verb, a, b, expectedRev) {
+      async changeEdge(verb, a, b, expectedRev, directed = true) {
+        if (!state.supportsEdgeTypes) {
+          showToast(tr("netUpdateHost"));
+          return null;
+        }
         if (!activeNode(a.cardId, a.nodeId) || !activeNode(b.cardId, b.nodeId)) return null;
-        return cardWrite([a.cardId, b.cardId], verb, () => changeEdge(verb, a, b, expectedRev));
+        return cardWrite([a.cardId, b.cardId], verb, () => changeEdge(verb, a, b, expectedRev, directed));
       }
     };
   }
@@ -3110,6 +3126,63 @@
     return stop;
   }
 
+  // src/client/canvas-camera.js
+  function viewportPoint(viewport, event) {
+    const bounds = viewport.getBoundingClientRect();
+    return { x: event.clientX - bounds.left - viewport.clientLeft, y: event.clientY - bounds.top - viewport.clientTop };
+  }
+  function worldPoint(camera, point) {
+    return { x: (point.x - camera.x) / camera.scale, y: (point.y - camera.y) / camera.scale };
+  }
+  function zoomAt(camera, point, factor, minScale) {
+    const scale = Math.max(Math.min(camera.scale, minScale), Math.min(3, camera.scale * factor));
+    if (scale === camera.scale) return camera;
+    const world = worldPoint(camera, point);
+    return { x: point.x - world.x * scale, y: point.y - world.y * scale, scale };
+  }
+  function paintCamera(world, label, camera) {
+    world.style.transform = "translate(" + camera.x + "px," + camera.y + "px) scale(" + camera.scale + ")";
+    label.textContent = Math.round(camera.scale * 100) + "%";
+  }
+  function ownsScroll(target, viewport) {
+    if (target.closest('input, textarea, select, [contenteditable="true"], [data-native-wheel]')) return true;
+    for (let el = target; el && el !== viewport; el = el.parentElement) {
+      if (!(el.scrollHeight > el.clientHeight + 1)) continue;
+      if (["scroll", "auto"].includes(getComputedStyle(el).overflowY)) return true;
+    }
+    return false;
+  }
+  function watchCanvasWheel(viewport, zoom, busy, save2) {
+    const win = viewport.ownerDocument.defaultView;
+    let timer;
+    function flush() {
+      if (timer === void 0) return;
+      win.clearTimeout(timer);
+      timer = void 0;
+      save2();
+    }
+    function wheel(event) {
+      const mode = event.deltaMode, dy = event.deltaY;
+      if (!event.cancelable || event.defaultPrevented || !Number.isFinite(dy) || !dy || event.shiftKey || Math.abs(event.deltaX) >= Math.abs(dy) || ownsScroll(event.target, viewport)) return;
+      event.preventDefault();
+      if (busy()) return;
+      const unit = mode === 1 ? 16 : mode === 2 ? viewport.clientHeight : 1;
+      const pixels = Math.max(-240, Math.min(240, dy * unit));
+      zoom(Math.exp(-pixels * 2e-3), viewportPoint(viewport, event));
+      if (save2) {
+        win.clearTimeout(timer);
+        timer = win.setTimeout(flush, 140);
+      }
+    }
+    viewport.addEventListener("wheel", wheel, { passive: false });
+    if (save2) win.addEventListener("pagehide", flush);
+    return () => {
+      viewport.removeEventListener("wheel", wheel);
+      if (save2) win.removeEventListener("pagehide", flush);
+      flush();
+    };
+  }
+
   // src/client/views/free-canvas.js
   var cardWidth = 244;
   var cardHeight = 166;
@@ -3153,16 +3226,16 @@
       const [placing, setPlacing] = React.useState(null);
       const [pending, setPending] = React.useState(() => /* @__PURE__ */ new Map());
       const visibleKey = React.useMemo(() => visible.map((card) => card.id).sort().join("|"), [visible]);
+      function saveCamera() {
+        try {
+          window.sessionStorage.setItem(cameraKey(scope), JSON.stringify(camera.current));
+        } catch {
+        }
+      }
       function displayCamera(next, save2 = false) {
         camera.current = next;
-        world.current.style.transform = "translate(" + next.x + "px," + next.y + "px) scale(" + next.scale + ")";
-        zoomLabel.current.textContent = Math.round(next.scale * 100) + "%";
-        if (save2) {
-          try {
-            window.sessionStorage.setItem(cameraKey(scope), JSON.stringify(next));
-          } catch {
-          }
-        }
+        paintCamera(world.current, zoomLabel.current, next);
+        if (save2) saveCamera();
       }
       function fit() {
         const w = surface.current.clientWidth, height = surface.current.clientHeight;
@@ -3181,16 +3254,18 @@
           scale
         }, true);
       }
-      function zoom(factor) {
-        const { x, y, scale } = camera.current;
-        const centerX = surface.current.clientWidth / 2, centerY = surface.current.clientHeight / 2;
-        const next = Math.max(0.025, Math.min(3, scale * factor));
-        displayCamera({ x: centerX - (centerX - x) * next / scale, y: centerY - (centerY - y) * next / scale, scale: next }, true);
+      function zoom(factor, point) {
+        const center = point || { x: surface.current.clientWidth / 2, y: surface.current.clientHeight / 2 };
+        displayCamera(zoomAt(camera.current, center, factor, 0.025), !point);
       }
       React.useLayoutEffect(() => {
         displayCamera(camera.current);
-        return () => gesture.current?.();
-      }, []);
+        const stopWheel = watchCanvasWheel(surface.current, zoom, () => Boolean(gesture.current), saveCamera);
+        return () => {
+          gesture.current?.();
+          stopWheel();
+        };
+      }, [scope]);
       React.useLayoutEffect(() => {
         setPlacing(null);
         const { x, y, scale } = camera.current;
@@ -3291,15 +3366,10 @@
         if (placing) {
           e.stopPropagation();
           if (e.target.closest(".cb-drag-handle")?.closest("[data-canvas-id]")?.dataset.canvasId !== placing.id) {
-            const box = surface.current.getBoundingClientRect(), view = camera.current;
             const target = e.target.getBoundingClientRect();
-            const x = e.detail ? e.clientX : target.left + target.width / 2;
-            const y = e.detail ? e.clientY : target.top + target.height / 2;
-            void move(
-              placing,
-              (x - box.left - view.x) / view.scale - cardWidth / 2,
-              (y - box.top - view.y) / view.scale - 24
-            );
+            const pointer = e.detail ? e : { clientX: target.left + target.width / 2, clientY: target.top + target.height / 2 };
+            const point = worldPoint(camera.current, viewportPoint(surface.current, pointer));
+            void move(placing, point.x - cardWidth / 2, point.y - 24);
           }
           setPlacing(null);
         } else if (e.target.closest(".cb-drag-handle")) {
@@ -3378,14 +3448,14 @@
         })),
         placing && h(
           "div",
-          { className: "cb-canvas-prompt", role: "status" },
+          { className: "cb-canvas-prompt", role: "status", "data-native-wheel": "" },
           tr("canvasPlace"),
           " ",
           h("button", { type: "button", className: "cb-link", onClick: () => setPlacing(null) }, tr("cancel"))
         ),
         h(
           "div",
-          { className: "cb-canvas-tools" },
+          { className: "cb-canvas-tools", "data-native-wheel": "" },
           h("button", { type: "button", className: "cb-btn", onClick: fit }, tr("canvasFit")),
           h("button", { type: "button", className: "cb-btn", "aria-label": tr("canvasZoomOut"), onClick: () => zoom(1 / 1.25) }, "−"),
           h("span", { ref: zoomLabel }),
@@ -3393,6 +3463,182 @@
         )
       );
     };
+  }
+
+  // src/client/network-routing.js
+  var distance = (a, b) => Math.abs(a.x - b.x) + Math.abs(a.y - b.y);
+  var same = (a, b) => a.x === b.x && a.y === b.y;
+  function blocked(a, b, boxes) {
+    const left = Math.min(a.x, b.x), right = Math.max(a.x, b.x);
+    const top = Math.min(a.y, b.y), bottom = Math.max(a.y, b.y);
+    return boxes.some((box) => right > box.x && left < box.x + box.width && bottom > box.y && top < box.y + box.height);
+  }
+  function clearance(port, boxes) {
+    let room = Infinity;
+    for (const box of boxes) {
+      if (port.y <= box.y || port.y >= box.y + box.height) continue;
+      const near = port.side === 1 ? box.x - port.x : port.x - (box.x + box.width);
+      if (near >= 0) room = Math.min(room, near);
+      else if (port.x > box.x && port.x < box.x + box.width) return 0;
+    }
+    return room;
+  }
+  var offset = (port, length) => ({ x: port.x + port.side * length, y: port.y });
+  function corridorPath(start, end, boxes, bounds) {
+    const { west, east, north, south } = bounds;
+    const events = /* @__PURE__ */ new Map([[north, []], [south, []], [start.y, []], [end.y, []]]);
+    function event(y, box, enters) {
+      if (!events.has(y)) events.set(y, []);
+      events.get(y).push({ box, enters });
+    }
+    for (const box of boxes) {
+      if (box.x >= east || box.x + box.width <= west || box.y >= south || box.y + box.height <= north) continue;
+      event(Math.max(box.y, north), box, true);
+      event(Math.min(box.y + box.height, south), box, false);
+    }
+    const ys = [...events.keys()].sort((a, b) => a - b);
+    const active = /* @__PURE__ */ new Set(), seeds = [], targets = /* @__PURE__ */ new Set();
+    let previous = [];
+    for (let i = 0; i < ys.length - 1; i++) {
+      let interval = function(left2, right) {
+        if (right <= left2) return;
+        const cell = { left: left2, right, y, neighbors: [] };
+        strip.push(cell);
+        if (low <= start.y && high >= start.y && left2 <= start.x && start.x <= right) seeds.push(cell);
+        if (low <= end.y && high >= end.y && left2 <= end.x && end.x <= right) targets.add(cell);
+      };
+      const low = ys[i], high = ys[i + 1], y = (low + high) / 2;
+      for (const { box, enters } of events.get(low)) {
+        if (enters) active.add(box);
+        else active.delete(box);
+      }
+      const strip = [];
+      let left = west;
+      for (const box of [...active].sort((a2, b2) => a2.x - b2.x)) {
+        interval(left, Math.min(east, box.x));
+        left = Math.max(left, box.x + box.width);
+      }
+      interval(left, east);
+      let a = 0, b = 0;
+      while (a < previous.length && b < strip.length) {
+        const above = previous[a], below = strip[b];
+        if (Math.min(above.right, below.right) > Math.max(above.left, below.left)) {
+          above.neighbors.push(below);
+          below.neighbors.push(above);
+        }
+        if (above.right <= below.right) a++;
+        if (below.right <= above.right) b++;
+      }
+      previous = strip;
+    }
+    const queue = [...seeds], seen = new Map(seeds.map((cell) => [cell, null]));
+    for (let i = 0; i < queue.length; i++) {
+      const cell = queue[i];
+      if (targets.has(cell)) {
+        const route = [];
+        for (let step = cell; step; step = seen.get(step)) route.push(step);
+        route.reverse();
+        const points = [start];
+        let x = start.x;
+        for (let j = 1; j < route.length; j++) {
+          const from = route[j - 1], to = route[j];
+          const left = Math.max(from.left, to.left), right = Math.min(from.right, to.right);
+          const pad = Math.min(9, (right - left) / 2);
+          const nextX = Math.max(left + pad, Math.min(right - pad, x));
+          if (x !== nextX) points.push({ x, y: from.y }, { x: nextX, y: from.y });
+          x = nextX;
+        }
+        points.push({ x, y: cell.y }, { x: end.x, y: cell.y }, end);
+        return points;
+      }
+      for (const next of cell.neighbors) {
+        if (seen.has(next)) continue;
+        seen.set(next, cell);
+        queue.push(next);
+      }
+    }
+    return null;
+  }
+  function detour(start, end, boxes) {
+    const bounds = {
+      west: Math.max(2, Math.min(start.x, end.x) - 56),
+      east: Math.max(start.x, end.x) + 56,
+      north: Math.max(2, Math.min(start.y, end.y) - 56),
+      south: Math.max(start.y, end.y) + 56
+    };
+    const nearby = corridorPath(start, end, boxes, bounds);
+    if (nearby) return nearby;
+    for (const box of boxes) {
+      bounds.west = Math.min(bounds.west, Math.max(2, box.x - 16));
+      bounds.east = Math.max(bounds.east, box.x + box.width + 16);
+      bounds.north = Math.min(bounds.north, Math.max(2, box.y - 16));
+      bounds.south = Math.max(bounds.south, box.y + box.height + 16);
+    }
+    return corridorPath(start, end, boxes, bounds);
+  }
+  function roundedPath(points, boxes) {
+    const turns = [];
+    for (const point of points) {
+      let last2 = turns.at(-1);
+      if (last2 && same(last2, point)) continue;
+      const prev = turns.at(-2);
+      if (prev && (prev.x === last2.x && last2.x === point.x || prev.y === last2.y && last2.y === point.y)) turns.pop();
+      turns.push(point);
+    }
+    let d = "M " + turns[0].x + " " + turns[0].y;
+    for (let i = 1; i < turns.length - 1; i++) {
+      const a = turns[i - 1], b = turns[i], c = turns[i + 1];
+      const r = Math.min(10, distance(a, b) / 2, distance(b, c) / 2);
+      const before = { x: b.x + Math.sign(a.x - b.x) * r, y: b.y + Math.sign(a.y - b.y) * r };
+      const after = { x: b.x + Math.sign(c.x - b.x) * r, y: b.y + Math.sign(c.y - b.y) * r };
+      if (blocked(before, after, boxes)) d += " L " + b.x + " " + b.y;
+      else d += " L " + before.x + " " + before.y + " Q " + b.x + " " + b.y + " " + after.x + " " + after.y;
+    }
+    const last = turns.at(-1);
+    return d + " L " + last.x + " " + last.y;
+  }
+  function wireRoute(p, q, layout2, ordinal, arrowStart = false, arrowEnd = true) {
+    if (same(p, q)) return null;
+    const boxes = [...layout2.boxes.values()];
+    const roomA = clearance(p, boxes), roomB = clearance(q, boxes);
+    if (!roomA || !roomB) return null;
+    const a = offset(p, Math.min(arrowStart ? 8 : 0, roomA / 4));
+    const b = offset(q, Math.min(arrowEnd ? 8 : 0, roomB / 4));
+    if (p.side !== q.side && (b.x - a.x) * p.side > 0 && !blocked(a, b, boxes)) {
+      const arm = Math.abs(b.x - a.x) * 0.5;
+      return { bounds: pathBounds([p, q]), d: "M " + a.x + " " + a.y + " C " + (a.x + p.side * arm) + " " + a.y + " " + (b.x + q.side * arm) + " " + b.y + " " + b.x + " " + b.y };
+    }
+    const gap2 = layout2.narrow ? 34 + ordinal % 5 : 24 + ordinal % 5 * 3;
+    const start = offset(p, Math.min(gap2, roomA / 2)), end = offset(q, Math.min(gap2, roomB / 2));
+    let best = null, bestLength = Infinity;
+    function consider(midpoints) {
+      const points = [start, ...midpoints, end];
+      let length = 0;
+      for (let i = 1; i < points.length; i++) {
+        if (blocked(points[i - 1], points[i], boxes)) return;
+        length += distance(points[i - 1], points[i]);
+      }
+      if (length < bestLength) {
+        best = points;
+        bestLength = length;
+      }
+    }
+    const west = boxes.reduce((min, box) => Math.min(min, box.x), Infinity) - gap2;
+    const east = boxes.reduce((max, box) => Math.max(max, box.x + box.width), 0) + gap2;
+    const rails = layout2.narrow ? [west] : [start.x, end.x, (start.x + end.x) / 2, west, east];
+    for (const x of rails) consider([{ x, y: start.y }, { x, y: end.y }]);
+    best ||= detour(start, end, boxes);
+    return best && { bounds: pathBounds([p, ...best, q]), d: roundedPath([a, ...best, b], boxes) };
+  }
+  function pathBounds(points) {
+    let left = Infinity, right = -Infinity, top = Infinity, bottom = -Infinity;
+    for (const p of points) {
+      left = Math.min(left, p.x);
+      right = Math.max(right, p.x);
+      top = Math.min(top, p.y);
+      bottom = Math.max(bottom, p.y);
+    }
+    return { left, right, top, bottom };
   }
 
   // src/client/network-model.js
@@ -3452,6 +3698,7 @@
           representative: visibleParent || key,
           hiddenIn: 0,
           hiddenOut: 0,
+          hiddenUndirected: 0,
           hiddenInside: 0,
           connections: [],
           hasChildren: false
@@ -3475,29 +3722,39 @@
       return { card, rows };
     });
     const links = [];
-    const visibleDirections = /* @__PURE__ */ new Set();
+    const pairs = /* @__PURE__ */ new Map();
+    const wires = /* @__PURE__ */ new Map();
+    const pairKey = (a, b) => a.key < b.key ? a.key + "|" + b.key : b.key + "|" + a.key;
     for (const edge of edges || []) {
       if (edge.deleted) continue;
       const a = nodes.get(endpointKey(edge.a)), b = nodes.get(endpointKey(edge.b));
       if (!a || !b || a.archived || b.archived) continue;
       const left = nodes.get(a.representative), right = nodes.get(b.representative);
-      const link = { edge, a, b, start: left, end: right, lane: 0 };
+      const directed = edge.directed === true;
+      const link = { edge, a, b, start: left, end: right, directed };
       links.push(link);
+      const pairId = pairKey(a, b);
+      if (!pairs.has(pairId)) pairs.set(pairId, { key: pairId, a, b, links: [] });
+      pairs.get(pairId).links.push(link);
       left.connections.push(link);
       if (left !== right) right.connections.push(link);
-      if (left === right) left.hiddenInside++;
-      else {
-        visibleDirections.add(left.key + ">" + right.key);
-        if (left !== a) left.hiddenOut++;
-        if (right !== b) right.hiddenIn++;
+      if (left === right) {
+        left.hiddenInside++;
+        continue;
       }
-    }
-    for (const link of links) {
-      if (visibleDirections.has(link.end.key + ">" + link.start.key)) {
-        link.lane = link.start.key < link.end.key ? -1 : 1;
+      if (left !== a) left[directed ? "hiddenOut" : "hiddenUndirected"]++;
+      if (right !== b) right[directed ? "hiddenIn" : "hiddenUndirected"]++;
+      const key = pairKey(left, right);
+      let wire = wires.get(key);
+      if (!wire) {
+        wire = { key, start: left, end: right, arrowStart: false, arrowEnd: false, proxy: false, links: [] };
+        wires.set(key, wire);
       }
+      wire.links.push(link);
+      if (directed) wire[right === wire.end ? "arrowEnd" : "arrowStart"] = true;
+      if (left !== a || right !== b) wire.proxy = true;
     }
-    return { nodes, boxes, links };
+    return { nodes, boxes, links, pairs, wires };
   }
   function nodePath2(row) {
     const path = [];
@@ -3531,117 +3788,65 @@
       side: box.left ? -1 : 1
     };
   }
-  function wireRoute(p, q, layout2, ordinal, lane = 0) {
-    if (p.x === q.x && p.y === q.y) return null;
-    q = { ...q, x: q.x + q.side * 8 };
-    const boxes = [...layout2.boxes.values()];
-    const intersects = (a, b, box) => Math.max(a.x, b.x) > box.x && Math.min(a.x, b.x) < box.x + box.width && Math.max(a.y, b.y) > box.y && Math.min(a.y, b.y) < box.y + box.height;
-    const top = { x: p.x, y: Math.min(p.y, q.y) - Math.abs(lane) * 14 };
-    const bottom = { x: q.x, y: Math.max(p.y, q.y) + Math.abs(lane) * 14 };
-    if (!layout2.narrow && p.side !== q.side && (q.x - p.x) * p.side > 24 && !boxes.some((box) => intersects(top, bottom, box))) {
-      const bend = Math.max(20, Math.abs(q.x - p.x) * 0.55);
-      if (lane) {
-        const x = (p.x + q.x) / 2, y = (p.y + q.y) / 2 + lane * 14;
-        const reach = Math.min(64, bend * 0.45) * p.side;
-        return {
-          d: `M ${p.x} ${p.y} C ${p.x + reach} ${p.y}, ${x - reach} ${y}, ${x} ${y} S ${q.x - reach} ${q.y}, ${q.x} ${q.y}`,
-          arrow: { x, y, angle: p.side > 0 ? 0 : 180 }
-        };
-      }
-      return { d: `M ${p.x} ${p.y} C ${p.x + p.side * bend} ${p.y}, ${q.x + q.side * bend} ${q.y}, ${q.x} ${q.y}` };
-    }
-    const gap2 = layout2.narrow ? lane ? 36 + lane * 10 : 34 + ordinal % 5 : lane ? 31 + lane * 9 : 22 + ordinal % 5 * 3;
-    const rise = layout2.narrow ? 0 : lane * 8;
-    const start = { x: p.x + p.side * gap2, y: p.y + rise };
-    const end = { x: q.x + q.side * (gap2 - 8), y: q.y + rise };
-    const minX = boxes.reduce((low, box) => Math.min(low, box.x), Infinity);
-    const maxX = boxes.reduce((high, box) => Math.max(high, box.x + box.width), 0);
-    const rails = layout2.narrow ? [minX - gap2] : [start.x, end.x, (start.x + end.x) / 2 + lane * 9, minX - gap2, maxX + gap2];
-    let best, score = Infinity;
-    function consider(midpoints) {
-      const points2 = [start, ...midpoints, end];
-      let cost = 0;
-      for (let i = 1; i < points2.length; i++) {
-        const a = points2[i - 1], b = points2[i];
-        cost += Math.abs(b.x - a.x) + Math.abs(b.y - a.y);
-        for (const box of boxes) if (intersects(a, b, box)) cost += 1e5;
-      }
-      if (cost < score) {
-        best = points2;
-        score = cost;
-      }
-    }
-    for (const x of rails) consider([{ x, y: start.y }, { x, y: end.y }]);
-    if (!layout2.narrow && score >= 1e5) {
-      for (const box of boxes) {
-        for (const y of [Math.max(4, box.y - gap2), box.y + box.height + gap2]) consider([{ x: start.x, y }, { x: end.x, y }]);
-      }
-    }
-    const points = [p, { x: start.x, y: p.y }, ...best, { x: end.x, y: q.y }, q].filter((pt, i, arr) => !i || pt.x !== arr[i - 1].x || pt.y !== arr[i - 1].y);
-    let path = "M " + p.x + " " + p.y;
-    for (let i = 1; i < points.length - 1; i++) {
-      const a = points[i - 1], b = points[i], c = points[i + 1];
-      const r = Math.min(10, Math.hypot(a.x - b.x, a.y - b.y) / 2, Math.hypot(c.x - b.x, c.y - b.y) / 2);
-      path += ` L ${b.x + Math.sign(a.x - b.x) * r} ${b.y + Math.sign(a.y - b.y) * r} Q ${b.x} ${b.y} ${b.x + Math.sign(c.x - b.x) * r} ${b.y + Math.sign(c.y - b.y) * r}`;
-    }
-    let arrow;
-    if (lane) {
-      let longest = 0;
-      for (let i = 1; i < points.length - 2; i++) {
-        const a = points[i], b = points[i + 1], dx = b.x - a.x, dy = b.y - a.y;
-        const length = Math.abs(dx) + Math.abs(dy);
-        if (length > longest) {
-          longest = length;
-          arrow = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, angle: Math.atan2(dy, dx) * 180 / Math.PI };
-        }
-      }
-    }
-    return { d: path + " L " + q.x + " " + q.y, arrow };
-  }
 
   // src/client/network-gestures.js
-  function watchNetworkPointers(map, handlers) {
+  function watchNetworkPointers(map, handlers, camera) {
     let drag, frame = 0, latest, skipContext = false, suppressClick = false;
     const abort = new AbortController();
     const listen = (target, type, fn, capture = false) => target.addEventListener(type, fn, { signal: abort.signal, capture });
-    const local = (event) => {
-      const bounds = map.getBoundingClientRect();
-      return { x: event.clientX - bounds.x, y: event.clientY - bounds.y };
-    };
+    const local = (event) => viewportPoint(map, event);
+    const stopWheel = watchCanvasWheel(map, (factor, point) => handlers.current.zoom(factor, point), () => Boolean(drag));
+    function position(done, point, commit) {
+      const dx = point.x - done.start.x, dy = point.y - done.start.y;
+      if (done.type === "pan") {
+        handlers.current.displayCamera({ ...done.origin, x: done.origin.x + dx, y: done.origin.y + dy });
+      } else {
+        handlers.current.move(done.id, dx / camera.current.scale, dy / camera.current.scale, done.origin, commit);
+      }
+    }
     function release() {
       cancelAnimationFrame(frame);
       frame = 0;
-      if (drag?.handle.hasPointerCapture(drag.pointer)) drag.handle.releasePointerCapture(drag.pointer);
+      const held = drag;
       drag = null;
+      if (held?.type === "pan") delete map.dataset.panning;
+      if (held?.handle.hasPointerCapture(held.pointer)) held.handle.releasePointerCapture(held.pointer);
     }
     function paint() {
       frame = 0;
-      if (drag?.type === "move") {
-        if (drag.moved) handlers.current.move(drag.id, latest.x - drag.start.x, latest.y - drag.start.y, drag.origin, false);
+      if (drag && drag.type !== "wire") {
+        if (drag.moved) position(drag, latest, false);
       } else if (drag?.moved || handlers.current.pending()) {
-        handlers.current.preview(drag?.moved ? drag.id : void 0, latest);
+        handlers.current.preview(drag?.moved ? drag.id : void 0, worldPoint(camera.current, latest));
       }
     }
     function cancel() {
+      if (drag?.type === "pan") handlers.current.displayCamera(drag.origin);
       if (drag) suppressClick = true;
       release();
       handlers.current.cancel();
     }
     listen(map, "pointerdown", (event) => {
-      if (!event.isPrimary || event.button !== 0) return;
+      if (drag || !event.isPrimary || event.button !== 0) return;
       suppressClick = false;
-      const handle = event.target.closest("[data-port], [data-grip]");
+      const background = event.target === map || event.target.classList.contains("cb-network-world");
+      const pan = background && event.pointerType === "mouse" && !handlers.current.pending();
+      const handle = pan ? map : event.target.closest("[data-port], [data-grip]");
       if (!handle || handle.disabled || handle.getAttribute("aria-disabled") === "true") return;
-      const id = handle.dataset.grip || handlers.current.pending() || handle.dataset.port;
+      const id = pan ? null : handle.dataset.grip || handlers.current.pending() || handle.dataset.port;
       drag = {
         handle,
         id,
         pointer: event.pointerId,
         start: local(event),
         moved: false,
-        type: handle.dataset.grip ? "move" : "wire",
-        origin: handlers.current.origin(id)
+        type: pan ? "pan" : handle.dataset.grip ? "move" : "wire",
+        origin: pan ? camera.current : handlers.current.origin(id)
       };
+      if (pan) {
+        event.preventDefault();
+        map.dataset.panning = "";
+      }
       handle.setPointerCapture(event.pointerId);
     });
     listen(map, "pointermove", (event) => {
@@ -3658,8 +3863,8 @@
       if (!done.moved) return;
       suppressClick = true;
       const point = local(event);
-      if (done.type === "move") {
-        handlers.current.move(done.id, point.x - done.start.x, point.y - done.start.y, done.origin, true);
+      if (done.type !== "wire") {
+        position(done, point, true);
         return;
       }
       const target = map.ownerDocument.elementFromPoint(event.clientX, event.clientY)?.closest("[data-network-row]");
@@ -3667,6 +3872,9 @@
       else handlers.current.cancel();
     });
     listen(map, "pointercancel", cancel);
+    listen(map.ownerDocument.defaultView, "blur", () => {
+      if (drag) cancel();
+    });
     listen(map, "lostpointercapture", (event) => {
       if (drag?.pointer === event.pointerId) cancel();
     });
@@ -3705,12 +3913,13 @@
     });
     return () => {
       abort.abort();
+      stopWheel();
       release();
     };
   }
 
   // src/client/network.css
-  var network_default = ".cb-network { position: relative; min-width: 0; }\n.cb-network-tools, .cb-network-actions, .cb-network-link {\n  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;\n}\n.cb-network-tools { justify-content: space-between; margin-bottom: 8px; }\n.cb-network-tools p { flex: 1 1 180px; margin: 0; color: var(--dsw-alias-label-secondary); font-size: 13px; }\n.cb-network-map {\n  position: relative; isolation: isolate; overflow: hidden; border: 1px solid var(--dsw-alias-border-l1);\n  border-radius: 14px; background: radial-gradient(var(--dsw-alias-border-l1) 1px, transparent 1px) 0 0/16px 16px, var(--cb-canvas);\n}\n.cb-network-wires { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }\n.cb-wire { fill: none; stroke: var(--cb-accent); stroke-width: 2px; stroke-linejoin: round; }\n.cb-wire-arrow { fill: var(--cb-accent); }\n.cb-wire-mid-arrow { pointer-events: none; fill: var(--cb-accent); stroke: var(--cb-canvas); stroke-width: 1px; paint-order: stroke fill; }\n.cb-wire-mid-arrow[data-muted] { opacity: .75; }\n.cb-wire[data-emphasis] { stroke-width: 3.5px; }\n.cb-wire[data-muted] { opacity: .46; }\n.cb-wire[data-proxy], .cb-wire-preview { stroke-dasharray: 5 4; }\n.cb-wire-hit { fill: none; stroke: transparent; stroke-width: 14px; pointer-events: stroke; cursor: pointer; }\n.cb-network-card {\n  position: absolute; box-sizing: border-box; border-radius: 10px;\n  background: var(--cb-surface); box-shadow: 0 0 0 1px var(--dsw-alias-border-l2), 0 2px 6px var(--dsw-alias-border-l1);\n}\n.cb-network-card:focus-within { z-index: 1; }\n.cb-net-row {\n  box-sizing: border-box; position: relative; display: flex; align-items: center; gap: 3px;\n  height: 44px; padding: 0 15px 0 calc(13px + var(--cb-depth) * 8px); border-top: 1px solid var(--dsw-alias-border-l1);\n}\n.cb-net-row:first-child { height: 48px; border: 0; border-radius: 10px 10px 0 0; background: var(--cb-tonal); box-shadow: inset 0 3px var(--cb-net-kind); }\n.cb-net-row:only-child { border-radius: 10px; }\n.cb-net-row[data-selected] { box-shadow: inset 0 -2px var(--cb-accent); }\n.cb-net-row button { background: transparent; border: 0; color: inherit; font: inherit; padding: 0; cursor: pointer; }\n.cb-net-fold, .cb-net-branch { flex: 0 0 20px; color: var(--dsw-alias-label-secondary); text-align: center; }\n.cb-net-fold, .cb-net-title { min-height: 32px; }\n.cb-net-title { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; text-align: start; }\n.cb-net-row .cb-net-title[data-grip] { font-weight: 600; cursor: grab; touch-action: none; }\n.cb-net-group { max-width: 34%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--dsw-alias-label-secondary); }\n.cb-net-meta { display: grid; flex: 0 1 auto; max-width: 48%; gap: 2px; text-align: end; line-height: 1.15; }\n.cb-net-meta .cb-net-group { max-width: 100%; }\n.cb-net-count { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 1px 5px; color: var(--cb-on-tonal); }\n.cb-net-count span { white-space: nowrap; }\n.cb-net-row .cb-net-port {\n  position: absolute; right: -13px; top: 50%; transform: translateY(-50%); width: 26px; height: 40px;\n  display: grid; place-items: center; cursor: crosshair; touch-action: none;\n}\n.cb-network-card[data-left] .cb-net-port { left: -13px; right: auto; }\n.cb-net-port::after { content: ''; width: 10px; height: 10px; border: 2px solid var(--cb-accent); border-radius: 50%; background: var(--cb-surface); }\n.cb-net-port[data-wired]::after { background: var(--cb-accent); box-shadow: inset 0 0 0 2px var(--cb-surface); }\n.cb-net-port[data-existing]::after { outline: 2px dashed var(--cb-accent); outline-offset: 2px; }\n.cb-net-port[aria-pressed=true]::after, .cb-net-port:hover::after { outline: 2px solid var(--cb-accent); outline-offset: 2px; }\n.cb-network-actions { padding: 10px 0; }\n.cb-network-actions p { margin: 0 auto 0 0; overflow-wrap: anywhere; color: var(--dsw-alias-label-secondary); }\n.cb-network-links { margin-bottom: 10px; max-height: 260px; overflow: auto; }\n.cb-network-link { padding: 5px 0; border-bottom: 1px solid var(--dsw-alias-border-l1); }\n.cb-network-link .cb-link { margin: 0; text-align: start; overflow-wrap: anywhere; }\n.cb-network-link .cb-btn { margin-inline-start: auto; }\n.cb-network-menu {\n  position: absolute; z-index: 10; box-sizing: border-box; width: min(320px, calc(100% - 8px));\n  display: grid; overflow: auto; gap: 4px; padding: 10px; border: 1px solid var(--dsw-alias-border-l2); border-radius: 10px;\n  background: var(--cb-surface); box-shadow: 0 5px 16px var(--dsw-alias-border-l1);\n}\n.cb-network-menu .cb-btn { white-space: normal; text-align: start; overflow-wrap: anywhere; }\n@media (pointer: coarse) {\n  .cb-net-row .cb-net-port { width: 38px; height: 44px; right: -19px; }\n  .cb-network-card[data-left] .cb-net-port { left: -19px; right: auto; }\n  .cb-net-fold, .cb-net-title, .cb-network-menu .cb-btn { min-height: 44px; }\n}\n";
+  var network_default = ".cb-network { position: relative; min-width: 0; }\n.cb-network-tools, .cb-network-actions, .cb-network-link {\n  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;\n}\n.cb-network-tools { justify-content: space-between; margin-bottom: 8px; }\n.cb-network-tools p { flex: 1 1 180px; margin: 0; color: var(--dsw-alias-label-secondary); font-size: 13px; }\n.cb-network-zoom { display: flex; align-items: center; gap: 2px; }\n.cb-network-zoom .cb-btn { min-width: 32px; padding: 4px 8px; font-variant-numeric: tabular-nums; }\n.cb-network-map {\n  position: relative; isolation: isolate; overflow: clip; border: 1px solid var(--dsw-alias-border-l1);\n  border-radius: 14px; background: radial-gradient(var(--dsw-alias-border-l1) 1px, transparent 1px) 0 0/16px 16px, var(--cb-canvas);\n}\n.cb-network-map, .cb-network-world { cursor: grab; }\n.cb-network-map[data-panning], .cb-network-map[data-panning] .cb-network-world { cursor: grabbing; }\n.cb-network-world { position: absolute; inset: 0; transform-origin: 0 0; }\n.cb-network-wires { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }\n.cb-wire { fill: none; stroke: var(--cb-accent); stroke-width: 2px; stroke-linejoin: round; }\n.cb-wire-arrow { fill: var(--cb-accent); }\n.cb-net-mode { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; }\n.cb-net-mode select { min-height: 32px; padding: 2px 5px; color: var(--cb-ink); background: var(--cb-surface); border: 1px solid var(--dsw-alias-border-l2); border-radius: 6px; font: inherit; }\n.cb-wire[data-emphasis] { stroke-width: 3.5px; }\n.cb-wire[data-muted] { opacity: .46; }\n.cb-wire[data-proxy], .cb-wire-preview { stroke-dasharray: 5 4; }\n.cb-wire-hit { fill: none; stroke: transparent; stroke-width: 14px; pointer-events: stroke; cursor: pointer; }\n.cb-network-card {\n  position: absolute; box-sizing: border-box; border-radius: 10px; cursor: auto;\n  background: var(--cb-surface); box-shadow: 0 0 0 1px var(--dsw-alias-border-l2), 0 2px 6px var(--dsw-alias-border-l1);\n}\n.cb-network-card:focus-within { z-index: 1; }\n.cb-net-row {\n  box-sizing: border-box; position: relative; display: flex; align-items: center; gap: 3px;\n  height: 44px; padding: 0 15px 0 calc(13px + var(--cb-depth) * 8px); border-top: 1px solid var(--dsw-alias-border-l1);\n}\n.cb-net-row:first-child { height: 48px; border: 0; border-radius: 10px 10px 0 0; background: var(--cb-tonal); box-shadow: inset 0 3px var(--cb-net-kind); }\n.cb-net-row:only-child { border-radius: 10px; }\n.cb-net-row[data-selected] { box-shadow: inset 0 -2px var(--cb-accent); }\n.cb-net-row button { background: transparent; border: 0; color: inherit; font: inherit; padding: 0; cursor: pointer; }\n.cb-net-fold, .cb-net-branch { flex: 0 0 20px; color: var(--dsw-alias-label-secondary); text-align: center; }\n.cb-net-fold, .cb-net-title { min-height: 32px; }\n.cb-net-title { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; text-align: start; }\n.cb-net-row .cb-net-title[data-grip] { font-weight: 600; cursor: grab; touch-action: none; }\n.cb-net-group { max-width: 34%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--dsw-alias-label-secondary); }\n.cb-net-meta { display: grid; flex: 0 1 auto; max-width: 48%; gap: 2px; text-align: end; line-height: 1.15; }\n.cb-net-meta .cb-net-group { max-width: 100%; }\n.cb-net-count { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 1px 5px; color: var(--cb-on-tonal); }\n.cb-net-count span { white-space: nowrap; }\n.cb-net-row .cb-net-port {\n  position: absolute; right: -13px; top: 50%; transform: translateY(-50%); width: 26px; height: 40px;\n  display: grid; place-items: center; cursor: crosshair; touch-action: none;\n}\n.cb-network-card[data-left] .cb-net-port { left: -13px; right: auto; }\n.cb-net-port::after { content: ''; width: 10px; height: 10px; border: 2px solid var(--cb-accent); border-radius: 50%; background: var(--cb-surface); }\n.cb-net-port[data-wired]::after { background: var(--cb-accent); box-shadow: inset 0 0 0 2px var(--cb-surface); }\n.cb-net-port[data-existing]::after { outline: 2px dashed var(--cb-accent); outline-offset: 2px; }\n.cb-net-port[aria-pressed=true]::after, .cb-net-port:hover::after { outline: 2px solid var(--cb-accent); outline-offset: 2px; }\n.cb-network-actions { padding: 10px 0; }\n.cb-network-actions p { margin: 0 auto 0 0; overflow-wrap: anywhere; color: var(--dsw-alias-label-secondary); }\n.cb-network-links { margin-bottom: 10px; max-height: 260px; overflow: auto; }\n.cb-network-link { padding: 5px 0; border-bottom: 1px solid var(--dsw-alias-border-l1); }\n.cb-network-link .cb-link { margin: 0; text-align: start; overflow-wrap: anywhere; }\n.cb-network-link .cb-btn { margin-inline-start: auto; }\n.cb-network-menu {\n  position: absolute; z-index: 10; box-sizing: border-box; width: min(320px, calc(100% - 8px));\n  display: grid; overflow: auto; gap: 4px; padding: 10px; border: 1px solid var(--dsw-alias-border-l2); border-radius: 10px;\n  background: var(--cb-surface); box-shadow: 0 5px 16px var(--dsw-alias-border-l1);\n}\n.cb-network-menu .cb-btn { white-space: normal; text-align: start; overflow-wrap: anywhere; }\n@media (pointer: coarse) {\n  .cb-network-zoom .cb-btn { min-width: 44px; min-height: 44px; }\n  .cb-net-row .cb-net-port { width: 38px; height: 44px; right: -19px; }\n  .cb-network-card[data-left] .cb-net-port { left: -19px; right: auto; }\n  .cb-net-fold, .cb-net-title, .cb-network-menu .cb-btn { min-height: 44px; }\n}\n";
 
   // src/client/views/network.js
   var positionKey = "dsh-cardbench.network.positions.v1";
@@ -3732,17 +3941,27 @@
     } catch {
     }
   }
-  var edgeName = (link) => nodePath2(link.a) + " → " + nodePath2(link.b);
+  var edgeName = (link) => nodePath2(link.a) + (link.directed ? " → " : " — ") + nodePath2(link.b);
+  var routeWire = (wire, scene, index) => wireRoute(
+    portPoint(wire.start, scene),
+    portPoint(wire.end, scene),
+    scene,
+    index,
+    wire.arrowStart,
+    wire.arrowEnd
+  );
   function createNetworkView({ React, controller, tr, format }) {
     const h = React.createElement;
     const { useState, useMemo, useRef, useLayoutEffect, useEffect } = React;
     const CardOperationStatus = createCardOperationStatus({ React, controller, tr });
     const action = (text, fn, props) => h("button", { type: "button", className: "cb-btn", onClick: fn, ...props }, text);
-    const direction = (a, b) => tr("netDirection").replace(/\{(from|to)\}/g, (_, role) => nodePath2(role === "from" ? a : b));
+    const describe = (a, b, label) => tr(label).replace(/\{(from|to)\}/g, (_, role) => nodePath2(role === "from" ? a : b));
+    const direction = (a, b, directed = true) => describe(a, b, directed ? "netDirection" : "netUndirectedPair");
     return function Network({ initialCardId, onOpen }) {
       const cards = controller.useStore((s) => s.cards);
       const threads = controller.useStore((s) => s.threads);
       const edges = controller.useStore((s) => s.edges);
+      const supportsEdgeTypes = controller.useStore((s) => s.supportsEdgeTypes);
       const groups = controller.useStore((s) => s.groups);
       const operations = controller.useStore((s) => s.operations);
       const archiveOperations = controller.useStore((s) => s.archiveOperations);
@@ -3753,6 +3972,7 @@
       const [width, setWidth] = useState(800);
       const [picked, setPicked] = useState(() => endpointKey({ cardId: initialCardId, nodeId: initialCardId }));
       const [pending, setPending] = useState(null);
+      const [directed, setDirected] = useState(true);
       const [cursor, setCursor] = useState(null);
       const [selectedEdge, setSelectedEdge] = useState(null);
       const [choices, setChoices] = useState(null);
@@ -3763,6 +3983,8 @@
       const markerId = "cb-net-arrow-" + React.useId();
       const markerEnd = "url(#" + markerId + ")";
       const map = useRef(null), menu = useRef(null), handlers = useRef(null);
+      const world = useRef(null), zoomLabel = useRef(null), camera = useRef({ x: 0, y: 0, scale: 1 });
+      const movingGrip = useRef(null);
       const linksButton = useRef(null), undoButton = useRef(null), lastKeyboardAction = useRef(null);
       const live = useRef(false), focusAfter = useRef(null);
       const graph = useMemo(() => buildNetwork(cards, threads, edges, folded), [cards, threads, edges, folded]);
@@ -3773,13 +3995,24 @@
         boxes.set(motion.id, { ...boxes.get(motion.id), ...motion.point });
         return { ...layout2, boxes };
       }, [layout2, motion]);
+      const stationary = useMemo(() => Array.from(graph.wires.values(), (wire, index) => ({ wire, route: routeWire(wire, layout2, index) })), [graph.wires, layout2]);
+      const routes = useMemo(() => {
+        if (!motion) return stationary;
+        const moved = scene.boxes.get(motion.id);
+        if (!moved) return stationary;
+        return stationary.map((item, index) => {
+          const { wire, route } = item, bounds = route?.bounds;
+          if (wire.start.endpoint.cardId !== motion.id && wire.end.endpoint.cardId !== motion.id && bounds && (bounds.right < moved.x || bounds.left > moved.x + moved.width || bounds.bottom < moved.y || bounds.top > moved.y + moved.height)) return item;
+          return { wire, route: routeWire(wire, scene, index) };
+        });
+      }, [stationary, scene, motion]);
       const selected = graph.nodes.get(picked);
       const source = graph.nodes.get(pending);
-      const unavailable = (row) => !row?.writable || !controller.mayWriteCard(row.endpoint.cardId, "addEdge");
+      const unavailable = (row) => !supportsEdgeTypes || !row?.writable || !controller.mayWriteCard(row.endpoint.cardId, "addEdge");
       const linkBusy = (link) => unavailable(link.a) || unavailable(link.b);
       const activeLink = graph.links.find((link) => link.edge.id === selectedEdge);
       const undoCurrent = undo && edges.find((edge) => edge.id === undo.id);
-      const canUndo = undoCurrent?.deleted && undoCurrent.rev === undo?.rev;
+      const canUndo = undoCurrent?.deleted && undoCurrent.rev === undo?.rev && !graph.links.some((link) => link.directed !== (undo.directed === true) && (link.a.key === endpointKey(undo.a) && link.b.key === endpointKey(undo.b) || link.a.key === endpointKey(undo.b) && link.b.key === endpointKey(undo.a)));
       const height = [...scene.boxes.values()].reduce((max, box) => Math.max(max, box.y + box.height + 30), 265);
       useLayoutEffect(() => {
         live.current = true;
@@ -3788,7 +4021,7 @@
         measure();
         const observer = new ResizeObserver(measure);
         observer.observe(canvas);
-        const stop = watchNetworkPointers(canvas, handlers);
+        const stop = watchNetworkPointers(canvas, handlers, camera);
         return () => {
           live.current = false;
           observer.disconnect();
@@ -3800,9 +4033,18 @@
         if (!key) return;
         focusAfter.current = null;
         const target = map.current?.querySelector('[data-select="' + CSS.escape(key) + '"]');
+        if (target) reveal(target);
         target?.focus({ preventScroll: true });
         target?.scrollIntoView({ block: "nearest", inline: "nearest" });
       }, [picked, folded]);
+      useLayoutEffect(() => {
+        const control = movingGrip.current;
+        movingGrip.current = null;
+        if (control?.isConnected && control.ownerDocument.activeElement === control) {
+          reveal(control);
+          control.scrollIntoView({ block: "nearest", inline: "nearest" });
+        }
+      }, [positions]);
       useEffect(() => {
         if (!choices) return;
         const dialog = menu.current;
@@ -3830,7 +4072,7 @@
           setCursor(null);
           setNotice(tr("networkWriteBlocked"));
         }
-      }, [pending, source, operations, archiveOperations, deletions]);
+      }, [pending, source, operations, archiveOperations, deletions, supportsEdgeTypes]);
       useEffect(() => {
         if (undo && undoCurrent && !canUndo && !controller.isCardBusy(undo.a.cardId) && !controller.isCardBusy(undo.b.cardId)) {
           setUndo(null);
@@ -3852,7 +4094,7 @@
         setNotice("");
         setChoices(null);
       }
-      async function write(verb, a, b, expectedRev, event) {
+      async function write(verb, a, b, expectedRev, event, isDirected) {
         if (unavailable(a) || unavailable(b)) {
           setNotice(tr("networkWriteBlocked"));
           return;
@@ -3863,13 +4105,13 @@
         cancel();
         setSelectedEdge(null);
         try {
-          const receipt = await controller.changeEdge(verb, a.endpoint, b.endpoint, expectedRev);
+          const receipt = await controller.changeEdge(verb, a.endpoint, b.endpoint, expectedRev, isDirected);
           if (!live.current || !receipt) return;
           if (!receipt.changed) {
             setNotice(tr(verb === "removeEdge" ? "netAlreadyRemoved" : "netExists"));
             return;
           }
-          setNotice(tr(verb === "removeEdge" ? "netRemoved" : "netAdded") + " · " + direction(a, b));
+          setNotice(tr(verb === "removeEdge" ? "netRemoved" : "netAdded") + " · " + direction(a, b, isDirected));
           setUndo(verb === "removeEdge" ? receipt.edge : null);
           focusUndo = verb === "removeEdge";
         } catch (error) {
@@ -3891,13 +4133,18 @@
           setNotice(tr("netChooseDifferent"));
           return;
         }
-        const existing = graph.links.find((link) => link.a === a && link.b === b);
+        const pair = graph.links.filter((link) => link.a === a && link.b === b || link.a === b && link.b === a);
+        if (pair.some((link) => link.directed !== directed)) {
+          setNotice(tr(directed ? "netTypeConflictDirected" : "netTypeConflictUndirected"));
+          return;
+        }
+        const existing = pair.find((link) => !directed || link.a === a);
         if (existing) {
           setSelectedEdge(existing.edge.id);
           setNotice(tr("netExists"));
           return;
         }
-        void write("addEdge", a, b);
+        void write("addEdge", a, b, void 0, void 0, directed);
       }
       function start(key) {
         if (unavailable(graph.nodes.get(key))) {
@@ -3932,6 +4179,26 @@
         setFolded(next);
         save(foldKey, next);
       }
+      function displayCamera(next) {
+        camera.current = next;
+        paintCamera(world.current, zoomLabel.current, next);
+      }
+      function zoom(factor, point) {
+        if (!point) {
+          const canvas = map.current, box = canvas.getBoundingClientRect(), clip = canvas.closest(".cb-scroll").getBoundingClientRect();
+          point = {
+            x: canvas.clientWidth / 2,
+            y: (Math.max(box.top, clip.top) + Math.min(box.bottom, clip.bottom)) / 2 - box.top - canvas.clientTop
+          };
+        }
+        displayCamera(zoomAt(camera.current, point, factor, 0.25));
+      }
+      function reveal(control) {
+        const bounds = map.current.getBoundingClientRect(), box = control.getBoundingClientRect();
+        const dx = box.left < bounds.left ? bounds.left - box.left + 4 : Math.min(0, bounds.right - box.right - 4);
+        const dy = box.top < bounds.top ? bounds.top - box.top + 4 : Math.min(0, bounds.bottom - box.bottom - 4);
+        if (dx || dy) displayCamera({ ...camera.current, x: camera.current.x + dx, y: camera.current.y + dy });
+      }
       function move(id, dx, dy, origin, commit) {
         if (!origin) return;
         const point = {
@@ -3947,33 +4214,36 @@
         setPositions((previous) => new Map(previous).set(key, point));
         save(positionKey, readPositions().set(key, point));
       }
+      function remove(link, event) {
+        return write("removeEdge", link.a, link.b, void 0, event, link.directed);
+      }
+      function chooseConnection(matches, e) {
+        const section = map.current.parentElement.getBoundingClientRect();
+        const viewport = map.current.closest(".cb-scroll").getBoundingClientRect();
+        const maxHeight = Math.max(96, Math.min(236, viewport.height - 12));
+        const anchor = e.target.getBoundingClientRect();
+        setChoices({
+          ids: matches.map((link) => link.edge.id),
+          origin: e.target.closest("button"),
+          maxHeight,
+          x: Math.max(4, Math.min((e.clientX || anchor.left) - section.left, section.width - 324)),
+          y: Math.max(viewport.top - section.top + 4, Math.min((e.clientY || anchor.bottom) - section.top, viewport.bottom - section.top - maxHeight - 4))
+        });
+      }
       function context(e) {
         const key = e.target.closest("[data-network-row]")?.dataset.networkRow;
         const row = graph.nodes.get(key);
         let matches = row?.connections || [];
-        if (!row && e.target.closest("[data-edge]")) {
-          const ids = new Set(document.elementsFromPoint(e.clientX, e.clientY).map((el) => el.dataset?.edge));
-          matches = graph.links.filter((link) => ids.has(link.edge.id));
+        if (!row && e.target.closest("[data-wire]")) {
+          const ids = new Set(document.elementsFromPoint(e.clientX, e.clientY).map((el) => el.dataset?.wire));
+          matches = [...ids].flatMap((id) => graph.wires.get(id)?.links || []);
         }
-        if (matches.length === 1) {
-          void write("removeEdge", matches[0].a, matches[0].b);
-          return;
-        }
-        if (matches.length > 1) {
-          const section = map.current.parentElement.getBoundingClientRect();
-          const viewport = map.current.closest(".cb-scroll").getBoundingClientRect();
-          const maxHeight = Math.max(96, Math.min(236, viewport.height - 12));
-          const anchor = e.target.getBoundingClientRect();
-          setChoices({
-            ids: matches.map((link) => link.edge.id),
-            origin: e.target.closest("button"),
-            maxHeight,
-            x: Math.max(4, Math.min((e.clientX || anchor.left) - section.left, section.width - 324)),
-            y: Math.max(viewport.top - section.top + 4, Math.min((e.clientY || anchor.bottom) - section.top, viewport.bottom - section.top - maxHeight - 4))
-          });
-        }
+        if (matches.length === 1) void remove(matches[0]);
+        else if (matches.length > 1) chooseConnection(matches, e);
       }
       handlers.current = {
+        displayCamera,
+        zoom,
         pending: () => source?.key,
         origin: (id) => layout2.boxes.get(id),
         cancel,
@@ -3990,39 +4260,37 @@
           setCursor(point);
         }
       };
-      function pathFor(link, index) {
-        const { start: a, end: b } = link;
-        const route = wireRoute(portPoint(a, scene), portPoint(b, scene), scene, index, link.lane);
+      function pathFor({ wire, route }) {
+        const { start: a, end: b, links } = wire;
         if (!route) return null;
-        const { d, arrow } = route;
-        const emphasized = activeLink ? activeLink === link : a.key === picked || b.key === picked;
+        const { d } = route;
+        const emphasized = activeLink ? links.includes(activeLink) : a.key === picked || b.key === picked;
         const muted = !emphasized && Boolean(activeLink || picked) || void 0;
         return h(
           "g",
-          { key: link.edge.id, "data-from": link.a.key, "data-to": link.b.key },
+          { key: wire.key, "data-from": a.key, "data-to": b.key, "data-link-count": links.length },
           h("path", {
             d,
             className: "cb-wire",
             "data-emphasis": emphasized || void 0,
             "data-muted": muted,
-            "data-proxy": a !== link.a || b !== link.b || void 0,
-            markerEnd
+            "data-proxy": wire.proxy || void 0,
+            markerStart: wire.arrowStart ? markerEnd : void 0,
+            markerEnd: wire.arrowEnd ? markerEnd : void 0
           }),
-          h("path", { d, className: "cb-wire-hit", "data-edge": link.edge.id, onClick: () => {
+          h("path", { d, className: "cb-wire-hit", "data-wire": wire.key, "data-edge": links[0].edge.id, onClick: (e) => {
             if (handlers.current.pending()) {
               cancel();
               return;
             }
-            setSelectedEdge(link.edge.id);
+            if (links.length > 1) {
+              chooseConnection(links, e);
+              return;
+            }
+            setSelectedEdge(links[0].edge.id);
             setPicked(null);
             setNotice("");
-          } }),
-          arrow && h("path", {
-            className: "cb-wire-mid-arrow",
-            d: "M -7 -6 L 7 0 L -7 6 L -4 0 Z",
-            transform: "translate(" + arrow.x + " " + arrow.y + ") rotate(" + arrow.angle + ")",
-            "data-muted": muted
-          })
+          } })
         );
       }
       function renderCard({ card, rows }) {
@@ -4046,9 +4314,14 @@
           },
           rows.map((row) => {
             const root = row.index === 0;
-            const linkedTarget = source && row.connections.some((link) => link.a === source && link.b === row);
-            const hidden = row.hiddenIn || row.hiddenOut || row.hiddenInside;
-            const counts = hidden ? [[row.hiddenIn, "netHiddenIn"], [row.hiddenOut, "netHiddenOut"], [row.hiddenInside, "netHiddenInside"]].filter(([n]) => n).map(([n, label]) => tr(label).replace("{n}", String(n))) : [];
+            const linkedTarget = source && row.connections.some((link) => link.directed === directed && (link.a === source && link.b === row || !directed && link.b === source && link.a === row));
+            const hidden = row.hiddenIn || row.hiddenOut || row.hiddenInside || row.hiddenUndirected;
+            const counts = hidden ? [
+              [row.hiddenIn, "netHiddenIn"],
+              [row.hiddenOut, "netHiddenOut"],
+              [row.hiddenInside, "netHiddenInside"],
+              [row.hiddenUndirected, "netHiddenUndirected"]
+            ].filter(([n]) => n).map(([n, label]) => tr(label).replace("{n}", String(n))) : [];
             const readOnly = unavailable(row);
             const groupTag = root && h(
               "small",
@@ -4083,6 +4356,7 @@
                   const delta = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key];
                   if (delta) {
                     e.preventDefault();
+                    movingGrip.current = e.currentTarget;
                     const step = e.shiftKey ? 32 : 8;
                     move(card.id, step * delta[0], step * delta[1], box, true);
                   }
@@ -4100,7 +4374,7 @@
                 disabled: !row.writable,
                 "aria-disabled": readOnly || void 0,
                 title: readOnly ? tr("networkWriteBlocked") : void 0,
-                "aria-label": tr(!source ? "netStartPort" : source === row ? "netSourcePort" : "netEndPort") + " · " + nodePath2(row) + (linkedTarget ? " · " + tr("netExists") : ""),
+                "aria-label": tr(!directed ? !source ? "netChooseEndpoint" : source === row ? "netEndpoint" : "netOtherEndpoint" : !source ? "netStartPort" : source === row ? "netSourcePort" : "netEndPort") + " · " + nodePath2(row) + (linkedTarget ? " · " + tr("netExists") : ""),
                 "aria-pressed": row.key === pending,
                 "data-existing": linkedTarget || void 0,
                 "data-wired": row.connections.length > 0 || void 0
@@ -4109,7 +4383,7 @@
           })
         );
       }
-      const wireElements = useMemo(() => graph.links.map(pathFor), [graph, scene, picked, activeLink]);
+      const wireElements = useMemo(() => routes.map(pathFor), [routes, picked, activeLink]);
       const preview = source && cursor ? portPoint(graph.nodes.get(source.representative), scene) : null;
       const undoA = undo && graph.nodes.get(endpointKey(undo.a)), undoB = undo && graph.nodes.get(endpointKey(undo.b));
       const chooseLinks = choices && graph.links.filter((link) => choices.ids.includes(link.edge.id));
@@ -4120,59 +4394,94 @@
         h(
           "div",
           { className: "cb-network-tools" },
-          h("p", null, tr("netHint")),
-          action(tr("netLinks") + " · " + graph.links.length, () => setShowList(!showList), { ref: linksButton, "aria-expanded": showList })
+          h("p", null, tr(supportsEdgeTypes ? directed ? "netHint" : "netUndirectedHint" : "netUpdateHost")),
+          h("label", { className: "cb-net-mode" }, tr("netMode"), h(
+            "select",
+            {
+              value: directed ? "directed" : "undirected",
+              disabled: !supportsEdgeTypes,
+              onChange: (e) => {
+                cancel();
+                setDirected(e.target.value === "directed");
+              }
+            },
+            h("option", { value: "directed" }, tr("netDirected")),
+            h("option", { value: "undirected" }, tr("netUndirected"))
+          )),
+          h(
+            "div",
+            { className: "cb-network-zoom" },
+            action("−", () => zoom(1 / 1.25), { "aria-label": tr("canvasZoomOut") }),
+            action("100%", () => displayCamera({ x: 0, y: 0, scale: 1 }), { ref: zoomLabel, title: tr("canvasResetZoom"), "aria-label": tr("canvasResetZoom") }),
+            action("+", () => zoom(1.25), { "aria-label": tr("canvasZoomIn") })
+          ),
+          action(tr("netLinks") + " · " + graph.pairs.size, () => setShowList(!showList), { ref: linksButton, "aria-expanded": showList })
         ),
         showList && h(
           "div",
           { className: "cb-network-links" },
           !graph.links.length && h("p", null, tr("netEmpty")),
-          graph.links.map((link) => h(
-            "div",
-            { key: link.edge.id, className: "cb-network-link", role: "group", "aria-label": direction(link.a, link.b) },
-            action(nodePath2(link.a), () => focus(link.a), { className: "cb-link", "aria-label": tr("netSourcePort") + " · " + nodePath2(link.a) }),
-            h("span", { "aria-hidden": true }, "→"),
-            action(nodePath2(link.b), () => focus(link.b), { className: "cb-link", "aria-label": tr("netTarget") + " · " + nodePath2(link.b) }),
-            action(tr("netRemove"), (e) => write("removeEdge", link.a, link.b, void 0, e), {
-              disabled: linkBusy(link),
-              "aria-label": tr("netRemove") + " · " + direction(link.a, link.b)
-            })
-          ))
+          Array.from(graph.pairs.values(), ({ key, a, b, links }) => {
+            const single = links.length === 1, oneWay = single && links[0].directed;
+            const name = single ? direction(a, b, oneWay) : describe(a, b, "netBothPair");
+            return h(
+              "div",
+              { key, className: "cb-network-link", "data-pair": key, role: "group", "aria-label": name },
+              action(nodePath2(a), () => focus(a), { className: "cb-link", "aria-label": tr(oneWay ? "netSourcePort" : "netEndpoint") + " · " + nodePath2(a) }),
+              h("span", { "aria-hidden": true }, single ? oneWay ? "→" : "—" : "↔"),
+              action(nodePath2(b), () => focus(b), { className: "cb-link", "aria-label": tr(oneWay ? "netTarget" : "netEndpoint") + " · " + nodePath2(b) }),
+              action(tr("netRemove"), (e) => single ? remove(links[0], e) : chooseConnection(links, e), {
+                disabled: links.every(linkBusy),
+                "aria-label": tr("netRemove") + " · " + name
+              })
+            );
+          })
         ),
         h(
           "div",
-          { ref: map, className: "cb-network-map", style: { height } },
+          {
+            ref: map,
+            className: "cb-network-map",
+            style: { height },
+            onFocusCapture: (e) => {
+              if (e.target.matches(":focus-visible")) reveal(e.target);
+            }
+          },
           h(
-            "svg",
-            { className: "cb-network-wires", "aria-hidden": true },
-            h("defs", null, h(
-              "marker",
-              {
-                id: markerId,
-                viewBox: "0 0 10 10",
-                refX: 10,
-                refY: 5,
-                markerWidth: 10,
-                markerHeight: 10,
-                markerUnits: "userSpaceOnUse",
-                orient: "auto"
-              },
-              h("path", { d: "M0 0 L10 5 L0 10 L2 5 Z", className: "cb-wire-arrow" })
-            )),
-            wireElements,
-            preview && h("path", {
-              className: "cb-wire cb-wire-preview",
-              markerEnd,
-              d: "M " + preview.x + " " + preview.y + " L " + cursor.x + " " + cursor.y
-            })
-          ),
-          graph.boxes.map(renderCard)
+            "div",
+            { ref: world, className: "cb-network-world" },
+            h(
+              "svg",
+              { className: "cb-network-wires", "aria-hidden": true },
+              h("defs", null, h(
+                "marker",
+                {
+                  id: markerId,
+                  viewBox: "0 0 10 10",
+                  refX: 10,
+                  refY: 5,
+                  markerWidth: 10,
+                  markerHeight: 10,
+                  markerUnits: "userSpaceOnUse",
+                  orient: "auto-start-reverse"
+                },
+                h("path", { d: "M0 0 L10 5 L0 10 L2 5 Z", className: "cb-wire-arrow" })
+              )),
+              wireElements,
+              preview && h("path", {
+                className: "cb-wire cb-wire-preview",
+                markerEnd: directed ? markerEnd : void 0,
+                d: "M " + preview.x + " " + preview.y + " L " + cursor.x + " " + cursor.y
+              })
+            ),
+            graph.boxes.map(renderCard)
+          )
         ),
         h(
           "div",
           { className: "cb-network-actions" },
-          h("p", { role: "status" }, notice || (source ? tr("netLinking").replace("{title}", () => nodePath2(source)) : activeLink ? direction(activeLink.a, activeLink.b) : selected ? nodePath2(selected) : "")),
-          source ? action(tr("cancel"), cancel) : activeLink ? action(tr("netRemove"), (e) => write("removeEdge", activeLink.a, activeLink.b, void 0, e), { disabled: linkBusy(activeLink) }) : selected && h(
+          h("p", { role: "status" }, notice || (source ? tr(directed ? "netLinking" : "netUndirectedLinking").replace("{title}", () => nodePath2(source)) : activeLink ? direction(activeLink.a, activeLink.b, activeLink.directed) : selected ? nodePath2(selected) : "")),
+          source ? action(tr("cancel"), cancel) : activeLink ? action(tr("netRemove"), (e) => remove(activeLink, e), { disabled: linkBusy(activeLink) }) : selected && h(
             React.Fragment,
             null,
             action(tr("netOpen"), () => onOpen(selected.endpoint, false)),
@@ -4180,8 +4489,8 @@
           ),
           undoA?.writable && undoB?.writable && canUndo && action(
             tr("undo"),
-            (e) => write("addEdge", undoA, undoB, undo.rev, e),
-            { ref: undoButton, disabled: unavailable(undoA) || unavailable(undoB), title: direction(undoA, undoB) }
+            (e) => write("addEdge", undoA, undoB, undo.rev, e, undo.directed === true),
+            { ref: undoButton, disabled: unavailable(undoA) || unavailable(undoB), title: direction(undoA, undoB, undo.directed === true) }
           )
         ),
         selected && h(CardOperationStatus, { card: cards.find((card) => card.id === selected.endpoint.cardId) }),
@@ -4197,8 +4506,8 @@
           h("strong", null, tr("netChooseLink")),
           chooseLinks.map((link) => action(
             edgeName(link),
-            (e) => write("removeEdge", link.a, link.b, void 0, e),
-            { key: link.edge.id, disabled: linkBusy(link), "aria-label": direction(link.a, link.b) }
+            (e) => remove(link, e),
+            { key: link.edge.id, disabled: linkBusy(link), "aria-label": direction(link.a, link.b, link.directed) }
           )),
           action(tr("cancel"), () => {
             setChoices(null);
@@ -4231,7 +4540,7 @@
       const root = target.nodeId === target.cardId;
       controller.useStore((s) => s.operations);
       controller.useStore((s) => s.archiveOperations);
-      const blocked = !controller.mayWriteCard(target.cardId, "deleteNode", plan?.token);
+      const blocked2 = !controller.mayWriteCard(target.cardId, "deleteNode", plan?.token);
       const active = () => controller.getSnapshot().deleteTarget === target;
       const close = () => controller.set({ deleteTarget: null });
       React.useLayoutEffect(() => {
@@ -4292,7 +4601,7 @@
         setRevision((value) => value + 1);
       }
       async function confirm() {
-        if (!plan || gone || blocked || executing.current) return;
+        if (!plan || gone || blocked2 || executing.current) return;
         executing.current = true;
         setWorking(true);
         setError("");
@@ -4412,9 +4721,9 @@
             confirm,
             {
               className: "cb-btn cb-delete-confirm",
-              disabled: working || blocked,
+              disabled: working || blocked2,
               "aria-busy": working || void 0,
-              title: blocked && !working ? tr("operationUnavailable") : void 0
+              title: blocked2 && !working ? tr("operationUnavailable") : void 0
             }
           )
         )
@@ -5573,6 +5882,20 @@
       netTarget: "终点",
       netDirection: "从「{from}」指向「{to}」",
       netChooseLink: "选择要解除的关联",
+      netMode: "新建关联",
+      netDirected: "有向",
+      netUndirected: "无向",
+      netUpdateHost: "当前插件主机使用旧版关联格式。更新并重新启用 Cardbench 后即可编辑连线。",
+      netUndirectedHint: "依次选择两个端点，或拖动端口建立无向关联。右键连线可解除。",
+      netUndirectedPair: "「{from}」与「{to}」的无向关联",
+      netHiddenUndirected: "无向 {n}",
+      netBothPair: "「{from}」与「{to}」的双向关联",
+      netEndpoint: "端点",
+      netChooseEndpoint: "选择端点",
+      netOtherEndpoint: "连接此端点",
+      netUndirectedLinking: "已选「{title}」，请选择另一个端点。右键或 Esc 可取消。",
+      netTypeConflictDirected: "这两个端点已有无向关联。请先解除，再建立有向关联。",
+      netTypeConflictUndirected: "这两个端点已有有向关联。请先解除所有方向，再建立无向关联。",
       netLinking: "起点为「{title}」，请选择终点。右键或 Esc 可取消。",
       netHiddenIn: "入 {n}",
       netHiddenOut: "出 {n}",
@@ -5690,6 +6013,7 @@
       canvasFit: "适应画布",
       canvasZoomIn: "放大",
       canvasZoomOut: "缩小",
+      canvasResetZoom: "还原关系图视野（100%）",
       canvasConflict: "其他窗口已移动这张卡片。已显示最新位置，可再次移动。",
       splitView: "并排",
       cards: "便签列表",
@@ -5844,6 +6168,20 @@
       netTarget: "Target",
       netDirection: "From “{from}” to “{to}”",
       netChooseLink: "Choose a connection to remove",
+      netMode: "New connection",
+      netDirected: "Directed",
+      netUndirected: "Undirected",
+      netUpdateHost: "The plugin host uses an older connection format. Update and re-enable Cardbench to edit connections.",
+      netUndirectedHint: "Choose two endpoints or drag between their ports to connect them. Right-click a line to disconnect it.",
+      netUndirectedPair: "Undirected connection between “{from}” and “{to}”",
+      netHiddenUndirected: "{n} undirected",
+      netBothPair: "Two-way connection between “{from}” and “{to}”",
+      netEndpoint: "Endpoint",
+      netChooseEndpoint: "Choose an endpoint",
+      netOtherEndpoint: "Connect this endpoint",
+      netUndirectedLinking: "Selected “{title}”. Choose another endpoint, or right-click or press Esc to cancel.",
+      netTypeConflictDirected: "These endpoints have an undirected connection. Remove it before adding a direction.",
+      netTypeConflictUndirected: "These endpoints have a directed connection. Remove each direction before adding an undirected connection.",
       netLinking: "Source is “{title}”. Choose a target, or right-click or press Esc to cancel.",
       netHiddenIn: "{n} in",
       netHiddenOut: "{n} out",
@@ -5961,6 +6299,7 @@
       canvasFit: "Fit cards",
       canvasZoomIn: "Zoom in",
       canvasZoomOut: "Zoom out",
+      canvasResetZoom: "Reset network view to 100%",
       canvasConflict: "This card moved in another window. Its latest position is shown. You can move it again.",
       splitView: "Split",
       cards: "Note list",

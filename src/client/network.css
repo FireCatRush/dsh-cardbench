@@ -4,21 +4,26 @@
 }
 .cb-network-tools { justify-content: space-between; margin-bottom: 8px; }
 .cb-network-tools p { flex: 1 1 180px; margin: 0; color: var(--dsw-alias-label-secondary); font-size: 13px; }
+.cb-network-zoom { display: flex; align-items: center; gap: 2px; }
+.cb-network-zoom .cb-btn { min-width: 32px; padding: 4px 8px; font-variant-numeric: tabular-nums; }
 .cb-network-map {
-  position: relative; isolation: isolate; overflow: hidden; border: 1px solid var(--dsw-alias-border-l1);
+  position: relative; isolation: isolate; overflow: clip; border: 1px solid var(--dsw-alias-border-l1);
   border-radius: 14px; background: radial-gradient(var(--dsw-alias-border-l1) 1px, transparent 1px) 0 0/16px 16px, var(--cb-canvas);
 }
+.cb-network-map, .cb-network-world { cursor: grab; }
+.cb-network-map[data-panning], .cb-network-map[data-panning] .cb-network-world { cursor: grabbing; }
+.cb-network-world { position: absolute; inset: 0; transform-origin: 0 0; }
 .cb-network-wires { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
 .cb-wire { fill: none; stroke: var(--cb-accent); stroke-width: 2px; stroke-linejoin: round; }
 .cb-wire-arrow { fill: var(--cb-accent); }
-.cb-wire-mid-arrow { pointer-events: none; fill: var(--cb-accent); stroke: var(--cb-canvas); stroke-width: 1px; paint-order: stroke fill; }
-.cb-wire-mid-arrow[data-muted] { opacity: .75; }
+.cb-net-mode { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; }
+.cb-net-mode select { min-height: 32px; padding: 2px 5px; color: var(--cb-ink); background: var(--cb-surface); border: 1px solid var(--dsw-alias-border-l2); border-radius: 6px; font: inherit; }
 .cb-wire[data-emphasis] { stroke-width: 3.5px; }
 .cb-wire[data-muted] { opacity: .46; }
 .cb-wire[data-proxy], .cb-wire-preview { stroke-dasharray: 5 4; }
 .cb-wire-hit { fill: none; stroke: transparent; stroke-width: 14px; pointer-events: stroke; cursor: pointer; }
 .cb-network-card {
-  position: absolute; box-sizing: border-box; border-radius: 10px;
+  position: absolute; box-sizing: border-box; border-radius: 10px; cursor: auto;
   background: var(--cb-surface); box-shadow: 0 0 0 1px var(--dsw-alias-border-l2), 0 2px 6px var(--dsw-alias-border-l1);
 }
 .cb-network-card:focus-within { z-index: 1; }
@@ -61,6 +66,7 @@
 }
 .cb-network-menu .cb-btn { white-space: normal; text-align: start; overflow-wrap: anywhere; }
 @media (pointer: coarse) {
+  .cb-network-zoom .cb-btn { min-width: 44px; min-height: 44px; }
   .cb-net-row .cb-net-port { width: 38px; height: 44px; right: -19px; }
   .cb-network-card[data-left] .cb-net-port { left: -19px; right: auto; }
   .cb-net-fold, .cb-net-title, .cb-network-menu .cb-btn { min-height: 44px; }

@@ -11,7 +11,7 @@ const calls = []
 const previousFetch = globalThis.fetch
 globalThis.fetch = (url, options) => {
   const wait = Promise.withResolvers()
-  calls.push({ url, options, fail: () => wait.reject(Error('Disconnected')), reply: data => wait.resolve(Response.json(data)) })
+  calls.push({ url, options, fail: () => wait.reject(Error('Disconnected')), reply: (data, status = 200) => wait.resolve(Response.json(data, { status })) })
   return wait.promise
 }
 async function nextCall() {
@@ -21,7 +21,7 @@ async function nextCall() {
 }
 function open() {
   const ui = createBoardController(null, key => key, {})
-  ui.set(source)
+  ui.set({ ...source, supportsEdgeTypes: true })
   return ui
 }
 try {
@@ -45,7 +45,7 @@ try {
   assert(ui.isGroupBusy() && ui.isComposerBusy())
   catalog.reply({ ok: true, group: { id: 'group', name: 'Group', rev: 1 } })
   create.reply({ ok: true, card: card('new') })
-  wire.reply({ ok: true, changed: true, edge: { id: 'edge', a: ends[0], b: ends[1], rev: 1 } })
+  wire.reply({ ok: true, changed: true, edge: { id: 'edge', a: ends[0], b: ends[1], directed: true, rev: 1 } })
   await Promise.all([group, note, edge])
   assert(!ui.isGroupBusy() && !ui.isComposerBusy() && !ui.isCardBusy('b'))
   request.fail()
@@ -74,6 +74,32 @@ try {
   await ui.moveCard('c', 20, 30, 0)
   assert.equal(calls.length, 0)
   ui.disposeOperations()
+
+  // A tombstone of the other type may have a different revision. Undirected
+  // writes from either endpoint must consult their own record.
+  const mixed = open()
+  const forward = { id: 'forward', a: ends[0], b: ends[1], directed: true, rev: 7, deleted: true }
+  const reverse = { id: 'reverse', a: ends[1], b: ends[0], directed: true, rev: 2, deleted: false }
+  const neutral = { id: 'neutral', a: ends[0], b: ends[1], directed: false, rev: 3, deleted: true }
+  mixed.set({ edges: [forward, reverse, neutral] })
+  mixed.set({ supportsEdgeTypes: false })
+  assert.equal(await mixed.changeEdge('addEdge', ends[1], ends[0], undefined, false), null)
+  assert.equal(calls.length, 0, 'older hosts silently ignore directed:false')
+  mixed.set({ supportsEdgeTypes: true })
+  const add = mixed.changeEdge('addEdge', ends[1], ends[0], undefined, false)
+  const addRequest = await nextCall()
+  const body = JSON.parse(addRequest.options.body)
+  assert.deepEqual(body, { verb: 'addEdge', payload: { a: ends[1], b: ends[0], directed: false }, ifRev: 3 })
+  const concurrent = { ...forward, rev: 8, deleted: false }
+  addRequest.reply({ error: 'edge_type_conflict', conflicts: [concurrent] }, 409)
+  assert.equal(await add, null)
+  assert.deepEqual(mixed.getSnapshot().edges.find(e => e.id === 'forward'), concurrent)
+  assert.equal(mixed.getSnapshot().toast.message, 'netTypeConflictUndirected')
+  const refreshed = await nextCall()
+  refreshed.reply({ ...source, edges: [concurrent, { ...reverse, rev: 3, deleted: true }, neutral], edgeTypes: ['directed', 'undirected'] })
+  await tick()
+  assert.deepEqual(mixed.getSnapshot().edges.filter(e => !e.deleted), [concurrent])
+  mixed.disposeOperations()
 
   // A newer successful poll wins, while an unsuccessful poll cannot displace a
   // completed authority check. Neither order can acknowledge an invisible archive.

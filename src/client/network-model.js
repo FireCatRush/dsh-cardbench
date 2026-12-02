@@ -56,7 +56,7 @@ export function buildNetwork(cards, threads, edges, folded) {
       const title = labels.get(node === root ? card : node) ?? node.title
       const row = { key, endpoint, node, parent, title, depth: node.depth, index: rows.length, archived,
         writable: card.status === 'active' && !card.pendingAction && !archived && !pending,
-        representative: visibleParent || key, hiddenIn: 0, hiddenOut: 0, hiddenInside: 0, connections: [], hasChildren: false }
+        representative: visibleParent || key, hiddenIn: 0, hiddenOut: 0, hiddenUndirected: 0, hiddenInside: 0, connections: [], hasChildren: false }
       let nextVisibleParent = visibleParent
       if (node === root || !archived) {
         nodes.set(key, row)
@@ -76,30 +76,41 @@ export function buildNetwork(cards, threads, edges, folded) {
     return { card, rows }
   })
   const links = []
-  const visibleDirections = new Set()
+  const pairs = new Map()
+  const wires = new Map()
+  const pairKey = (a, b) => a.key < b.key ? a.key + '|' + b.key : b.key + '|' + a.key
   for (const edge of edges || []) {
     if (edge.deleted) continue
     const a = nodes.get(endpointKey(edge.a)), b = nodes.get(endpointKey(edge.b))
     if (!a || !b || a.archived || b.archived) continue
     const left = nodes.get(a.representative), right = nodes.get(b.representative)
-    const link = { edge, a, b, start: left, end: right, lane: 0 }
+    const directed = edge.directed === true
+    const link = { edge, a, b, start: left, end: right, directed }
     links.push(link)
+    const pairId = pairKey(a, b)
+    if (!pairs.has(pairId)) pairs.set(pairId, { key: pairId, a, b, links: [] })
+    pairs.get(pairId).links.push(link)
     left.connections.push(link)
     if (left !== right) right.connections.push(link)
-    if (left === right) left.hiddenInside++
-    else {
-      visibleDirections.add(left.key + '>' + right.key)
-      if (left !== a) left.hiddenOut++
-      if (right !== b) right.hiddenIn++
+    if (left === right) {
+      left.hiddenInside++
+      continue
     }
-  }
-  for (const link of links) {
-    if (visibleDirections.has(link.end.key + '>' + link.start.key)) {
-      // Use stable, separate lanes even if folding projects other nodes onto this pair.
-      link.lane = link.start.key < link.end.key ? -1 : 1
+    if (left !== a) left[directed ? 'hiddenOut' : 'hiddenUndirected']++
+    if (right !== b) right[directed ? 'hiddenIn' : 'hiddenUndirected']++
+    // Keep stored endpoints and revisions separate from the single visible
+    // stroke between ports, including when multiple children share a proxy.
+    const key = pairKey(left, right)
+    let wire = wires.get(key)
+    if (!wire) {
+      wire = { key, start: left, end: right, arrowStart: false, arrowEnd: false, proxy: false, links: [] }
+      wires.set(key, wire)
     }
+    wire.links.push(link)
+    if (directed) wire[right === wire.end ? 'arrowEnd' : 'arrowStart'] = true
+    if (left !== a || right !== b) wire.proxy = true
   }
-  return { nodes, boxes, links }
+  return { nodes, boxes, links, pairs, wires }
 }
 
 export function nodePath(row) {
@@ -136,73 +147,4 @@ export function portPoint(row, layout) {
     side: box.left ? -1 : 1 }
 }
 
-/** Use the gutter for same-side connections and a cubic between facing ports.
- * A collapsed pair attached to one proxy is represented by its count and list. */
-export function wireRoute(p, q, layout, ordinal, lane = 0) {
-  if (p.x === q.x && p.y === q.y) return null
-  // Leave the arrow tip outside the destination's circular port.
-  q = { ...q, x: q.x + q.side * 8 }
-  const boxes = [...layout.boxes.values()]
-  const intersects = (a, b, box) => Math.max(a.x,b.x) > box.x && Math.min(a.x,b.x) < box.x + box.width &&
-    Math.max(a.y,b.y) > box.y && Math.min(a.y,b.y) < box.y + box.height
-  const top = { x: p.x, y: Math.min(p.y, q.y) - Math.abs(lane) * 14 }
-  const bottom = { x: q.x, y: Math.max(p.y, q.y) + Math.abs(lane) * 14 }
-  if (!layout.narrow && p.side !== q.side && (q.x - p.x) * p.side > 24 && !boxes.some(box => intersects(top, bottom, box))) {
-    const bend = Math.max(20, Math.abs(q.x - p.x) * .55)
-    if (lane) {
-      const x = (p.x + q.x) / 2, y = (p.y + q.y) / 2 + lane * 14
-      const reach = Math.min(64, bend * .45) * p.side
-      return { d: `M ${p.x} ${p.y} C ${p.x + reach} ${p.y}, ${x - reach} ${y}, ${x} ${y} S ${q.x - reach} ${q.y}, ${q.x} ${q.y}`,
-        arrow: { x, y, angle: p.side > 0 ? 0 : 180 } }
-    }
-    return { d: `M ${p.x} ${p.y} C ${p.x + p.side * bend} ${p.y}, ${q.x + q.side * bend} ${q.y}, ${q.x} ${q.y}` }
-  }
-  // Keep both tracks outside the hit area of a touch port (19px either side).
-  const gap = layout.narrow ? (lane ? 36 + lane * 10 : 34 + ordinal % 5) :
-    (lane ? 31 + lane * 9 : 22 + (ordinal % 5) * 3)
-  const rise = layout.narrow ? 0 : lane * 8
-  const start = { x: p.x + p.side * gap, y: p.y + rise }
-  const end = { x: q.x + q.side * (gap - 8), y: q.y + rise }
-  const minX = boxes.reduce((low, box) => Math.min(low, box.x), Infinity)
-  const maxX = boxes.reduce((high, box) => Math.max(high, box.x + box.width), 0)
-  const rails = layout.narrow ? [minX - gap] : [start.x, end.x, (start.x + end.x) / 2 + lane * 9, minX - gap, maxX + gap]
-  let best, score = Infinity
-  function consider(midpoints) {
-    const points = [start, ...midpoints, end]
-    let cost = 0
-    for (let i = 1; i < points.length; i++) {
-      const a = points[i - 1], b = points[i]
-      cost += Math.abs(b.x - a.x) + Math.abs(b.y - a.y)
-      for (const box of boxes) if (intersects(a, b, box)) cost += 100000
-    }
-    if (cost < score) { best = points; score = cost }
-  }
-  for (const x of rails) consider([{ x, y: start.y }, { x, y: end.y }])
-  if (!layout.narrow && score >= 100000) {
-    for (const box of boxes) {
-      for (const y of [Math.max(4, box.y - gap), box.y + box.height + gap]) consider([{ x: start.x, y }, { x: end.x, y }])
-    }
-  }
-  const points = [p, { x: start.x, y: p.y }, ...best, { x: end.x, y: q.y }, q]
-    .filter((pt, i, arr) => !i || pt.x !== arr[i - 1].x || pt.y !== arr[i - 1].y)
-  let path = 'M ' + p.x + ' ' + p.y
-  for (let i = 1; i < points.length - 1; i++) {
-    const a = points[i - 1], b = points[i], c = points[i + 1]
-    const r = Math.min(10, Math.hypot(a.x - b.x, a.y - b.y) / 2, Math.hypot(c.x - b.x, c.y - b.y) / 2)
-    path += ` L ${b.x + Math.sign(a.x - b.x) * r} ${b.y + Math.sign(a.y - b.y) * r} Q ${b.x} ${b.y} ${b.x + Math.sign(c.x - b.x) * r} ${b.y + Math.sign(c.y - b.y) * r}`
-  }
-  let arrow
-  if (lane) {
-    // Show direction on one long run, away from the ends where opposite paths converge.
-    let longest = 0
-    for (let i = 1; i < points.length - 2; i++) {
-      const a = points[i], b = points[i + 1], dx = b.x - a.x, dy = b.y - a.y
-      const length = Math.abs(dx) + Math.abs(dy)
-      if (length > longest) {
-        longest = length
-        arrow = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, angle: Math.atan2(dy, dx) * 180 / Math.PI }
-      }
-    }
-  }
-  return { d: path + ' L ' + q.x + ' ' + q.y, arrow }
-}
+export { wireRoute } from './network-routing.js'

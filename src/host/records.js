@@ -210,8 +210,9 @@ function validateEdge(edge) {
   if (!/^[a-f0-9]{64}$/.test(edge?.id) || typeof edge.deleted !== 'boolean') invalid('invalid edge')
   endpoint(edge.a)
   endpoint(edge.b)
-  if (edge.directed !== undefined && (edge.directed !== true || edge.id !== edgeIdentity(edge.a, edge.b).id)) {
-    invalid('invalid directed edge identity')
+  if (edge.directed !== undefined && (typeof edge.directed !== 'boolean' ||
+    edge.id !== edgeIdentity(edge.a, edge.b, edge.directed).id)) {
+    invalid('invalid edge identity or relation type')
   }
   requireIfRev(edge.rev)
   return edge
@@ -234,7 +235,7 @@ function validateRetired(value) {
 
 function validateDeletion(job) {
   const view = job?.view
-  if (job?.edgeFormat !== undefined && job.edgeFormat !== 'directed') throw new TypeError('invalid deletion edge format')
+  if (job?.edgeFormat !== undefined && !['directed', 'mixed'].includes(job.edgeFormat)) throw new TypeError('invalid deletion edge format')
   if (!['native', 'local'].includes(job?.phase)) throw new TypeError('invalid deletion phase')
   requireId(view?.cardId)
   requireId(view?.nodeId)
@@ -263,6 +264,9 @@ function validateDeletion(job) {
   if (job.edgeFormat === 'directed' && job.puts.edges.some(edge => !edge.directed)) {
     throw new TypeError('directed deletion contains an undirected edge update')
   }
+  if (job.edgeFormat === 'mixed' && job.puts.edges.some(edge => typeof edge.directed !== 'boolean')) {
+    throw new TypeError('deletion contains an edge without a relation type')
+  }
   if (!Array.isArray(job.native) || job.native.some(target => typeof target?.sessionId !== 'string' ||
     !target.sessionId || (target.createdAt !== null && !Number.isFinite(target.createdAt)))) {
     throw new TypeError('invalid native deletion identity')
@@ -270,11 +274,11 @@ function validateDeletion(job) {
   return job
 }
 
-/** Historical cards/bindings remain readable; openBoard upgrades undirected edge pairs before use. */
+/** openBoard normalizes legacy relations and approved deletion plans before use. */
 export const domainSpec = {
   name: DOMAIN.name,
   version: DOMAIN.version,
-  compatibleVersions: [1, 2, 3],
+  compatibleVersions: [1, 2, 3, 4],
   layout: 'per-record',
   tables: {
     [DOMAIN.table]: { valueSchema: duckSchema(validateCard) },

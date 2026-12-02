@@ -50,7 +50,7 @@ function v3Edge(a, b, rev, deleted = false) {
   return { id:v3Hash([key(first),key(second)]), a:first, b:second, rev, deleted }
 }
 
-async function checkV3DeletionJournal(phase) {
+async function checkLegacyDeletionJournal(phase, expanded) {
   const data = fixture()
   const original = data.open()
   const card = await original.createCard({ title:'V3 parent' }, 'human')
@@ -75,7 +75,18 @@ async function checkV3DeletionJournal(phase) {
       threads:[], edges:[promoted,promotedTombstone] },
     removes:{ cards:[card.id], threads:[child.id], positions:[], edges:[removed.id,kept.id,tombstone.id] } }
   const jobs = data.table('deletions'), edges = data.table('edges')
-  jobs.put(card.id, job)
+  function relations(row) {
+    const identities = expanded ? [edgeIdentity(row.a, row.b), edgeIdentity(row.b, row.a)]
+      : [edgeIdentity(row.a, row.b, false)]
+    return identities.map(identity => ({ ...identity, rev: row.rev, deleted: row.deleted }))
+  }
+  const approvedKeys = [removed, kept, tombstone].flatMap(row => relations(row).map(edge => edge.id))
+  const approvedView = expanded ? { ...view, edgeCount: 2, rewiredEdgeCount: 2 } : view
+  // V4 converted deletion journals before touching the first edge on disk.
+  jobs.put(card.id, expanded ? { ...job, edgeFormat: 'directed', view: approvedView,
+    puts: { ...job.puts, edges: job.puts.edges.flatMap(relations) },
+    removes: { ...job.removes, edges: approvedKeys },
+  } : job)
   // In the later crash all the old edge keys have already been erased; the only record
   // identifying some keys is the approved list of hashes. The v3 rewrites are on disk.
   const sourceRows = phase === 'native' ? [removed,kept,tombstone] : [promoted,promotedTombstone]
@@ -83,43 +94,44 @@ async function checkV3DeletionJournal(phase) {
 
   let writes = 0
   data.state.beforePut = name => {
-    if (name === 'edges' && ++writes === 2) throw Error('interrupted two-arc upgrade')
+    if (name === 'edges' && ++writes === 2) throw Error('interrupted relation upgrade')
   }
-  await assert.rejects(data.reopen(), /interrupted two-arc upgrade/)
+  await assert.rejects(data.reopen(), /interrupted relation upgrade/)
   data.state.beforePut = null
   const migrated = await data.reopen()
   const saved = jobs.get(card.id)
   assert.equal(saved.phase, phase)
-  assert.equal(saved.edgeFormat, 'directed')
-  assert.deepEqual(saved.view, { ...view, edgeCount:2, rewiredEdgeCount:2 })
+  assert.equal(saved.edgeFormat, expanded ? 'directed' : 'mixed')
+  assert.deepEqual(saved.view, approvedView)
   assert.deepEqual(saved.retired, job.retired)
-  const expandedKeys = [removed,kept,tombstone].flatMap(e => [edgeIdentity(e.a,e.b).id,edgeIdentity(e.b,e.a).id])
-  assert.deepEqual([...saved.removes.edges].sort(), expandedKeys.sort())
-  assert.equal(saved.puts.edges.length, 4)
+  assert.deepEqual([...saved.removes.edges].sort(), [...approvedKeys].sort())
+  assert.equal(saved.puts.edges.length, expanded ? 4 : 2)
   data.state.beforePut = () => assert.fail('reopening completed migration must not write')
   await data.reopen()
   data.state.beforePut = null
   const pending = await migrated.planNodeDeletion(view)
   assert.equal(pending.token, token)
-  assert.equal(pending.rewiredEdgeCount, 2)
+  assert.equal(pending.rewiredEdgeCount, approvedView.rewiredEdgeCount)
   data.state.fail = 'threads'
   await assert.rejects(migrated.deleteNode(view), {code:'node_delete_pending'})
   const restarted = await data.reopen()
   await restarted.deleteNode(view)
   assert.equal((await restarted.deleteNode(view)).alreadyDeleted, true)
-  assert.equal(edges.entries().length, 6)
-  for (const row of [promoted,promotedTombstone,unaffected]) {
-    for (const [a,b] of [[row.a,row.b],[row.b,row.a]]) {
-      const identity = edgeIdentity(a,b)
-      assert.deepEqual(edges.get(identity.id), { ...identity, rev:row.rev, deleted:row.deleted })
-    }
+  assert.equal(edges.entries().length, expanded ? 5 : 3)
+  assert.deepEqual(edges.get(unaffected.id), { ...unaffected, directed: false })
+  for (const row of [promoted, promotedTombstone]) {
+    for (const relation of relations(row)) assert.deepEqual(edges.get(relation.id), relation)
   }
-  for (const key of [...expandedKeys, ...job.removes.edges]) assert.equal(edges.get(key), undefined)
+  for (const key of [...approvedKeys, ...job.removes.edges]) assert.equal(edges.get(key), undefined)
   assert.deepEqual(restarted.snapshot().deletions, [])
-  const reversed = await restarted.removeEdge({ a:external, b:newEnd, ifRev:promoted.rev })
+  const reversed = await restarted.removeEdge({ a: external, b: newEnd, directed: expanded, ifRev: promoted.rev })
   assert.equal(reversed.edge.rev, promoted.rev + 1)
-  assert.equal(edges.get(edgeIdentity(newEnd,external).id).rev, promoted.rev)
-  assert.equal(edges.get(edgeIdentity(newEnd,external).id).deleted, false)
+  if (expanded) {
+    assert.equal(edges.get(edgeIdentity(newEnd,external).id).rev, promoted.rev)
+    assert.equal(edges.get(edgeIdentity(newEnd,external).id).deleted, false)
+  } else {
+    assert.deepEqual(edges.get(promoted.id), reversed.edge)
+  }
 }
 
 async function checkDeletionReceipts() {
@@ -204,7 +216,7 @@ export async function checkNodeDeletion() {
   const touch = await board.addEdge({ a: ep(card.id), b: outside })
   const incoming = await board.addEdge({ a: outside, b: ep(card.id) })
   const keep = await board.addEdge({ a: ep('leaf'), b: outside })
-  const keepInternal = await board.addEdge({ a: ep('first'), b: ep('second') })
+  const keepInternal = await board.addEdge({ a: ep('first'), b: ep('second'), directed: false })
   const tombstone = await board.addEdge({ a: ep('first'), b: outside })
   await board.removeEdge({ a: ep('first'), b: outside, ifRev: tombstone.edge.rev })
   await board.addEdge({ a: outside, b: ep('first') })
@@ -221,7 +233,7 @@ export async function checkNodeDeletion() {
   assert.deepEqual([preview.nodeCount, preview.directChildren, preview.edgeCount, preview.rewiredEdgeCount], [1,3,2,4])
   data.state.fail = 'threads'
   await assert.rejects(board.deleteNode(preview), e => e.code === 'node_delete_pending' && e.details.plan.token === preview.token)
-  assert.equal(data.table('deletions').get(card.id).edgeFormat, 'directed')
+  assert.equal(data.table('deletions').get(card.id).edgeFormat, 'mixed')
   board = await data.reopen()
   assert.equal(board.snapshot().deletions[0].token, preview.token)
   assert.equal(board.snapshot().deletions[0].rewiredEdgeCount, 4)
@@ -273,6 +285,12 @@ export async function checkNodeDeletion() {
   assert.ok(snapshot.edges.every(edge => edge.a.cardId !== card.id && edge.b.cardId !== card.id))
   assert.ok([touch, incoming, keep, reverse, keepInternal, tombstone].every(old => !data.table('edges').get(old.edge.id)))
   const movedLeaf = { cardId: 'first', nodeId: 'leaf' }, movedFirst = { cardId:'first', nodeId:'first' }
+  const movedSecond = { cardId: 'second', nodeId: 'second' }
+  const promotedPair = edgeIdentity(movedSecond, movedFirst, false)
+  assert.deepEqual(data.table('edges').get(promotedPair.id), {
+    ...promotedPair, rev: keepInternal.edge.rev + 1, deleted: false,
+  })
+  await assert.rejects(board.addEdge({ a: movedSecond, b: movedFirst }), { code: 'edge_type_conflict' })
   const arc = (a,b) => data.table('edges').get(edgeIdentity(a,b).id)
   assert.deepEqual(arc(movedFirst, outside), { ...edgeIdentity(movedFirst, outside), deleted:true, rev:3 })
   assert.deepEqual(arc(outside, movedFirst), { ...edgeIdentity(outside, movedFirst), deleted:false, rev:2 })
@@ -374,7 +392,9 @@ export async function checkNodeDeletion() {
   assert.equal(held.card.status, 'active')
   assert.equal(held.threads[0].archivedAt, archived.createdAt)
   assert.equal(held.threads[0].nativeArchivedAt, archived.createdAt)
-  await checkV3DeletionJournal('native')
-  await checkV3DeletionJournal('local')
+  for (const phase of ['native', 'local']) {
+    await checkLegacyDeletionJournal(phase, false)
+    await checkLegacyDeletionJournal(phase, true)
+  }
   await checkDeletionReceipts()
 }

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { buildNodeTree, cardRoot, nodePath, walkSubtree } from '../src/shared/node-tree.js'
-import { buildNetwork, nodePath as networkPath } from '../src/client/network-model.js'
+import { buildNetwork, nodePath as networkPath, wireRoute } from '../src/client/network-model.js'
 import { nodeLineage } from '../src/host/tree.js'
 
 const card = { id: 'card', title: 'Renamed root', body: 'Content', groupId: 'research', status: 'active' }
@@ -86,7 +86,7 @@ const twinLeaves = twinBranches.map(parent => row('leaf-' + parent.id, {title:'R
 const literal = row('literal', {title:'[#a1234] Plan',parentThreadId:card.id})
 const twinRows = [...twinBranches, ...twinLeaves, literal, row('other-leaf', {title:'Result', cardId:other.id})]
 const ends = twinLeaves.map(leaf => ({cardId:leaf.cardId,nodeId:leaf.id}))
-const twinEdges = [{id:'forward',a:ends[0],b:ends[1]}, {id:'reverse',a:ends[1],b:ends[0]}]
+const twinEdges = [{id:'forward',a:ends[0],b:ends[1],directed:true}, {id:'reverse',a:ends[1],b:ends[0],directed:true}]
 const twinGraph = buildNetwork(twinCards, twinRows, twinEdges, new Set(['card/card']))
 const openTwins = buildNetwork([...twinCards].reverse(), [...twinRows].reverse(), twinEdges, new Set())
 const twinNode = id => twinGraph.nodes.get(card.id + '/' + id)
@@ -100,6 +100,67 @@ for (const [i,leaf] of twinLeaves.entries()) {
 }
 const directions = twinNode(card.id).connections.map(link => networkPath(link.a) + ' → ' + networkPath(link.b))
 assert.equal(new Set(directions).size, 2)
+
+assert.equal(openTwins.pairs.size, 1)
+const twoWay = [...openTwins.wires.values()][0]
+assert.equal(openTwins.wires.size, 1)
+assert.deepEqual([twoWay.arrowStart, twoWay.arrowEnd, twoWay.links.length], [true, true, 2])
+assert.equal(twinGraph.pairs.size, 1)
+assert.equal(twinGraph.wires.size, 0)
+assert.equal(twinNode(card.id).hiddenInside, 2)
+const outside = { cardId: other.id, nodeId: other.id }
+const joined = buildNetwork(twinCards, twinRows, [
+  { id: 'out', a: ends[0], b: outside, directed: true },
+  { id: 'plain', a: outside, b: ends[1], directed: false },
+], new Set(['card/card']))
+assert.equal(joined.pairs.size, 2)
+const proxy = [...joined.wires.values()][0]
+assert.equal(joined.wires.size, 1)
+assert.deepEqual([proxy.links.length, proxy.arrowStart, proxy.arrowEnd, proxy.proxy], [2, false, true, true])
+assert.deepEqual([proxy.start.hiddenUndirected, proxy.start.hiddenOut, proxy.start.hiddenIn], [1, 1, 0])
+const plain = buildNetwork(twinCards, twinRows, [{id:'plain', a:outside, b:ends[1], directed:false}], new Set())
+const plainWire = [...plain.wires.values()][0]
+assert.deepEqual([plainWire.arrowStart, plainWire.arrowEnd], [false, false])
+const legacy = buildNetwork(twinCards, twinRows, [{id:'old', a:outside, b:ends[1]}], new Set())
+assert.deepEqual([...legacy.wires.values()].map(w => [w.arrowStart, w.arrowEnd]), [[false, false]])
+
+// Inspect the SVG segments generated for exposed ports. Paths must still
+// reach both boxes, even where a fixed-length lead or a single detour crosses one.
+function checkRoute(boxes, p, q, both = false) {
+  const route = wireRoute(p, q, { boxes: new Map(boxes.entries()), narrow: false }, 0, both, true)
+  assert.ok(route)
+  const parts = route.d.split(' ')
+  const point = () => ({ x: Number(parts.shift()), y: Number(parts.shift()) })
+  let start
+  while (parts.length) {
+    const command = parts.shift()
+    if (command === 'M') { start = point(); continue }
+    const controls = [start]
+    for (let i = 0; i < ({L:1, Q:2, C:3})[command]; i++) controls.push(point())
+    assert.ok(controls.length > 1)
+    for (let i = 0; i <= 100; i++) {
+      const t = i / 100
+      let level = controls
+      while (level.length > 1) level = level.slice(1).map((b, j) => ({
+        x: level[j].x * (1-t) + b.x * t, y: level[j].y * (1-t) + b.y * t,
+      }))
+      const { x, y } = level[0]
+      assert.ok(!boxes.some(b => x > b.x + .01 && x < b.x + b.width - .01 && y > b.y + .01 && y < b.y + b.height - .01))
+    }
+    start = controls.at(-1)
+  }
+  assert.ok(Math.hypot(start.x - q.x, start.y - q.y) <= 8)
+}
+const rect = (x,y,width,height) => ({x,y,width,height})
+checkRoute([rect(40,60,180,200), rect(234,56,180,200)], {x:220,y:84,side:1}, {x:234,y:194,side:-1}, true)
+checkRoute([rect(60,130,160,96), rect(570,145,160,96), rect(210,50,110,76), rect(206,230,110,70),
+  rect(345,60,120,215)], {x:220,y:154,side:1}, {x:570,y:169,side:-1})
+// Nonaligned distant cards formerly introduced a Cartesian product of axes for
+// this one long path. Each corridor now keeps only neighboring free intervals.
+const crowdedBottom = 700 + 140 * 130
+const crowded = [[150,80], [800,crowdedBottom], [580,75], [430,crowdedBottom-5], [355,300], [593,300],
+  ...Array.from({length:140}, (_, i) => [48 + i * 13 % 220, 410 + i * 130])].map(([x,y]) => rect(x,y,238,92))
+checkRoute(crowded, {x:388,y:104,side:1}, {x:800,y:crowdedBottom+24,side:-1})
 
 const deepRows = []
 for (let i = 0; i < 12000; i++) deepRows.push(row(String(i), {parentThreadId:i ? String(i-1) : card.id}))

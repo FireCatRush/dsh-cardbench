@@ -1,41 +1,54 @@
-/** The canvas owns only its title grips and ports. Content keeps native
- * scrolling. A secondary mouse down can arrive during primary capture. */
-export function watchNetworkPointers(map, handlers) {
+import { viewportPoint, watchCanvasWheel, worldPoint } from './canvas-camera.js'
+
+/** Title grips and ports accept touch. Touching the background keeps native page scrolling. */
+export function watchNetworkPointers(map, handlers, camera) {
   let drag, frame = 0, latest, skipContext = false, suppressClick = false
   const abort = new AbortController()
   const listen = (target, type, fn, capture = false) =>
     target.addEventListener(type, fn, { signal: abort.signal, capture })
-  const local = event => {
-    const bounds = map.getBoundingClientRect()
-    return { x: event.clientX - bounds.x, y: event.clientY - bounds.y }
+  const local = event => viewportPoint(map, event)
+  const stopWheel = watchCanvasWheel(map, (factor, point) => handlers.current.zoom(factor, point), () => Boolean(drag))
+  function position(done, point, commit) {
+    const dx = point.x - done.start.x, dy = point.y - done.start.y
+    if (done.type === 'pan') {
+      handlers.current.displayCamera({ ...done.origin, x: done.origin.x + dx, y: done.origin.y + dy })
+    } else {
+      handlers.current.move(done.id, dx / camera.current.scale, dy / camera.current.scale, done.origin, commit)
+    }
   }
   function release() {
     cancelAnimationFrame(frame)
     frame = 0
-    if (drag?.handle.hasPointerCapture(drag.pointer)) drag.handle.releasePointerCapture(drag.pointer)
+    const held = drag
     drag = null
+    if (held?.type === 'pan') delete map.dataset.panning
+    if (held?.handle.hasPointerCapture(held.pointer)) held.handle.releasePointerCapture(held.pointer)
   }
   function paint() {
     frame = 0
-    if (drag?.type === 'move') {
-      if (drag.moved) handlers.current.move(drag.id, latest.x - drag.start.x, latest.y - drag.start.y, drag.origin, false)
+    if (drag && drag.type !== 'wire') {
+      if (drag.moved) position(drag, latest, false)
     } else if (drag?.moved || handlers.current.pending()) {
-      handlers.current.preview(drag?.moved ? drag.id : undefined, latest)
+      handlers.current.preview(drag?.moved ? drag.id : undefined, worldPoint(camera.current, latest))
     }
   }
   function cancel() {
+    if (drag?.type === 'pan') handlers.current.displayCamera(drag.origin)
     if (drag) suppressClick = true
     release()
     handlers.current.cancel()
   }
   listen(map, 'pointerdown', event => {
-    if (!event.isPrimary || event.button !== 0) return
+    if (drag || !event.isPrimary || event.button !== 0) return
     suppressClick = false
-    const handle = event.target.closest('[data-port], [data-grip]')
+    const background = event.target === map || event.target.classList.contains('cb-network-world')
+    const pan = background && event.pointerType === 'mouse' && !handlers.current.pending()
+    const handle = pan ? map : event.target.closest('[data-port], [data-grip]')
     if (!handle || handle.disabled || handle.getAttribute('aria-disabled') === 'true') return
-    const id = handle.dataset.grip || handlers.current.pending() || handle.dataset.port
+    const id = pan ? null : handle.dataset.grip || handlers.current.pending() || handle.dataset.port
     drag = { handle, id, pointer: event.pointerId, start: local(event), moved: false,
-      type: handle.dataset.grip ? 'move' : 'wire', origin: handlers.current.origin(id) }
+      type: pan ? 'pan' : handle.dataset.grip ? 'move' : 'wire', origin: pan ? camera.current : handlers.current.origin(id) }
+    if (pan) { event.preventDefault(); map.dataset.panning = '' }
     handle.setPointerCapture(event.pointerId)
   })
   listen(map, 'pointermove', event => {
@@ -52,8 +65,8 @@ export function watchNetworkPointers(map, handlers) {
     if (!done.moved) return
     suppressClick = true
     const point = local(event)
-    if (done.type === 'move') {
-      handlers.current.move(done.id, point.x - done.start.x, point.y - done.start.y, done.origin, true)
+    if (done.type !== 'wire') {
+      position(done, point, true)
       return
     }
     const target = map.ownerDocument.elementFromPoint(event.clientX, event.clientY)?.closest('[data-network-row]')
@@ -61,6 +74,7 @@ export function watchNetworkPointers(map, handlers) {
     else handlers.current.cancel()
   })
   listen(map, 'pointercancel', cancel)
+  listen(map.ownerDocument.defaultView, 'blur', () => { if (drag) cancel() })
   listen(map, 'lostpointercapture', event => { if (drag?.pointer === event.pointerId) cancel() })
   listen(map, 'mousedown', event => {
     if (event.button !== 2) return
@@ -86,5 +100,5 @@ export function watchNetworkPointers(map, handlers) {
       cancel()
     }
   })
-  return () => { abort.abort(); release() }
+  return () => { abort.abort(); stopWheel(); release() }
 }
