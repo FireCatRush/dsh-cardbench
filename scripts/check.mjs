@@ -9,6 +9,7 @@
  *  4. every .json file parses
  *  5. external producers can safely attach and refresh a block on an older card
  *  6. root and child archives preserve ownership of native sessions
+ *  7. concurrent title and body edits keep separate drafts and check their starting revisions
  */
 import { readdirSync, readFileSync, existsSync } from 'node:fs'
 import { extname, join, dirname, resolve, relative, sep } from 'node:path'
@@ -16,6 +17,7 @@ import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import assert from 'node:assert/strict'
 import { createBoard } from '../src/host/board.js'
+import { registerRoutes } from '../src/host/routes.js'
 import { createBoardController } from '../src/client/controller.js'
 import { watchExternalSessionArchives } from '../src/client/archive-navigation.js'
 
@@ -161,6 +163,61 @@ async function checkProducerContract() {
 }
 await checkProducerContract()
 console.log('OK: external block insertion, replay and revision-checked replacement')
+
+async function checkConcurrentCardEdits() {
+  const board = createBoard({}, memoryDomain())
+  const { id, rev } = await board.createCard({ title: 'Original title', body: 'Original body' }, 'human')
+  const routes = new Map()
+  registerRoutes({
+    effect: register => register(),
+    connection: { fetch: { register: route => routes.set(route.path, route.fetch) } },
+  }, run => run(board))
+
+  const writes = []
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = (path, options) => {
+    if (options.body) writes.push(JSON.parse(options.body))
+    return routes.get(path)(new Request(new URL(path, 'http://cardbench.test'), options))
+  }
+  try {
+    const titleWindow = createBoardController(null, key => key, {})
+    const bodyWindow = createBoardController(null, key => key, {})
+    for (const window of [titleWindow, bodyWindow]) {
+      await window.load()
+      window.openCard(id)
+    }
+    const title = 'Revised title'
+    const body = '\n    indented body\n'
+    titleWindow.beginDrawerEdit(titleWindow.findCard(id), 'title')
+    titleWindow.changeDrawerEdit({ value: title })
+    bodyWindow.beginDrawerEdit(bodyWindow.findCard(id), 'body')
+    bodyWindow.changeDrawerEdit({ value: body })
+    await bodyWindow.saveDrawerEdit()
+
+    // Polling may replace the displayed card while the user is still typing.
+    await titleWindow.load({ background: true })
+    assert.equal(titleWindow.findCard(id).body, body)
+    await titleWindow.saveDrawerEdit()
+    assert.equal(titleWindow.getSnapshot().drawerError, 'errStale')
+    assert.equal(titleWindow.getSnapshot().drawerEdit.value, title)
+    assert.equal(board.getCard(id).card.title, 'Original title')
+
+    await titleWindow.saveDrawerEdit()
+    assert.equal(titleWindow.getSnapshot().drawerEdit, null)
+    const stored = board.getCard(id).card
+    assert.equal(stored.title, title)
+    assert.equal(stored.body, body)
+    assert.deepEqual(writes, [
+      { verb: 'update', payload: { id, body }, ifRev: rev },
+      { verb: 'update', payload: { id, title }, ifRev: rev },
+      { verb: 'update', payload: { id, title }, ifRev: rev + 1 },
+    ])
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+}
+await checkConcurrentCardEdits()
+console.log('OK: concurrent title and body edits retain the draft on conflict and retry only the edited field')
 
 async function checkNodeArchives() {
   const archived = new Set(['external'])

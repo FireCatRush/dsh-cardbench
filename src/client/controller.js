@@ -65,9 +65,7 @@ export function createBoardController(React, tr, clientServices) {
     composer: '',
     composerKind: 'idea',
     openCardId: null,
-    drawerEditing: false,
-    drawerDraft: '',
-    drawerKind: 'idea',
+    drawerEdit: null,
     discussDraft: '',
     discussBusy: false,
     discussMode: 'new',
@@ -155,7 +153,7 @@ export function createBoardController(React, tr, clientServices) {
     const available = state.cards.filter((card) => card.status === state.boardStatus)
     const root = available.find((card) => card.id === cardId)
       ?? available.find((card) => card.id === state.treeCardId) ?? available[0]
-    navigate({ section: 'tree', treeCardId: root?.id ?? null, openCardId: null, drawerEditing: false })
+    navigate({ section: 'tree', treeCardId: root?.id ?? null, openCardId: null, drawerEdit: null })
   }
 
   function changeBoardStatus(boardStatus) {
@@ -322,8 +320,7 @@ export function createBoardController(React, tr, clientServices) {
     navigationVersion++
     set({
       openCardId: cardId,
-      drawerEditing: false,
-      drawerDraft: '',
+      drawerEdit: null,
       drawerError: null,
       discussDraft: '',
       discussMode: 'new',
@@ -336,37 +333,50 @@ export function createBoardController(React, tr, clientServices) {
 
   function closeDrawer() {
     navigationVersion++
-    set({ openCardId: null, drawerEditing: false, drawerDraft: '', drawerError: null })
+    set({ openCardId: null, drawerEdit: null, drawerError: null })
   }
 
-  function beginDrawerEdit(card) {
-    set({
-      drawerEditing: true,
-      drawerDraft: card.body ? `${card.title}\n${card.body}` : card.title,
-      drawerKind: card.kind,
-      drawerError: null,
-    })
+  function beginDrawerEdit(card, field) {
+    set({ drawerEdit: { card, field, rev: card.rev, value: card[field] ?? '', kind: card.kind }, drawerError: null })
+  }
+
+  function changeDrawerEdit(patch) {
+    set({ drawerEdit: { ...state.drawerEdit, ...patch } })
   }
 
   function cancelDrawerEdit() {
-    set({ drawerEditing: false, drawerDraft: '', drawerError: null })
+    set({ drawerEdit: null, drawerError: null })
   }
 
-  async function saveDrawerEdit(card) {
-    const draft = state.drawerDraft
-    const kind = state.drawerKind
+  async function saveDrawerEdit() {
+    const edit = state.drawerEdit
+    if (!edit || state.busy) return
+    const { card, field, value, kind } = edit
+    const changes = {}
+    if (field === 'title') {
+      const title = value.trim()
+      if (!title) return
+      if (title !== card.title) changes.title = title
+    } else {
+      if (value !== (card.body ?? '')) changes.body = value
+      if (kind !== card.kind) changes.kind = kind
+    }
+    if (!Object.keys(changes).length) return cancelDrawerEdit()
     const version = navigationVersion
-    const { title, body } = splitNote(draft)
-    if (title.length === 0 || state.busy) return
+    const sameEditor = () => isCurrentDetail(version, card.id) &&
+      state.drawerEdit?.card === card && state.drawerEdit.field === field
     try {
-      const data = await send('update', { id: card.id, title, body, kind }, card.rev)
+      const data = await send('update', { id: card.id, ...changes }, edit.rev)
       upsert(data.card)
-      if (isCurrentDetail(version, card.id) && state.drawerDraft === draft && state.drawerKind === kind) {
-        set({ drawerEditing: false, drawerDraft: '', drawerError: null })
-      }
+      if (!sameEditor()) return
+      if (state.drawerEdit === edit) cancelDrawerEdit()
+      else changeDrawerEdit({ card: data.card, rev: data.card.rev })
     } catch (error) {
-      if (error?.code === 'stale_revision' && error.data?.card) upsert(error.data.card)
-      if (isCurrentDetail(version, card.id) && state.drawerEditing) set({ drawerError: messageOf(error) })
+      const latest = error?.code === 'stale_revision' && error.data?.card
+      if (latest) upsert(latest)
+      if (!sameEditor()) return
+      if (latest) changeDrawerEdit({ rev: latest.rev })
+      set({ drawerError: messageOf(error) })
     }
   }
 
@@ -649,7 +659,7 @@ export function createBoardController(React, tr, clientServices) {
     changeView, changeBoardStatus, showBoard, openIdeaTree, leavePage,
     createIdeaNode, chatWithNode, readLatestTurn, getNodesFor, getSnapshot, set, useStore, load,
     splitNote, focusComposer, createNote, findCard, openCard,
-    closeDrawer, beginDrawerEdit, cancelDrawerEdit, saveDrawerEdit,
+    closeDrawer, beginDrawerEdit, changeDrawerEdit, cancelDrawerEdit, saveDrawerEdit,
     archiveThread: thread => changeThreadStatus(thread, 'archiveThread'),
     restoreThread: thread => changeThreadStatus(thread, 'restoreThread'),
     followSessionArchives, isSessionArchived, restoreNativeSession,

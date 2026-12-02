@@ -556,9 +556,7 @@
       composer: "",
       composerKind: "idea",
       openCardId: null,
-      drawerEditing: false,
-      drawerDraft: "",
-      drawerKind: "idea",
+      drawerEdit: null,
       discussDraft: "",
       discussBusy: false,
       discussMode: "new",
@@ -633,7 +631,7 @@
     function openIdeaTree(cardId) {
       const available = state.cards.filter((card) => card.status === state.boardStatus);
       const root = available.find((card) => card.id === cardId) ?? available.find((card) => card.id === state.treeCardId) ?? available[0];
-      navigate({ section: "tree", treeCardId: root?.id ?? null, openCardId: null, drawerEditing: false });
+      navigate({ section: "tree", treeCardId: root?.id ?? null, openCardId: null, drawerEdit: null });
     }
     function changeBoardStatus(boardStatus) {
       closeDrawer();
@@ -781,8 +779,7 @@
       navigationVersion++;
       set({
         openCardId: cardId,
-        drawerEditing: false,
-        drawerDraft: "",
+        drawerEdit: null,
         drawerError: null,
         discussDraft: "",
         discussMode: "new",
@@ -794,35 +791,45 @@
     }
     function closeDrawer() {
       navigationVersion++;
-      set({ openCardId: null, drawerEditing: false, drawerDraft: "", drawerError: null });
+      set({ openCardId: null, drawerEdit: null, drawerError: null });
     }
-    function beginDrawerEdit(card) {
-      set({
-        drawerEditing: true,
-        drawerDraft: card.body ? `${card.title}
-${card.body}` : card.title,
-        drawerKind: card.kind,
-        drawerError: null
-      });
+    function beginDrawerEdit(card, field) {
+      set({ drawerEdit: { card, field, rev: card.rev, value: card[field] ?? "", kind: card.kind }, drawerError: null });
+    }
+    function changeDrawerEdit(patch) {
+      set({ drawerEdit: { ...state.drawerEdit, ...patch } });
     }
     function cancelDrawerEdit() {
-      set({ drawerEditing: false, drawerDraft: "", drawerError: null });
+      set({ drawerEdit: null, drawerError: null });
     }
-    async function saveDrawerEdit(card) {
-      const draft = state.drawerDraft;
-      const kind = state.drawerKind;
+    async function saveDrawerEdit() {
+      const edit = state.drawerEdit;
+      if (!edit || state.busy) return;
+      const { card, field, value, kind } = edit;
+      const changes = {};
+      if (field === "title") {
+        const title = value.trim();
+        if (!title) return;
+        if (title !== card.title) changes.title = title;
+      } else {
+        if (value !== (card.body ?? "")) changes.body = value;
+        if (kind !== card.kind) changes.kind = kind;
+      }
+      if (!Object.keys(changes).length) return cancelDrawerEdit();
       const version = navigationVersion;
-      const { title, body } = splitNote(draft);
-      if (title.length === 0 || state.busy) return;
+      const sameEditor = () => isCurrentDetail(version, card.id) && state.drawerEdit?.card === card && state.drawerEdit.field === field;
       try {
-        const data = await send("update", { id: card.id, title, body, kind }, card.rev);
+        const data = await send("update", { id: card.id, ...changes }, edit.rev);
         upsert(data.card);
-        if (isCurrentDetail(version, card.id) && state.drawerDraft === draft && state.drawerKind === kind) {
-          set({ drawerEditing: false, drawerDraft: "", drawerError: null });
-        }
+        if (!sameEditor()) return;
+        if (state.drawerEdit === edit) cancelDrawerEdit();
+        else changeDrawerEdit({ card: data.card, rev: data.card.rev });
       } catch (error) {
-        if (error?.code === "stale_revision" && error.data?.card) upsert(error.data.card);
-        if (isCurrentDetail(version, card.id) && state.drawerEditing) set({ drawerError: messageOf(error) });
+        const latest = error?.code === "stale_revision" && error.data?.card;
+        if (latest) upsert(latest);
+        if (!sameEditor()) return;
+        if (latest) changeDrawerEdit({ rev: latest.rev });
+        set({ drawerError: messageOf(error) });
       }
     }
     function setThread(thread) {
@@ -1105,6 +1112,7 @@ ${card.body}` : card.title,
       openCard,
       closeDrawer,
       beginDrawerEdit,
+      changeDrawerEdit,
       cancelDrawerEdit,
       saveDrawerEdit,
       archiveThread: (thread) => changeThreadStatus(thread, "archiveThread"),
@@ -1450,6 +1458,7 @@ ${card.body}` : card.title,
     back: "m10 5-7 7 7 7 M3 12h17",
     refresh: "M20 9a8 8 0 1 0 .2 5 M20 4.5V9h-4.5",
     search: "M15.5 15.5 21 21 M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 0 1 15 0z",
+    pencil: "m4 16-1 5 5-1L20 8l-4-4z M13.5 6.5l4 4",
     grid: "M4 4h6.5v6.5H4z M13.5 4H20v6.5h-6.5z M4 13.5h6.5V20H4z M13.5 13.5H20V20h-6.5z",
     split: "M3 4.5h18v15H3z M14.5 4.5v15 M14.5 12H21",
     note: "M6 3.5h12A1.5 1.5 0 0 1 19.5 5v9.5l-6 6H6A1.5 1.5 0 0 1 4.5 19V5A1.5 1.5 0 0 1 6 3.5z M13.5 20v-4a1.5 1.5 0 0 1 1.5-1.5h4 M8 8h8 M8 11.5h5"
@@ -1480,6 +1489,7 @@ ${card.body}` : card.title,
       useStore,
       closeDrawer,
       beginDrawerEdit,
+      changeDrawerEdit,
       cancelDrawerEdit,
       saveDrawerEdit,
       archiveThread,
@@ -1542,7 +1552,60 @@ ${card.body}` : card.title,
         )
       );
     }
-    function DrawerEditor({ card }) {
+    function DetailTitle({ card, edit, readOnly, busy }) {
+      const trigger = React.useRef(null);
+      const editing = edit?.field === "title" && !readOnly;
+      const wasEditing = React.useRef(false);
+      React.useEffect(() => {
+        const button = trigger.current;
+        if (wasEditing.current && button && button.ownerDocument.activeElement === button.ownerDocument.body) {
+          button.focus({ preventScroll: true });
+        }
+        wasEditing.current = editing;
+      }, [editing]);
+      if (!editing) {
+        return h(
+          "h2",
+          { className: "cb-drawer-title", "aria-label": card.title },
+          readOnly || edit ? card.title : h("button", {
+            ref: trigger,
+            type: "button",
+            className: "cb-title-trigger",
+            title: tr("editTitle"),
+            "aria-label": card.title + " · " + tr("editTitle"),
+            onClick: () => beginDrawerEdit(card, "title")
+          }, h("span", null, card.title), h(Icon, { name: "pencil", size: 16 }))
+        );
+      }
+      return h(
+        "div",
+        {
+          className: "cb-title-editor",
+          onKeyDown: (event) => {
+            if (event.nativeEvent.isComposing) return;
+            if (event.key === "Escape") {
+              event.preventDefault();
+              if (!busy) cancelDrawerEdit();
+            } else if (event.key === "Enter" && event.target.tagName === "INPUT") {
+              event.preventDefault();
+              void saveDrawerEdit();
+            }
+          }
+        },
+        h("input", {
+          type: "text",
+          "aria-label": tr("cardTitle"),
+          value: edit.value,
+          autoFocus: true,
+          maxLength: MAX_TITLE,
+          onFocus: (event) => event.target.select(),
+          onChange: (event) => changeDrawerEdit({ value: event.target.value })
+        }),
+        h("button", { type: "button", className: "cb-btn cb-btn-primary", disabled: busy || !edit.value.trim(), onClick: saveDrawerEdit }, tr("save")),
+        h("button", { type: "button", className: "cb-btn", disabled: busy, onClick: cancelDrawerEdit }, tr("cancel"))
+      );
+    }
+    function DrawerEditor() {
       const s = useStore();
       const ref = React.useRef(null);
       React.useEffect(() => {
@@ -1558,24 +1621,24 @@ ${card.body}` : card.title,
       return h(
         "div",
         null,
-        h("textarea", {
+        h("label", { className: "cb-body-field" }, tr("cardBody"), h("textarea", {
           ref,
           className: "cb-edit-textarea",
           rows: 8,
-          value: s.drawerDraft,
-          "aria-label": tr("edit"),
-          onChange: (event) => set({ drawerDraft: event.target.value }),
+          value: s.drawerEdit.value,
+          maxLength: MAX_BODY,
+          onChange: (event) => changeDrawerEdit({ value: event.target.value }),
           onKeyDown: (event) => {
             if (event.nativeEvent?.isComposing) return;
             if (event.key === "Escape") {
               event.preventDefault();
-              cancelDrawerEdit();
+              if (!s.busy) cancelDrawerEdit();
             } else if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
               event.preventDefault();
-              void saveDrawerEdit(card);
+              void saveDrawerEdit();
             }
           }
-        }),
+        })),
         h(
           "div",
           { className: "cb-chips" },
@@ -1583,18 +1646,18 @@ ${card.body}` : card.title,
             key: kind,
             type: "button",
             className: "cb-chip",
-            "aria-pressed": s.drawerKind === kind,
-            onClick: () => set({ drawerKind: kind })
+            "aria-pressed": s.drawerEdit.kind === kind,
+            onClick: () => changeDrawerEdit({ kind })
           }, kindLabel(kind))),
           h(
             "div",
             { className: "cb-actions-edit" },
-            h("button", { type: "button", className: "cb-btn", onClick: cancelDrawerEdit }, tr("cancel")),
+            h("button", { type: "button", className: "cb-btn", disabled: s.busy, onClick: cancelDrawerEdit }, tr("cancel")),
             h("button", {
               type: "button",
               className: "cb-btn cb-btn-primary",
               disabled: s.busy,
-              onClick: () => void saveDrawerEdit(card)
+              onClick: saveDrawerEdit
             }, tr("save"))
           )
         )
@@ -1746,6 +1809,7 @@ ${card.body}` : card.title,
       }
       if (!card) return null;
       const readOnly = card.status !== "active" || Boolean(card.pendingAction);
+      const edit = s.drawerEdit?.card.id === card.id && !readOnly ? s.drawerEdit : null;
       const noteAction = card.pendingAction || (card.status === "active" ? "archive" : "restore");
       const threads = getThreadsFor(card.id);
       const activeThreads = threads.filter((thread) => !thread.archivedAt);
@@ -1774,7 +1838,8 @@ ${card.body}` : card.title,
             h(
               "div",
               { className: "cb-drawer-titles" },
-              h("h2", { className: "cb-drawer-title" }, card.title),
+              h(DetailTitle, { key: card.id, card, edit, readOnly, busy: s.busy }),
+              edit?.field === "title" && s.drawerError && h("div", { className: "cb-drawer-error", role: "alert" }, s.drawerError),
               h(
                 "div",
                 { className: "cb-drawer-meta" },
@@ -1794,7 +1859,7 @@ ${card.body}` : card.title,
           h(
             "div",
             { className: "cb-drawer-body" },
-            s.drawerEditing && !readOnly ? h(DrawerEditor, { card }) : h(
+            edit?.field === "body" ? h(DrawerEditor) : h(
               "div",
               { className: "cb-detail-note" },
               (card.body || Boolean(card.blocks?.length)) && h(CardBody, { body: card.body, blocks: card.blocks }),
@@ -1802,7 +1867,7 @@ ${card.body}` : card.title,
                 "div",
                 { className: "cb-drawer-actions cb-note-tools" },
                 h("button", { type: "button", className: "cb-btn", onClick: () => controller.openIdeaTree(card.id) }, tr("treeOpen")),
-                !readOnly && h("button", { type: "button", className: "cb-btn", onClick: () => beginDrawerEdit(card) }, tr("edit")),
+                !readOnly && h("button", { type: "button", className: "cb-btn", disabled: Boolean(edit), onClick: () => beginDrawerEdit(card, "body") }, tr("edit")),
                 noteAction === "archive" ? h(ArchiveNoteButton, { key: card.id, card, busy: s.busy || s.discussBusy, hasSessions: threads.length > 0 }) : h(RestoreNoteButton, { card, className: "cb-btn", busy: s.busy || s.discussBusy })
               )
             ),
@@ -1832,7 +1897,7 @@ ${card.body}` : card.title,
               ),
               !readOnly && h("button", { type: "button", className: "cb-link", onClick: () => void openProject(card) }, tr("openProject"))
             ),
-            s.drawerError ? h("div", { className: "cb-drawer-error", role: "alert" }, s.drawerError) : null
+            s.drawerError && edit?.field !== "title" ? h("div", { className: "cb-drawer-error", role: "alert" }, s.drawerError) : null
           ),
           !readOnly && !card.pendingDiscussion && h(
             "footer",
@@ -3076,6 +3141,9 @@ ${card.body}` : card.title,
       loading: "正在读取白板…",
       retry: "重试",
       edit: "编辑",
+      editTitle: "编辑标题",
+      cardTitle: "标题",
+      cardBody: "正文",
       save: "保存",
       cancel: "取消",
       undo: "撤销",
@@ -3231,6 +3299,9 @@ ${card.body}` : card.title,
       loading: "Loading the board…",
       retry: "Retry",
       edit: "Edit",
+      editTitle: "Edit title",
+      cardTitle: "Title",
+      cardBody: "Body",
       save: "Save",
       cancel: "Cancel",
       undo: "Undo",
@@ -3583,16 +3654,19 @@ ${card.body}` : card.title,
   cursor: pointer;
 }
 .cb-icon-btn:hover { background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-primary); }
+.cb-body-field { display: grid; gap: 6px; color: var(--dsw-alias-label-secondary); font-size: 13px; }
 .cb-edit-textarea {
   width: 100%;
   box-sizing: border-box;
   min-height: 96px;
   resize: vertical;
-  border: 0;
-  padding: 0;
-  background: transparent;
-  color: inherit;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 8px;
+  padding: 8px 10px;
+  background: var(--dsw-alias-bg-base);
+  color: var(--dsw-alias-label-primary);
   font: inherit;
+  font-size: 14px;
 }
 .cb-edit-textarea:focus-visible, .cb-drawer-input:focus-visible {
   outline: 2px solid var(--cb-accent);
@@ -3694,6 +3768,36 @@ ${card.body}` : card.title,
 }
 .cb-drawer-titles { flex: 1; min-width: 0; }
 .cb-drawer-title { margin: 0; font-size: 24px; font-weight: 600; line-height: 1.3; overflow-wrap: anywhere; }
+.cb-title-trigger {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  max-width: 100%;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+.cb-title-trigger span { min-width: 0; overflow-wrap: anywhere; }
+.cb-title-trigger .cb-glyph { color: var(--dsw-alias-label-secondary); align-self: center; }
+.cb-title-trigger:hover .cb-glyph, .cb-title-trigger:focus-visible .cb-glyph { color: var(--cb-accent); }
+.cb-title-editor { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: 6px; }
+.cb-title-editor input {
+  min-width: 0;
+  box-sizing: border-box;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 6px;
+  background: var(--dsw-alias-bg-base);
+  color: var(--dsw-alias-label-primary);
+  padding: 4px 8px;
+  font: inherit;
+  font-size: 1.15em;
+  font-weight: 600;
+}
 .cb-drawer-meta { display: flex; align-items: center; gap: 10px; margin-top: 6px; color: var(--dsw-alias-label-secondary); font-size: 12px; }
 .cb-drawer-body {
   flex: 1 1 auto;
@@ -3932,6 +4036,7 @@ ${card.body}` : card.title,
   .cb-refresh, .cb-archive-link { padding-inline: 0; }
 }
 @media (pointer: coarse) {
+  .cb-title-trigger, .cb-title-editor input { min-height: 44px; }
   .cb-tab, .cb-tool-btn, .cb-view-btn, .cb-chip, .cb-btn, .cb-drag-handle, .cb-icon-btn { min-height: 44px; min-width: 44px; }
   .cb-search-box, .cb-root-picker select { min-height: 44px; }
 }
