@@ -62,4 +62,4 @@ ctx.effect(() =>
 | `moveCard` | `{ id, x, y }` | 接受有限的画布坐标，包括负值。首次定位传 0，否则传 `position.rev`，响应的 `position` 包含坐标、叠放次序 `z` 和新修订号。 |
 | `addEdge`、`removeEdge` | `{ a: { cardId, nodeId }, b: { cardId, nodeId } }` | 卡根使用 `nodeId = cardId`，其他节点使用其 `thread.id`。两端互换仍是同一条边。可用 `ifRev` 限定读取到的边版本，首次创建传 0。回执包含 `edge` 和表示本次是否实际写入的 `changed`。 |
 
-显示有效关联时过滤 `edge.deleted`、已归档的卡和节点；恢复后可重用同一端点和边 ID。删除回执的 `edge.rev` 可用作撤销时的 `ifRev`，防止旧窗口覆盖之后的操作。修订冲突返回 HTTP 409，响应带回相应的现存记录。移动卡片和创建普通关联各用独立的修订号。
+显示有效关联时过滤 `edge.deleted`、已归档的卡和节点，以及正在归档或恢复的端点。恢复后可重用同一端点和边 ID。删除回执的 `edge.rev` 可用作撤销时的 `ifRev`，防止旧窗口覆盖之后的操作。修订冲突返回 HTTP 409，响应带回相应的现存记录。移动卡片和创建普通关联各用独立的修订号。

@@ -377,6 +377,71 @@
     ).join("");
   }
 
+  // src/shared/groups.js
+  var DEFAULT_GROUPS = KINDS.map((id) => ({ id, name: null, rev: 1, deleted: false }));
+  var ALL_GROUPS = "*";
+  var MAX_GROUP_NAME = 64;
+  var indexes = /* @__PURE__ */ new WeakMap();
+  function findActiveGroup(groups, id) {
+    let index = indexes.get(groups);
+    if (!index) {
+      index = new Map(groups.filter((row) => !row.deleted).map((row) => [row.id, row]));
+      indexes.set(groups, index);
+    }
+    return index.get(id);
+  }
+  function cardGroupId(card, groups) {
+    const id = card.groupId === void 0 ? card.kind : card.groupId;
+    return findActiveGroup(groups, id)?.id ?? null;
+  }
+
+  // src/shared/thread-status.js
+  function pendingThreadAction(thread) {
+    return thread?.pendingAction ?? (!thread?.archivedAt && thread?.nativeArchivedAt ? "archive" : null);
+  }
+
+  // src/client/format.js
+  function forkBlockReason(source, sessionArchived) {
+    if (pendingThreadAction(source)) return "forkSourcePending";
+    if (source?.archivedAt || sessionArchived) return "forkSourceArchived";
+    return null;
+  }
+  function createFormatters(tr) {
+    const KIND_COLORS = {
+      idea: "var(--dsw-alias-state-business-primary, var(--dsw-alias-brand-primary))",
+      reminder: "var(--dsw-alias-state-warn-primary)",
+      reference: "var(--dsw-alias-state-done-primary, var(--dsw-alias-state-idle-primary))"
+    };
+    function kindColor(kind) {
+      return KIND_COLORS[kind] ?? "var(--dsw-alias-border-l2)";
+    }
+    function kindLabel(kind) {
+      const key = `kind.${kind}`;
+      const label = tr(key);
+      return label === key ? kind : label;
+    }
+    function relTime(iso) {
+      const at = Date.parse(iso);
+      if (!Number.isFinite(at)) return "";
+      const delta = Date.now() - at;
+      if (delta < 60 * 1e3) return tr("justNow");
+      if (delta < 60 * 60 * 1e3) return tr("minutesAgo").replace("{n}", String(Math.floor(delta / 6e4)));
+      if (delta < 24 * 60 * 60 * 1e3) return tr("hoursAgo").replace("{n}", String(Math.floor(delta / 36e5)));
+      if (delta < 7 * 24 * 60 * 60 * 1e3) return tr("daysAgo").replace("{n}", String(Math.floor(delta / 864e5)));
+      try {
+        return new Date(at).toLocaleDateString();
+      } catch {
+        return "";
+      }
+    }
+    function groupLabel(id, groups) {
+      if (id === ALL_GROUPS) return tr("allGroups");
+      const group = findActiveGroup(groups, id);
+      return group ? group.name ?? kindLabel(group.id) : tr("ungrouped");
+    }
+    return { kindColor, kindLabel, groupLabel, relTime };
+  }
+
   // src/client/archive-navigation.js
   function archiveClearedPanel(layout2, workspaces, sessionId) {
     return layout2.panelInfo.getSnapshot().activePanelId === null && workspaces.getSnapshot().archivedSessionIds.includes(sessionId);
@@ -502,24 +567,6 @@
     return value.slice(0, limit - suffix.length).replace(/[\uD800-\uDBFF]$/u, "") + suffix;
   }
 
-  // src/shared/groups.js
-  var DEFAULT_GROUPS = KINDS.map((id) => ({ id, name: null, rev: 1, deleted: false }));
-  var ALL_GROUPS = "*";
-  var MAX_GROUP_NAME = 64;
-  var indexes = /* @__PURE__ */ new WeakMap();
-  function findActiveGroup(groups, id) {
-    let index = indexes.get(groups);
-    if (!index) {
-      index = new Map(groups.filter((row) => !row.deleted).map((row) => [row.id, row]));
-      indexes.set(groups, index);
-    }
-    return index.get(id);
-  }
-  function cardGroupId(card, groups) {
-    const id = card.groupId === void 0 ? card.kind : card.groupId;
-    return findActiveGroup(groups, id)?.id ?? null;
-  }
-
   // src/client/controller.js
   function reconcileRead(records, initial, current) {
     if (initial === current) return records;
@@ -630,7 +677,11 @@
     function isSessionArchived(sessionId) {
       const snapshot = clientServices.workspaces?.list?.getSnapshot?.();
       if (snapshot?.phase !== "pending" && snapshot?.archivedSessionIds) {
-        return snapshot.archivedSessionIds.includes(sessionId);
+        const archived = snapshot.archivedSessionIds.includes(sessionId);
+        if (archived !== state.archivedSessionIds.has(sessionId)) {
+          set({ archivedSessionIds: new Set(snapshot.archivedSessionIds) });
+        }
+        return archived;
       }
       return state.archivedSessionIds.has(sessionId);
     }
@@ -981,9 +1032,10 @@
       return data;
     }
     function reportThreadError(error, thread, version) {
+      if (error?.data?.card?.id === thread.cardId) upsert(error.data.card);
       if (error?.data?.thread?.id === thread.id) setThread(error.data.thread);
       const reason = error?.data?.failedThreads?.find((failed) => failed.id === thread.id);
-      const message = reason?.code === "workspace/session-active" ? tr("sessionRunning") : messageOf(error);
+      const message = reason?.code === "workspace/session-active" ? tr("sessionRunning") : error?.code === "stale_revision" ? tr("nodeChanged") : messageOf(error);
       if (isCurrentDetail(version, thread.cardId)) set({ drawerError: message });
       else showToast(message, null, null);
     }
@@ -993,12 +1045,14 @@
       const finishNavigation = verb === "archiveThread" && thread.sessionId ? keepBoardOnArchive(clientServices, [thread.sessionId]) : void 0;
       try {
         const data = await send(verb, { id: thread.id }, thread.rev);
+        if (data?.thread?.id !== thread.id) throw new Error(tr("errIncompleteResponse"));
         setThread(data.thread);
         if (verb === "archiveThread") {
           showToast(tr(thread.sessionId ? "toastThreadArchived" : "toastDraftArchived"), tr("undo"), () => changeThreadStatus(data.thread, "restoreThread"));
         }
       } catch (error) {
         reportThreadError(error, thread, version);
+        if (!error.data?.thread) void load({ background: true });
       } finally {
         finishNavigation?.();
       }
@@ -1013,10 +1067,11 @@
       const { sessionId } = binding;
       if (nativeRestores.has(sessionId)) return nativeRestores.get(sessionId);
       if (!isSessionArchived(sessionId)) return;
-      const request = send("restoreNativeSession", { id: thread.id }, thread.rev).catch((error) => {
-        if (error.data?.card || error.data?.thread) void load({ background: true });
+      const request = send("restoreNativeSession", { id: thread.id }, thread.rev).then(applyBinding).catch((error) => {
+        applyBinding(error.data);
         if (error.code === "session_missing") throw new Error(tr("turnSessionMissing"));
         if (error.code === "session_sync_failed") throw new Error(tr("nativeRestoreFailed"));
+        if (error.code === "stale_revision") throw new Error(tr("nodeChanged"));
         throw new Error(messageOf(error));
       });
       nativeRestores.set(sessionId, request);
@@ -1027,8 +1082,9 @@
       }
     }
     function startFork(thread) {
-      if (isSessionArchived(thread.sessionId)) {
-        set({ drawerError: tr("forkSourceArchived") });
+      const blocked = forkBlockReason(thread, isSessionArchived(thread.sessionId));
+      if (blocked) {
+        set({ drawerError: tr(blocked) });
         return;
       }
       set({ discussMode: "fork", forkThreadId: thread.id, drawerError: null });
@@ -1076,7 +1132,7 @@
       }
     }
     function openProject(card) {
-      const active = getThreadsFor(card.id).filter((thread) => !thread.archivedAt && !isSessionArchived(thread.sessionId));
+      const active = getThreadsFor(card.id).filter((thread) => !thread.archivedAt && !pendingThreadAction(thread) && !isSessionArchived(thread.sessionId));
       const target = active.find((thread) => thread.kind === "root") ?? active.find((thread) => thread.kind === "discussion" && !thread.parentThreadId && !thread.parentSessionId) ?? active[0];
       if (target) openSession(target.sessionId);
       else set({ drawerError: tr("projectNoSession") });
@@ -1115,9 +1171,13 @@
       const sourceThreadId = state.forkThreadId;
       if (!card || card.status !== "active" || card.pendingAction || card.pendingDiscussion || message.length === 0 || state.discussBusy) return;
       const forking = state.discussMode === "fork" && sourceThreadId !== null;
-      if (forking && isSessionArchived(getThreadsFor(card.id).find((thread) => thread.id === sourceThreadId)?.sessionId)) {
-        set({ drawerError: tr("forkSourceArchived") });
-        return;
+      if (forking) {
+        const source = getThreadsFor(card.id).find((thread) => thread.id === sourceThreadId);
+        const blocked = forkBlockReason(source, isSessionArchived(source?.sessionId));
+        if (blocked) {
+          set({ drawerError: tr(blocked) });
+          return;
+        }
       }
       set({ discussBusy: true, drawerError: null });
       try {
@@ -1372,43 +1432,6 @@
     };
   }
 
-  // src/client/format.js
-  function createFormatters(tr) {
-    const KIND_COLORS = {
-      idea: "var(--dsw-alias-state-business-primary, var(--dsw-alias-brand-primary))",
-      reminder: "var(--dsw-alias-state-warn-primary)",
-      reference: "var(--dsw-alias-state-done-primary, var(--dsw-alias-state-idle-primary))"
-    };
-    function kindColor(kind) {
-      return KIND_COLORS[kind] ?? "var(--dsw-alias-border-l2)";
-    }
-    function kindLabel(kind) {
-      const key = `kind.${kind}`;
-      const label = tr(key);
-      return label === key ? kind : label;
-    }
-    function relTime(iso) {
-      const at = Date.parse(iso);
-      if (!Number.isFinite(at)) return "";
-      const delta = Date.now() - at;
-      if (delta < 60 * 1e3) return tr("justNow");
-      if (delta < 60 * 60 * 1e3) return tr("minutesAgo").replace("{n}", String(Math.floor(delta / 6e4)));
-      if (delta < 24 * 60 * 60 * 1e3) return tr("hoursAgo").replace("{n}", String(Math.floor(delta / 36e5)));
-      if (delta < 7 * 24 * 60 * 60 * 1e3) return tr("daysAgo").replace("{n}", String(Math.floor(delta / 864e5)));
-      try {
-        return new Date(at).toLocaleDateString();
-      } catch {
-        return "";
-      }
-    }
-    function groupLabel(id, groups) {
-      if (id === ALL_GROUPS) return tr("allGroups");
-      const group = findActiveGroup(groups, id);
-      return group ? group.name ?? kindLabel(group.id) : tr("ungrouped");
-    }
-    return { kindColor, kindLabel, groupLabel, relTime };
-  }
-
   // src/client/views/notes.js
   function createNoteViews({ React, controller, tr, format, CardBody, DragHandle, GroupPicker }) {
     const h = React.createElement;
@@ -1567,6 +1590,37 @@
     };
   }
 
+  // src/client/views/thread-recovery.js
+  function createThreadRecovery({ React, tr }) {
+    const h = React.createElement;
+    return function ThreadRecovery({ action, title, busy, onArchive, onRestore }) {
+      const archiving = action === "archive";
+      const status = tr(archiving ? "nodeArchivePending" : "nodeRestorePending");
+      return h(
+        "section",
+        { className: "cb-recovery", "aria-label": title ? title + " · " + status : status },
+        title && h("strong", null, title),
+        h("p", { role: "status" }, status),
+        h(
+          "div",
+          { className: "cb-drawer-actions" },
+          h("button", {
+            type: "button",
+            className: "cb-btn cb-btn-primary",
+            disabled: busy,
+            onClick: archiving ? onArchive : onRestore
+          }, tr(archiving ? "finishNodeArchive" : "finishNodeRestore")),
+          h("button", {
+            type: "button",
+            className: "cb-btn",
+            disabled: busy,
+            onClick: archiving ? onRestore : onArchive
+          }, tr(archiving ? "cancelNodeArchive" : "cancelNodeRestore"))
+        )
+      );
+    };
+  }
+
   // src/client/views/board-icon.js
   var paths = {
     board: "M4 4h7v9H4z M14 4h6v5h-6z M14 12h6v8h-6z M4 16h7v4H4z",
@@ -1620,12 +1674,13 @@
       openSession,
       openProject,
       submitDiscussion,
-      getThreadsFor
+      getNodesFor
     } = controller;
     const { groupLabel, kindColor, relTime } = format;
     const { RestoreNoteButton, NoteStatusError, GroupPicker } = notes;
     const Icon = createBoardIcon(React);
     const Recovery = createDiscussionRecovery({ React, controller, tr });
+    const ThreadRecovery = createThreadRecovery({ React, tr });
     function ArchiveNoteButton({ card, busy, hasSessions }) {
       const dialog = React.useRef(null);
       const disabled = busy || Boolean(card.pendingDiscussion);
@@ -1822,6 +1877,16 @@
           h("span", { className: "cb-thread-time" }, relTime(thread.createdAt))
         );
       }
+      const pending = pendingThreadAction(thread);
+      if (pending) {
+        return h(ThreadRecovery, {
+          action: pending,
+          title: thread.title,
+          busy: s.busy,
+          onArchive: () => void archiveThread(thread),
+          onRestore: () => void restoreThread(thread)
+        });
+      }
       if (s.renamingThreadId === thread.id) {
         return h(
           "div",
@@ -1855,8 +1920,8 @@
           {
             type: "button",
             className: "cb-thread-open",
-            title: tr(sessionArchived ? "nativeSessionArchived" : "openDiscussion"),
-            disabled: sessionArchived,
+            title: tr(archived ? "treeArchived" : sessionArchived ? "nativeSessionArchived" : "openDiscussion"),
+            disabled: archived || sessionArchived,
             onClick: () => openSession(thread.sessionId)
           },
           h("span", { className: "cb-thread-dot", "aria-hidden": "true" }),
@@ -1868,7 +1933,7 @@
           ),
           !sessionArchived && h("span", { className: "cb-thread-time" }, relTime(thread.createdAt))
         ),
-        archived ? h("button", { type: "button", className: "cb-icon-btn", onClick: () => void restoreThread(thread) }, tr("restore")) : h(
+        archived ? h("button", { type: "button", className: "cb-icon-btn", disabled: s.busy, onClick: () => void restoreThread(thread) }, tr("restore")) : h(
           React.Fragment,
           null,
           sessionArchived || restoring ? h("button", {
@@ -1897,7 +1962,7 @@
             className: "cb-icon-btn",
             title: tr("archiveThread"),
             "aria-label": tr("archiveThread"),
-            disabled: restoring,
+            disabled: s.busy || restoring,
             onClick: () => void archiveThread(thread)
           }, tr("archive"))
         )
@@ -1946,12 +2011,12 @@
       const readOnly = card.status !== "active" || Boolean(card.pendingAction);
       const edit = s.drawerEdit?.card.id === card.id && !readOnly ? s.drawerEdit : null;
       const noteAction = card.pendingAction || (card.status === "active" ? "archive" : "restore");
-      const threads = getThreadsFor(card.id);
-      const activeThreads = threads.filter((thread) => !thread.archivedAt);
-      const archivedThreads = threads.filter((thread) => thread.archivedAt);
+      const threads = getNodesFor(card.id).filter((thread) => thread.sessionId || pendingThreadAction(thread));
+      const activeThreads = threads.filter((thread) => !thread.archivedAt || pendingThreadAction(thread));
+      const archivedThreads = threads.filter((thread) => thread.archivedAt && !pendingThreadAction(thread));
       const forkSource = s.discussMode === "fork" ? threads.find((thread) => thread.id === s.forkThreadId) : null;
-      const forkSourceArchived = forkSource && (forkSource.archivedAt || s.archivedSessionIds?.has(forkSource.sessionId));
-      const discussionHint = forkSourceArchived ? tr("forkSourceArchived") : s.discussMode === "fork" ? tr("forkHint") : !card.projectPath && tr("discussHintUpgrade");
+      const forkBlocked = forkBlockReason(forkSource, s.archivedSessionIds?.has(forkSource?.sessionId));
+      const discussionHint = forkBlocked ? tr(forkBlocked) : s.discussMode === "fork" ? tr("forkHint") : !card.projectPath && tr("discussHintUpgrade");
       return h(
         React.Fragment,
         null,
@@ -2003,7 +2068,7 @@
                 { className: "cb-drawer-actions cb-note-tools" },
                 h("button", { type: "button", className: "cb-btn", onClick: () => controller.openIdeaTree(card.id) }, tr("treeOpen")),
                 !readOnly && h("button", { type: "button", className: "cb-btn", disabled: s.busy, onClick: () => beginDrawerEdit(card, "body") }, tr("edit")),
-                noteAction === "archive" ? h(ArchiveNoteButton, { key: card.id, card, busy: s.busy || s.discussBusy, hasSessions: threads.length > 0 }) : h(RestoreNoteButton, { card, className: "cb-btn", busy: s.busy || s.discussBusy })
+                noteAction === "archive" ? h(ArchiveNoteButton, { key: card.id, card, busy: s.busy || s.discussBusy, hasSessions: threads.some((thread) => thread.sessionId) }) : h(RestoreNoteButton, { card, className: "cb-btn", busy: s.busy || s.discussBusy })
               )
             ),
             h(NoteStatusError, { card, error: s.noteErrors[card.id] }),
@@ -2065,7 +2130,7 @@
                   if (event.nativeEvent?.isComposing) return;
                   if (event.key === "Enter" && !event.shiftKey) {
                     event.preventDefault();
-                    if (!forkSourceArchived) void submitDiscussion();
+                    if (!forkBlocked) void submitDiscussion();
                   }
                 }
               })
@@ -2077,7 +2142,7 @@
               h("button", {
                 type: "button",
                 className: "cb-btn cb-btn-primary",
-                disabled: s.discussBusy || Boolean(forkSourceArchived) || s.discussDraft.trim().length === 0,
+                disabled: s.discussBusy || Boolean(forkBlocked) || s.discussDraft.trim().length === 0,
                 onClick: () => void submitDiscussion()
               }, s.discussBusy ? tr("starting") : s.discussMode === "fork" ? tr("startFork") : tr("startDiscussion"))
             )
@@ -2748,7 +2813,8 @@
       const stack = [{ node: root, parent: null, visibleParent: null, depth: 0 }];
       while (stack.length) {
         const { node, parent, visibleParent, depth } = stack.pop();
-        const archived = node !== root && Boolean(node.thread?.archivedAt);
+        const pending = pendingThreadAction(node.thread);
+        const archived = node !== root && Boolean(node.thread?.archivedAt) && !pending;
         const endpoint = { cardId: card.id, nodeId: node.id };
         const key = endpointKey(endpoint);
         const row = {
@@ -2758,7 +2824,7 @@
           title: node.title,
           depth,
           index: rows.length,
-          writable: !node.thread?.archivedAt,
+          writable: !node.thread?.archivedAt && !pending,
           representative: visibleParent || key,
           hiddenEdges: /* @__PURE__ */ new Set(),
           connections: [],
@@ -3166,20 +3232,21 @@
   }
   function createIdeaTreeView({ React, tr, controller, CardBody }) {
     const Recovery = createDiscussionRecovery({ React, tr, controller });
+    const ThreadRecovery = createThreadRecovery({ React, tr });
     const h = React.createElement;
     const { useState, useMemo, useRef } = React;
     const TurnHistory = createTurnHistoryView({ React, tr, controller });
-    function NodeForm({ chat, sourceTitle, sourceArchived, busy, onSave, onCancel }) {
+    function NodeForm({ chat, sourceTitle, sourceBlocked, busy, onSave, onCancel }) {
       const [text, setText] = useState("");
       function submit(event) {
         event.preventDefault();
         const value = text.trim();
-        if (value && !busy && !sourceArchived) void onSave(value);
+        if (value && !busy && !sourceBlocked) void onSave(value);
       }
       return h(
         "form",
         { className: "cb-tree-form", onSubmit: submit },
-        chat && h("p", { className: "cb-tree-context" }, sourceArchived ? tr("forkSourceArchived") : sourceTitle ? tr("treeChatFrom").replace("{title}", () => sourceTitle) : tr("treeChatNew")),
+        chat && h("p", { className: "cb-tree-context", role: "status" }, sourceBlocked ? tr(sourceBlocked) : sourceTitle ? tr("treeChatFrom").replace("{title}", () => sourceTitle) : tr("treeChatNew")),
         h(
           "label",
           null,
@@ -3207,7 +3274,7 @@
           { className: "cb-tree-actions" },
           h(
             "button",
-            { type: "submit", className: "cb-btn cb-btn-primary", disabled: busy || sourceArchived || !text.trim() },
+            { type: "submit", className: "cb-btn cb-btn-primary", disabled: busy || Boolean(sourceBlocked) || !text.trim() },
             tr(chat ? "treeSend" : "treeSaveChild")
           ),
           h("button", { type: "button", className: "cb-btn", disabled: busy, onClick: onCancel }, tr("cancel"))
@@ -3215,7 +3282,7 @@
       );
     }
     function Tree({ card, threads, initialTarget, onTargetRead }) {
-      const { drawerError, archivedSessionIds } = controller.useStore();
+      const { drawerError, archivedSessionIds, busy: writing } = controller.useStore();
       const { root, nodes } = useMemo(() => buildIdeaTree(card, threads), [card, threads]);
       const [selectedId, setSelected] = useState(() => {
         if (initialTarget && nodes.has(initialTarget.nodeId)) return initialTarget.nodeId;
@@ -3266,9 +3333,13 @@
       }, [selected, rows]);
       const cardLocked = card.status !== "active" || Boolean(card.pendingAction);
       const archived = Boolean(selected.thread?.archivedAt);
-      const readOnly = cardLocked || archived;
+      const pending = pendingThreadAction(selected.thread);
+      const readOnly = cardLocked || archived || Boolean(pending);
       const hasSession = Boolean(selected.thread?.sessionId);
       const sessionArchived = archivedSessionIds?.has(selected.thread?.sessionId);
+      const inputIsChat = form === "chat";
+      let source = inputIsChat ? selected.parent : null;
+      while (source && !source.thread?.sessionId) source = source.parent;
       function clearError() {
         setError("");
         if (controller.getSnapshot().drawerError) controller.set({ drawerError: null });
@@ -3366,6 +3437,8 @@
           });
           if (created && mounted.current) select({ id: created.id, parent: selected }, true);
         } else if (form === "chat" && !hasSession) {
+          const sourceSession = source?.thread?.sessionId;
+          if (sourceSession && controller.isSessionArchived(sourceSession)) return;
           await run(() => controller.chatWithNode(
             card.id,
             selected.id,
@@ -3378,7 +3451,8 @@
         const active = node === selected;
         const branch = node.children.length > 0;
         const expanded = branch && !collapsed.has(node.id);
-        const archiveLabel = node.thread?.archivedAt ? tr("treeArchived") : archivedSessionIds?.has(node.thread?.sessionId) ? tr("nativeSessionArchived") : void 0;
+        const action = pendingThreadAction(node.thread);
+        const archiveLabel = action ? tr(action === "archive" ? "nodeArchivePending" : "nodeRestorePending") : node.thread?.archivedAt ? tr("treeArchived") : archivedSessionIds?.has(node.thread?.sessionId) ? tr("nativeSessionArchived") : void 0;
         return h(
           "div",
           {
@@ -3424,10 +3498,7 @@
           )
         );
       }
-      const inputIsChat = form === "chat";
       const showForm = !readOnly && (form === "child" || inputIsChat && !hasSession && !card.pendingDiscussion);
-      let source = inputIsChat ? selected.parent : null;
-      while (source && !source.thread?.sessionId) source = source.parent;
       const chatLabel = hasSession ? "treeResumeChat" : "treeStartChat";
       const sessionAction = sessionArchived ? "restoreNativeSession" : chatLabel;
       return h(
@@ -3456,7 +3527,7 @@
             "div",
             { className: "cb-tree-meta" },
             tr(selected === root ? "treeRoot" : selected.thread?.kind === "discussion" ? "treeDiscussion" : "treeChild"),
-            (archived || card.status === "archived" || sessionArchived) && h(
+            !pending && (archived || card.status === "archived" || sessionArchived) && h(
               "span",
               { className: "cb-tree-tag", role: "status" },
               tr(archived || card.status === "archived" ? "treeArchived" : "nativeSessionArchived")
@@ -3466,6 +3537,12 @@
           h("h2", { className: "cb-tree-node-title" }, selected.title),
           card.pendingDiscussion && h(Recovery, { key: card.pendingDiscussion.operationId, card }),
           selected === root && (card.body || card.blocks?.length) ? h("div", { className: "cb-tree-content" }, h(CardBody, { body: card.body, blocks: card.blocks })) : null,
+          !cardLocked && pending && h(ThreadRecovery, {
+            action: pending,
+            busy: busy || writing,
+            onArchive: () => run(() => controller.archiveThread(selected.thread)),
+            onRestore: () => run(() => controller.restoreThread(selected.thread))
+          }),
           h(
             "div",
             { className: "cb-tree-actions" },
@@ -3483,7 +3560,7 @@
               }
             }, tr(operation === "restore" ? "restoringNativeSession" : sessionAction)),
             !readOnly && h("button", { type: "button", className: "cb-btn", disabled: busy, onClick: (event) => editForm("child", event.currentTarget) }, tr("treeAddChild")),
-            !cardLocked && selected.thread && h(
+            !cardLocked && !pending && selected.thread && h(
               "button",
               {
                 type: "button",
@@ -3498,7 +3575,7 @@
             key: selected.id + ":" + form,
             chat: inputIsChat,
             sourceTitle: source?.title,
-            sourceArchived: archivedSessionIds?.has(source?.thread?.sessionId),
+            sourceBlocked: forkBlockReason(source?.thread, archivedSessionIds?.has(source?.thread?.sessionId)),
             busy,
             onSave: submit,
             onCancel: () => editForm(null)
@@ -4588,6 +4665,14 @@
       treeArchiveNode: "归档节点",
       archiveNodeSession: "归档此节点和会话",
       treeRestoreNode: "恢复节点",
+      nodeArchivePending: "节点归档未完成",
+      nodeRestorePending: "节点恢复未完成",
+      finishNodeArchive: "完成归档",
+      finishNodeRestore: "完成恢复",
+      cancelNodeArchive: "撤销归档",
+      cancelNodeRestore: "撤销恢复",
+      forkSourcePending: "请先在来源节点完成或撤销上次操作，再分叉。",
+      nodeChanged: "这个节点已在其他窗口更改。请根据当前状态重新选择操作。",
       turnLatest: "最近一轮",
       turnShow: "查看原文",
       turnHide: "收起原文",
@@ -4791,6 +4876,14 @@
       treeArchiveNode: "Archive node",
       archiveNodeSession: "Archive this node and session",
       treeRestoreNode: "Restore node",
+      nodeArchivePending: "Node archive is incomplete",
+      nodeRestorePending: "Node restore is incomplete",
+      finishNodeArchive: "Finish archiving",
+      finishNodeRestore: "Finish restoring",
+      cancelNodeArchive: "Undo archive",
+      cancelNodeRestore: "Undo restore",
+      forkSourcePending: "Finish or undo the pending action on the source node before forking.",
+      nodeChanged: "This node changed in another window. Review its current state before trying again.",
       turnLatest: "Latest turn",
       turnShow: "View original",
       turnHide: "Hide original",

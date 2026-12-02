@@ -1,6 +1,9 @@
 import { MAX_MESSAGE, MAX_THREAD_TITLE } from '../../shared/protocol.js'
+import { pendingThreadAction } from '../../shared/thread-status.js'
 import { newRequestId } from '../request-id.js'
+import { forkBlockReason } from '../format.js'
 import { createDiscussionRecovery } from './discussion-recovery.js'
+import { createThreadRecovery } from './thread-recovery.js'
 import { createTurnHistoryView } from './turn-history.js'
 
 /** Normalize older forks, orphaned records and cycles into one navigable tree. */
@@ -63,20 +66,21 @@ function selectionKey(cardId) { return 'dsh-cardbench.tree.selection.v1.' + card
 
 export function createIdeaTreeView({ React, tr, controller, CardBody }) {
   const Recovery = createDiscussionRecovery({ React, tr, controller })
+  const ThreadRecovery = createThreadRecovery({ React, tr })
   const h = React.createElement
   const { useState, useMemo, useRef } = React
   const TurnHistory = createTurnHistoryView({ React, tr, controller })
 
   // The draft belongs to this form. Typing needn't reconcile the tree's navigation rows.
-  function NodeForm({ chat, sourceTitle, sourceArchived, busy, onSave, onCancel }) {
+  function NodeForm({ chat, sourceTitle, sourceBlocked, busy, onSave, onCancel }) {
     const [text, setText] = useState('')
     function submit(event) {
       event.preventDefault()
       const value = text.trim()
-      if (value && !busy && !sourceArchived) void onSave(value)
+      if (value && !busy && !sourceBlocked) void onSave(value)
     }
     return h('form', { className: 'cb-tree-form', onSubmit: submit },
-      chat && h('p', { className: 'cb-tree-context' }, sourceArchived ? tr('forkSourceArchived') : sourceTitle
+      chat && h('p', { className: 'cb-tree-context', role: 'status' }, sourceBlocked ? tr(sourceBlocked) : sourceTitle
         ? tr('treeChatFrom').replace('{title}', () => sourceTitle) : tr('treeChatNew')),
       h('label', null, tr(chat ? 'treeFirstMessage' : 'treeChildTitle'),
         h(chat ? 'textarea' : 'input', { autoFocus: true, value: text, disabled: busy,
@@ -92,13 +96,13 @@ export function createIdeaTreeView({ React, tr, controller, CardBody }) {
             }
           } })),
       h('div', { className: 'cb-tree-actions' },
-        h('button', { type: 'submit', className: 'cb-btn cb-btn-primary', disabled: busy || sourceArchived || !text.trim() },
+        h('button', { type: 'submit', className: 'cb-btn cb-btn-primary', disabled: busy || Boolean(sourceBlocked) || !text.trim() },
           tr(chat ? 'treeSend' : 'treeSaveChild')),
         h('button', { type: 'button', className: 'cb-btn', disabled: busy, onClick: onCancel }, tr('cancel'))))
   }
 
   function Tree({ card, threads, initialTarget, onTargetRead }) {
-    const { drawerError, archivedSessionIds } = controller.useStore()
+    const { drawerError, archivedSessionIds, busy: writing } = controller.useStore()
     const { root, nodes } = useMemo(() => buildIdeaTree(card, threads), [card, threads])
     const [selectedId, setSelected] = useState(() => {
       if (initialTarget && nodes.has(initialTarget.nodeId)) return initialTarget.nodeId
@@ -140,9 +144,13 @@ export function createIdeaTreeView({ React, tr, controller, CardBody }) {
     }, [selected, rows])
     const cardLocked = card.status !== 'active' || Boolean(card.pendingAction)
     const archived = Boolean(selected.thread?.archivedAt)
-    const readOnly = cardLocked || archived
+    const pending = pendingThreadAction(selected.thread)
+    const readOnly = cardLocked || archived || Boolean(pending)
     const hasSession = Boolean(selected.thread?.sessionId)
     const sessionArchived = archivedSessionIds?.has(selected.thread?.sessionId)
+    const inputIsChat = form === 'chat'
+    let source = inputIsChat ? selected.parent : null
+    while (source && !source.thread?.sessionId) source = source.parent
 
     function clearError() {
       setError('')
@@ -234,6 +242,8 @@ export function createIdeaTreeView({ React, tr, controller, CardBody }) {
         })
         if (created && mounted.current) select({ id: created.id, parent: selected }, true)
       } else if (form === 'chat' && !hasSession) {
+        const sourceSession = source?.thread?.sessionId
+        if (sourceSession && controller.isSessionArchived(sourceSession)) return
         await run(() => controller.chatWithNode(card.id, selected.id, value,
           () => mounted.current && currentNodeId.current === selected.id))
       }
@@ -243,7 +253,8 @@ export function createIdeaTreeView({ React, tr, controller, CardBody }) {
       const active = node === selected
       const branch = node.children.length > 0
       const expanded = branch && !collapsed.has(node.id)
-      const archiveLabel = node.thread?.archivedAt ? tr('treeArchived') :
+      const action = pendingThreadAction(node.thread)
+      const archiveLabel = action ? tr(action === 'archive' ? 'nodeArchivePending' : 'nodeRestorePending') : node.thread?.archivedAt ? tr('treeArchived') :
         archivedSessionIds?.has(node.thread?.sessionId) ? tr('nativeSessionArchived') : undefined
       return h('div', { key: node.id, role: 'none', className: 'cb-tree-row', 'data-selected': active || undefined,
         style: { '--cb-tree-indent': Math.min(level - 1, 8) } },
@@ -261,10 +272,7 @@ export function createIdeaTreeView({ React, tr, controller, CardBody }) {
             node.thread?.sessionId ? h('span', { className: 'cb-tree-session-icon', title: tr('treeHasChat'), 'aria-hidden': true }) : null))
     }
 
-    const inputIsChat = form === 'chat'
     const showForm = !readOnly && (form === 'child' || (inputIsChat && !hasSession && !card.pendingDiscussion))
-    let source = inputIsChat ? selected.parent : null
-    while (source && !source.thread?.sessionId) source = source.parent
     const chatLabel = hasSession ? 'treeResumeChat' : 'treeStartChat'
     const sessionAction = sessionArchived ? 'restoreNativeSession' : chatLabel
     return h('div', { className: 'cb-idea-tree' },
@@ -279,12 +287,15 @@ export function createIdeaTreeView({ React, tr, controller, CardBody }) {
               h('button', { type: 'button', disabled: busy, onClick: () => select(node) }, node.title)))),
         h('div', { className: 'cb-tree-meta' },
           tr(selected === root ? 'treeRoot' : selected.thread?.kind === 'discussion' ? 'treeDiscussion' : 'treeChild'),
-          (archived || card.status === 'archived' || sessionArchived) && h('span', { className: 'cb-tree-tag', role: 'status' },
+          !pending && (archived || card.status === 'archived' || sessionArchived) && h('span', { className: 'cb-tree-tag', role: 'status' },
             tr(archived || card.status === 'archived' ? 'treeArchived' : 'nativeSessionArchived')),
           card.pendingAction ? h('span', null, tr('syncPending')) : null),
         h('h2', { className: 'cb-tree-node-title' }, selected.title),
         card.pendingDiscussion && h(Recovery, { key: card.pendingDiscussion.operationId, card }),
         selected === root && (card.body || card.blocks?.length) ? h('div', { className: 'cb-tree-content' }, h(CardBody, { body: card.body, blocks: card.blocks })) : null,
+        !cardLocked && pending && h(ThreadRecovery, { action: pending, busy: busy || writing,
+          onArchive: () => run(() => controller.archiveThread(selected.thread)),
+          onRestore: () => run(() => controller.restoreThread(selected.thread)) }),
         h('div', { className: 'cb-tree-actions' },
           !readOnly && h('button', { type: 'button', className: 'cb-btn cb-btn-primary', disabled: busy || Boolean(card.pendingDiscussion && !hasSession),
             'aria-busy': operation === 'restore' || undefined, onClick: event => {
@@ -293,11 +304,11 @@ export function createIdeaTreeView({ React, tr, controller, CardBody }) {
             else editForm('chat', event.currentTarget)
           } }, tr(operation === 'restore' ? 'restoringNativeSession' : sessionAction)),
           !readOnly && h('button', { type: 'button', className: 'cb-btn', disabled: busy, onClick: event => editForm('child', event.currentTarget) }, tr('treeAddChild')),
-          !cardLocked && selected.thread && h('button', { type: 'button', className: 'cb-link', disabled: busy,
+          !cardLocked && !pending && selected.thread && h('button', { type: 'button', className: 'cb-link', disabled: busy,
             onClick: () => run(() => archived ? controller.restoreThread(selected.thread) : controller.archiveThread(selected.thread)) },
             tr(archived ? 'treeRestoreNode' : hasSession ? 'archiveNodeSession' : 'treeArchiveNode'))),
         showForm && h(NodeForm, { key: selected.id + ':' + form, chat: inputIsChat, sourceTitle: source?.title,
-          sourceArchived: archivedSessionIds?.has(source?.thread?.sessionId),
+          sourceBlocked: forkBlockReason(source?.thread, archivedSessionIds?.has(source?.thread?.sessionId)),
           busy, onSave: submit, onCancel: () => editForm(null) }),
         (error || drawerError) && h('p', { className: 'cb-drawer-error', role: 'alert' }, error || drawerError),
         h(TurnHistory, {

@@ -1,4 +1,5 @@
 import { DOMAIN, ERRORS, KINDS } from '../shared/protocol.js'
+import { pendingThreadAction } from '../shared/thread-status.js'
 import { checkRevision, BoardError, invalid } from './errors.js'
 import { editCard, newCard, normalizeThreadTitle, requireId, requireIfRev } from './records.js'
 import { restoreExternalSession, syncCardStatus, syncThreadStatus } from './archive.js'
@@ -212,7 +213,7 @@ export function createBoard(ctx, domain) {
     restoreNativeSession(id, ifRev) {
       requireId(id)
       requireIfRev(ifRev)
-      return withThread(id, ifRev, thread => restoreExternalSession(ctx, writableCard(cards, thread.cardId), thread))
+      return withThread(id, ifRev, thread => restoreExternalSession(ctx, writableCard(cards, thread.cardId), threads, thread))
     },
 
     /** Rename the saved discussion and propagate its title to DSH when available. */
@@ -222,7 +223,7 @@ export function createBoard(ctx, domain) {
       const title = normalizeThreadTitle(newTitle)
       return withThread(id, ifRev, async thread => {
         writableCard(cards, thread.cardId)
-        if (thread.archivedAt) invalid('restore the archived node before renaming it')
+        if (thread.archivedAt || pendingThreadAction(thread)) invalid('restore the archived node before renaming it')
         const original = thread.kind === 'idea' && !thread.createdTitle ? { createdTitle: thread.title } : {}
         const updated = await threads.update(id, current => ({ ...current, ...original, title, rev: current.rev + 1 }))
         if (updated.sessionId) await renameNativeSession(ctx, updated.sessionId, title)

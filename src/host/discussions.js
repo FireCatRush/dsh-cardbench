@@ -3,15 +3,23 @@ import os from 'node:os'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { ERRORS } from '../shared/protocol.js'
+import { pendingThreadAction } from '../shared/thread-status.js'
 import { truncate } from '../shared/text.js'
 import { BoardError, invalid } from './errors.js'
 import { normalizeMessage, requireId, requireNewId } from './records.js'
 import { nodeLineage, writableCard } from './tree.js'
 import { recoveryRequired, saveDiscussion } from './discussion-journal.js'
-import { advanceDiscussion, checkProposedId } from './session-start.js'
+import { advanceDiscussion, checkProposedId, isSessionArchived } from './session-start.js'
 
 const CONTEXT_BODY_LIMIT = 1500
 const CONTEXT_PATH_LIMIT = 1500
+
+function requireAvailableDiscussion(ctx, thread) {
+  if (pendingThreadAction(thread)) invalid('finish the node archive operation before starting a discussion')
+  if (thread?.archivedAt || isSessionArchived(ctx, thread?.sessionId)) {
+    invalid('restore the archived node or session before starting a discussion')
+  }
+}
 
 function formatIdeaPath(titles) {
   const separator = ' → '
@@ -154,7 +162,7 @@ export async function startDiscussion(ctx, cards, threads, cardId, input) {
     const id = requireId(input.nodeId, 'nodeId is malformed')
     const saved = threads.get(id)
     if (saved && saved.cardId !== cardId) invalid('node belongs to another card')
-    if (saved?.archivedAt) invalid('restore the archived node before starting a discussion')
+    requireAvailableDiscussion(ctx, saved)
     // An existing binding can be opened even if a legacy parent record was lost.
     if (saved?.sessionId) return { sessionId: saved.sessionId, thread: saved, card }
     const chain = nodeLineage(threads, card, id)
@@ -169,6 +177,7 @@ export async function startDiscussion(ctx, cards, threads, cardId, input) {
     if (!source.sessionId) invalid('sourceThreadId has no session to fork')
   }
 
+  if (source) requireAvailableDiscussion(ctx, source)
   if (card.pendingDiscussion) throw recoveryRequired(card, 'Resolve the unfinished discussion before starting another.')
   const message = normalizeMessage(input.message)
   const workspaces = ctx.get('workspaceController')

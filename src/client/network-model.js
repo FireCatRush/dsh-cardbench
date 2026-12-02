@@ -1,3 +1,5 @@
+import { pendingThreadAction } from '../shared/thread-status.js'
+
 // Storage IDs permit letters, digits, underscores and hyphens. A slash is an
 // unambiguous separator, including when a root and its card have the same ID.
 export const endpointKey = ({ cardId, nodeId }) => cardId + '/' + nodeId
@@ -21,10 +23,11 @@ export function buildNetwork(cards, threads, edges, folded, makeTree) {
     const stack = [{ node: root, parent: null, visibleParent: null, depth: 0 }]
     while (stack.length) {
       const { node, parent, visibleParent, depth } = stack.pop()
-      const archived = node !== root && Boolean(node.thread?.archivedAt)
+      const pending = pendingThreadAction(node.thread)
+      const archived = node !== root && Boolean(node.thread?.archivedAt) && !pending
       const endpoint = { cardId: card.id, nodeId: node.id }
       const key = endpointKey(endpoint)
-      const row = { key, endpoint, parent, title: node.title, depth, index: rows.length, writable: !node.thread?.archivedAt,
+      const row = { key, endpoint, parent, title: node.title, depth, index: rows.length, writable: !node.thread?.archivedAt && !pending,
         representative: visibleParent || key, hiddenEdges: new Set(), connections: [], hasChildren: false }
       let nextVisibleParent = visibleParent
       if (!archived) {

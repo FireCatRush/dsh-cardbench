@@ -154,6 +154,9 @@ function validateThread(value) {
   if (thread.nativeArchivedAt !== undefined && thread.nativeArchivedAt !== null && !isTimestamp(thread.nativeArchivedAt)) {
     throw new TypeError('thread.nativeArchivedAt is invalid')
   }
+  if (thread.pendingAction !== undefined && !['archive', 'restore'].includes(thread.pendingAction)) {
+    throw new TypeError('thread.pendingAction is invalid')
+  }
   if (!Number.isInteger(thread.rev) || thread.rev < 1) throw new TypeError('thread.rev is not a positive integer')
   if (thread.parentThreadId !== undefined) {
     if (typeof thread.parentThreadId !== 'string' || !KEY_RE.test(thread.parentThreadId)) {

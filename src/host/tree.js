@@ -1,4 +1,5 @@
 import { ERRORS } from '../shared/protocol.js'
+import { pendingThreadAction } from '../shared/thread-status.js'
 import { BoardError, invalid } from './errors.js'
 import { normalizeThreadTitle, requireId, requireNewId } from './records.js'
 
@@ -68,7 +69,7 @@ export async function addIdea(cards, threads, cardId, nodeId, input) {
     }
   }
   const parents = nodeLineage(threads, card, parentId)
-  if (parents[0].archivedAt) invalid('restore the archived parent before adding a node')
+  if (parents[0].archivedAt || pendingThreadAction(parents[0])) invalid('restore the archived parent before adding a node')
   const node = {
     id: nodeId, cardId, kind: 'idea', title, parentThreadId: parentId,
     sessionId: null, createdAt: new Date().toISOString(), archivedAt: null, rev: 1,

@@ -1,9 +1,11 @@
 import { createTransport } from './transport.js'
 import { newRequestId } from './request-id.js'
+import { forkBlockReason } from './format.js'
 import { keepBoardOnArchive } from './archive-navigation.js'
 import { KINDS as KIND_ORDER, MAX_BODY, MAX_TITLE, ROUTES as API } from '../shared/protocol.js'
 import { truncate } from '../shared/text.js'
 import { ALL_GROUPS, DEFAULT_GROUPS, cardGroupId } from '../shared/groups.js'
+import { pendingThreadAction } from '../shared/thread-status.js'
 
 /** Keep local writes confirmed after a board read began, unless the read has a newer revision. */
 function reconcileRead(records, initial, current) {
@@ -130,7 +132,11 @@ export function createBoardController(React, tr, clientServices) {
     // The host batches notifications. A click can arrive just before our listener runs.
     const snapshot = clientServices.workspaces?.list?.getSnapshot?.()
     if (snapshot?.phase !== 'pending' && snapshot?.archivedSessionIds) {
-      return snapshot.archivedSessionIds.includes(sessionId)
+      const archived = snapshot.archivedSessionIds.includes(sessionId)
+      if (archived !== state.archivedSessionIds.has(sessionId)) {
+        set({ archivedSessionIds: new Set(snapshot.archivedSessionIds) })
+      }
+      return archived
     }
     return state.archivedSessionIds.has(sessionId)
   }
@@ -527,9 +533,11 @@ export function createBoardController(React, tr, clientServices) {
   }
 
   function reportThreadError(error, thread, version) {
+    if (error?.data?.card?.id === thread.cardId) upsert(error.data.card)
     if (error?.data?.thread?.id === thread.id) setThread(error.data.thread)
     const reason = error?.data?.failedThreads?.find(failed => failed.id === thread.id)
-    const message = reason?.code === 'workspace/session-active' ? tr('sessionRunning') : messageOf(error)
+    const message = reason?.code === 'workspace/session-active' ? tr('sessionRunning') :
+      error?.code === 'stale_revision' ? tr('nodeChanged') : messageOf(error)
     if (isCurrentDetail(version, thread.cardId)) set({ drawerError: message })
     else showToast(message, null, null)
   }
@@ -541,12 +549,15 @@ export function createBoardController(React, tr, clientServices) {
       ? keepBoardOnArchive(clientServices, [thread.sessionId]) : undefined
     try {
       const data = await send(verb, { id: thread.id }, thread.rev)
+      if (data?.thread?.id !== thread.id) throw new Error(tr('errIncompleteResponse'))
       setThread(data.thread)
       if (verb === 'archiveThread') {
         showToast(tr(thread.sessionId ? 'toastThreadArchived' : 'toastDraftArchived'), tr('undo'), () => changeThreadStatus(data.thread, 'restoreThread'))
       }
     } catch (error) {
       reportThreadError(error, thread, version)
+      // A lost response or older host can leave a durable intent without a thread in the error.
+      if (!error.data?.thread) void load({ background: true })
     } finally { finishNavigation?.() }
   }
 
@@ -561,10 +572,11 @@ export function createBoardController(React, tr, clientServices) {
     const { sessionId } = binding
     if (nativeRestores.has(sessionId)) return nativeRestores.get(sessionId)
     if (!isSessionArchived(sessionId)) return
-    const request = send('restoreNativeSession', { id: thread.id }, thread.rev).catch(error => {
-      if (error.data?.card || error.data?.thread) void load({ background: true })
+    const request = send('restoreNativeSession', { id: thread.id }, thread.rev).then(applyBinding).catch(error => {
+      applyBinding(error.data)
       if (error.code === 'session_missing') throw new Error(tr('turnSessionMissing'))
       if (error.code === 'session_sync_failed') throw new Error(tr('nativeRestoreFailed'))
+      if (error.code === 'stale_revision') throw new Error(tr('nodeChanged'))
       throw new Error(messageOf(error))
     })
     nativeRestores.set(sessionId, request)
@@ -572,8 +584,9 @@ export function createBoardController(React, tr, clientServices) {
   }
 
   function startFork(thread) {
-    if (isSessionArchived(thread.sessionId)) {
-      set({ drawerError: tr('forkSourceArchived') })
+    const blocked = forkBlockReason(thread, isSessionArchived(thread.sessionId))
+    if (blocked) {
+      set({ drawerError: tr(blocked) })
       return
     }
     set({ discussMode: 'fork', forkThreadId: thread.id, drawerError: null })
@@ -628,7 +641,7 @@ export function createBoardController(React, tr, clientServices) {
 
   function openProject(card) {
     // DSH openWorkspace starts or reuses a blank session. This entry is navigation only.
-    const active = getThreadsFor(card.id).filter(thread => !thread.archivedAt && !isSessionArchived(thread.sessionId))
+    const active = getThreadsFor(card.id).filter(thread => !thread.archivedAt && !pendingThreadAction(thread) && !isSessionArchived(thread.sessionId))
     const target = active.find(thread => thread.kind === 'root')
       ?? active.find(thread => thread.kind === 'discussion' && !thread.parentThreadId && !thread.parentSessionId)
       ?? active[0]
@@ -669,9 +682,13 @@ export function createBoardController(React, tr, clientServices) {
     const sourceThreadId = state.forkThreadId
     if (!card || card.status !== 'active' || card.pendingAction || card.pendingDiscussion || message.length === 0 || state.discussBusy) return
     const forking = state.discussMode === 'fork' && sourceThreadId !== null
-    if (forking && isSessionArchived(getThreadsFor(card.id).find(thread => thread.id === sourceThreadId)?.sessionId)) {
-      set({ drawerError: tr('forkSourceArchived') })
-      return
+    if (forking) {
+      const source = getThreadsFor(card.id).find(thread => thread.id === sourceThreadId)
+      const blocked = forkBlockReason(source, isSessionArchived(source?.sessionId))
+      if (blocked) {
+        set({ drawerError: tr(blocked) })
+        return
+      }
     }
     set({ discussBusy: true, drawerError: null })
     try {

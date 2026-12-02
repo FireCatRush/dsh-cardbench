@@ -1,4 +1,11 @@
 import { ALL_GROUPS, findActiveGroup } from '../shared/groups.js'
+import { pendingThreadAction } from '../shared/thread-status.js'
+
+export function forkBlockReason(source, sessionArchived) {
+  if (pendingThreadAction(source)) return 'forkSourcePending'
+  if (source?.archivedAt || sessionArchived) return 'forkSourceArchived'
+  return null
+}
 
 export function createFormatters(tr) {
   const KIND_COLORS = {

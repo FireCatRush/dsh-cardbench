@@ -12,16 +12,20 @@
  *  7. concurrent title and body edits keep separate drafts and check their starting revisions
  */
 import { readdirSync, readFileSync, existsSync } from 'node:fs'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { extname, join, dirname, resolve, relative, sep } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
 import { createBoard } from '../src/host/board.js'
 import { registerRoutes } from '../src/host/routes.js'
 import { createBoardController } from '../src/client/controller.js'
 import { watchExternalSessionArchives } from '../src/client/archive-navigation.js'
 import { checkGroups } from './check-groups.mjs'
 import { checkCanvas } from './check-canvas.mjs'
+import { checkArchiveOwnership } from './check-archive-ownership.mjs'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -259,17 +263,34 @@ console.log('OK: concurrent title and body edits retain the draft on conflict an
 
 async function checkNodeArchives() {
   const archived = new Set(['external'])
+  const events = new EventEmitter()
   const nativeRenames = []
   const services = {
     sessionController: { rename(input) { nativeRenames.push(input) } },
     workspaceRegistry: { get archivedSessionIds() { return [...archived] } },
     workspaceController: {
-      archiveSession({ sessionId }) { archived.add(sessionId) },
-      unarchiveSession({ sessionId }) { archived.delete(sessionId) },
+      archiveSession({ sessionId }) {
+        if (!archived.has(sessionId)) {
+          archived.add(sessionId)
+          events.emit('workspace/session-archived', { sessionId })
+        }
+      },
+      async unarchiveSession({ sessionId }) {
+        if (archived.has(sessionId)) {
+          await Promise.all(events.listeners('workspace/session-unarchiving').map(fn => fn({ sessionId })))
+          archived.delete(sessionId)
+        }
+      },
     },
   }
   const domain = memoryDomain()
-  const board = createBoard({ get: name => services[name] }, domain)
+  const board = createBoard({
+    get: name => services[name],
+    on(name, fn) {
+      events.on(name, fn)
+      return () => events.off(name, fn)
+    },
+  }, domain)
   const card = await board.createCard({ title: 'Ideas' }, 'human')
   const threads = domain.table('threads')
   for (const [id, sessionId] of [[card.id, 'root'], ['child', 'child'], ['external', 'external'], ['draft', null]]) {
@@ -282,6 +303,10 @@ async function checkNodeArchives() {
   const change = (id, archive) => board.setThreadArchived(id, threads.get(id).rev, archive)
   await change(card.id, true)
   assert.deepEqual(archived, new Set(['external', 'root']))
+  // An old panel can submit a fork directly, or implicitly through a draft's nearest bound ancestor.
+  for (const source of [{ sourceThreadId: 'external' }, { sourceThreadId: card.id }, { nodeId: 'draft' }]) {
+    await assert.rejects(board.discuss({ cardId: card.id, message: 'stale start', ...source }), { code: 'invalid_payload' })
+  }
   await change('draft', true)
   await change('external', true)
   await change('external', false)
@@ -337,6 +362,37 @@ async function checkNodeArchives() {
 }
 await checkNodeArchives()
 console.log('OK: node and card archives preserve independent native session ownership')
+await checkArchiveOwnership()
+await import('./check-node-recovery.mjs')
+
+// A DSH sidebar archive can finish during workspace registration, after the initial source check.
+async function checkArchiveBeforeFork() {
+  const projectPath = await mkdtemp(join(tmpdir(), 'cardbench-fork-'))
+  try {
+    const registry = { archivedSessionIds: [] }
+    let forks = 0
+    const services = {
+      workspaceRegistry: registry,
+      workspaceController: { create() {
+        registry.archivedSessionIds.push('parent')
+        return { created: false, workspace: { workspaceId: 'work' } }
+      } },
+      sessionController: { fork() { forks++; return { sessionId: 'unexpected' } }, prompt() {} },
+      sessions: { get() {}, flush() {} }, sessionPersistence: {},
+    }
+    const domain = memoryDomain()
+    const board = createBoard({ get: name => services[name] }, domain)
+    const card = await board.createCard({ title: 'Fork race' }, 'human')
+    domain.table('cards').put(card.id, { ...card, projectPath })
+    domain.table('threads').put('source', { id: 'source', cardId: card.id, kind: 'discussion', sessionId: 'parent', rev: 1 })
+    await assert.rejects(board.discuss({ cardId: card.id, sourceThreadId: 'source', message: 'fork' }), { code: 'invalid_payload' })
+    assert.equal(forks, 0)
+    assert.equal(board.getCard(card.id).card.pendingDiscussion, undefined)
+  } finally {
+    await rm(projectPath, { recursive: true, force: true })
+  }
+}
+await checkArchiveBeforeFork()
 
 function snapshotSource(initial) {
   let snapshot = initial

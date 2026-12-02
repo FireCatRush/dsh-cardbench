@@ -67,8 +67,7 @@ async function dispatch(board, request) {
     case 'restoreThread':
       return json(200, { ok: true, thread: await board.setThreadArchived(payload.id, ifRev, verb === 'archiveThread') })
     case 'restoreNativeSession':
-      await board.restoreNativeSession(payload.id, ifRev)
-      return json(200, { ok: true })
+      return json(200, { ok: true, thread: await board.restoreNativeSession(payload.id, ifRev) })
     case 'renameThread':
       return json(200, { ok: true, thread: await board.renameThread(payload.id, ifRev, payload.title) })
     default:

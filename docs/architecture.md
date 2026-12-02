@@ -27,7 +27,7 @@ flowchart LR
 | 卡片怎样读写？ | [客户端控制器](../src/client/controller.js) · [传输层](../src/client/transport.js) · [路由](../src/host/routes.js) · [board](../src/host/board.js) | 视图提交意图，Host 校验修订号。会话启动、节点和整卡归档等操作按卡排队。 |
 | 节点怎样关联会话？ | [树关系](../src/host/tree.js) · [会话编排](../src/host/discussions.js) · [分配和投递](../src/host/session-start.js) | 新增子节点时先保存草稿。首次开聊使用本卡工作区，从最近的已绑定祖先节点分叉。没有已绑定的祖先时创建新会话。 |
 | 外部数据怎样出现在白板？ | [Host 数据块](../src/host/blocks.js) · [客户端渲染器](../src/client/content.js) · [接入指南](integrations.md) | 生产者按固定块 ID 插入或替换快照。详情按类型与版本选渲染器，未知类型可查看原始数据。 |
-| 会话归档后谁负责恢复？ | [归档归属](../src/host/archive.js) · [原生归档订阅](../src/client/entry.js) | DSH 保存原生会话的归档状态。Cardbench 记录哪些归档由整卡或节点触发，以便恢复时保留先前单独归档的会话。 |
+| 会话归档后谁负责恢复？ | [归档归属](../src/host/archive.js) · [节点状态](../src/shared/thread-status.js) | DSH 保存原生归档状态。Host 将本次调用与 DSH 实际写入后发出的事件关联，收到匹配事件后才记录整卡或节点的归属。缺少回执时保留原生归档，用户可以在节点上显式恢复会话。 |
 
 ## 白板上的分组、位置和关联
 
@@ -69,7 +69,7 @@ sequenceDiagram
 | 数据 | 归属与位置 |
 | --- | --- |
 | 卡片正文、附加数据块、归档归属、开聊恢复进度 | Cardbench 的 `cards` 表，位于 `$DSH_HOME/storages/cardbench/`。 |
-| 节点之间的父子关系、草稿、原生会话绑定 | 同一存储域的 `threads` 表。子节点通过 `parentThreadId` 连到逻辑父节点，通过 `sessionId` 指向自己的原生会话。 |
+| 节点之间的父子关系、草稿、原生会话绑定、节点归档进度 | 同一存储域的 `threads` 表。`parentThreadId` 和 `sessionId` 分别指向逻辑父节点和原生会话。绑定节点的 `pendingAction` 在原生操作前持久化，完成本地状态更新时清除。旧行中仅有 `nativeArchivedAt` 时也能继续或撤销归档。 |
 | 项目文件 | 默认在首次开聊时创建 `$DSH_HOME/cardbench/projects/<卡片ID>/`。同卡的多个分支共享该目录。DSH 负责工作区登记。 |
 | 消息和原生会话事件 | DSH 管理 `$DSH_HOME/sessions/`。白板通过宿主读取最近一轮问答。[历史读取](../src/host/turn-history.js) |
 | 网格或并排、卡片顺序、分隔条宽度 | 当前浏览器的 `localStorage`。标签页内的导航、节点选择及详情开聊重试信息使用 `sessionStorage`。 |

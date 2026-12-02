@@ -2,6 +2,10 @@ import { ERRORS } from '../shared/protocol.js'
 import { BoardError } from './errors.js'
 import { recoveryRequired, saveDiscussion } from './discussion-journal.js'
 
+export function isSessionArchived(ctx, sessionId) {
+  return Boolean(sessionId && ctx.get?.('workspaceRegistry')?.archivedSessionIds?.includes(sessionId))
+}
+
 /** Update the native title when its optional service is available. */
 export async function renameNativeSession(ctx, sessionId, title) {
   try {
@@ -126,6 +130,12 @@ export async function advanceDiscussion(ctx, cards, threads, card, action) {
   const sessions = ctx.get('sessionController')
   if (action !== 'dismiss' && !sessions) throw recoveryRequired(card, 'The DSH session service is unavailable.')
   if (start.phase === 'allocating') {
+    if (action === 'start' && start.mode === 'fork' && isSessionArchived(ctx, start.parentSessionId)) {
+      // The source can be archived while the workspace and the start journal are being saved.
+      // No native allocation has been requested, so this reservation can be cleared.
+      const cleared = await saveDiscussion(cards, card.id, null)
+      throw new BoardError(400, ERRORS.invalid, { card: cleared, message: 'Restore the archived session before starting a discussion.' })
+    }
     const identity = action === 'start' ? await allocateSession(sessions, cards, card, start)
       : await findAllocatedSession(sessions, start)
     if (!identity) {

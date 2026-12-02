@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { pendingThreadAction } from '../shared/thread-status.js'
 import { coordinate, endpoint, requireId } from './records.js'
 import { BoardError, invalid } from './errors.js'
 import { writableCard } from './tree.js'
@@ -25,7 +26,7 @@ export function createCanvas(domain, cards, threads, withLock) {
     writableCard(cards, cardId)
     const node = threads.get(nodeId)
     if (!node && nodeId === cardId) return
-    if (!node || node.cardId !== cardId || node.archivedAt) invalid('choose an active node on its own card')
+    if (!node || node.cardId !== cardId || node.archivedAt || pendingThreadAction(node)) invalid('choose an active node on its own card')
   }
 
   function changeEdge(input, deleted) {
