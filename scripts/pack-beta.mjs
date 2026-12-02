@@ -23,7 +23,8 @@ try {
 
   const manifestPath = join(tree, 'package.json')
   const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'))
-  manifest.version += `.${timestamp}.g${commit.slice(0, 12)}`
+  const [baseVersion] = manifest.version.split('-')
+  manifest.version = `${baseVersion}-beta.${timestamp}.g${commit.slice(0, 12)}`
   writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n')
 
   const packed = execFileSync(process.execPath, [

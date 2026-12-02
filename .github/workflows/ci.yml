@@ -21,7 +21,12 @@ jobs:
       - run: npm run check
       - name: Load the packed plugin without development dependencies
         run: |
-          npm run pack:beta
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            mkdir -p dist
+            npm pack --ignore-scripts --pack-destination dist
+          else
+            npm run pack:beta
+          fi
           mkdir "$RUNNER_TEMP/cardbench"
           tar -xzf dist/dsh-cardbench-*.tgz -C "$RUNNER_TEMP/cardbench"
           cd "$RUNNER_TEMP/cardbench/package"
@@ -31,8 +36,12 @@ jobs:
           import { apply } from 'dsh-cardbench'
 
           const { version } = JSON.parse(readFileSync('package.json', 'utf8'))
-          assert.match(version, /^0\.0\.1-beta\.\d{14}\.g[0-9a-f]{12}$/)
-          assert.equal(version.split('.').at(-1), 'g' + process.env.GITHUB_SHA.slice(0, 12))
+          if (process.env.GITHUB_REF.startsWith('refs/tags/v')) {
+            assert.equal('v' + version, process.env.GITHUB_REF_NAME)
+          } else {
+            assert.match(version, /^\d+\.\d+\.\d+-beta\.\d{14}\.g[0-9a-f]{12}$/)
+            assert.equal(version.split('.').at(-1), 'g' + process.env.GITHUB_SHA.slice(0, 12))
+          }
           assert.equal(typeof apply, 'function')
           for (const entry of ['client', 'locale/en.json', 'locale/zh.json', 'icon']) {
             accessSync(new URL(import.meta.resolve('dsh-cardbench/' + entry)))
