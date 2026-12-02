@@ -29,8 +29,19 @@ export function nodeDeletion(ctx, domain, lock) {
   function guardNode(id) {
     if (retired?.get(retiredNodeKey(id))) invalid('this node ID has been permanently deleted')
   }
-  function guardOperation(id) {
-    if (id && retired?.get(retiredOperationKey(id))) invalid('the discussion created by this operation was permanently deleted')
+  function guardOperation(cardId, operationId) {
+    if (typeof operationId !== 'string') return
+    if (!retired?.get(retiredOperationKey(cardId, operationId))) {
+      // Older receipts lack the owning card. Only an existing operation on this
+      // card can safely proceed when an unscoped receipt matches.
+      if (!retired?.get(deletionHash(['discussion', operationId]))) return
+      const card = domain.table('cards').get(cardId)
+      if (card?.pendingDiscussion?.operationId === operationId || card?.dismissedDiscussionIds?.includes(operationId)) return
+      for (const [, thread] of domain.table('threads').entries()) {
+        if (thread.cardId === cardId && thread.operationId === operationId) return
+      }
+    }
+    invalid('the discussion created by this operation was permanently deleted')
   }
   async function prepare(target) {
     const active = pending()
@@ -91,7 +102,9 @@ export function nodeDeletion(ctx, domain, lock) {
     if (typeof input.token !== 'string' || !/^[0-9a-f]{64}$/.test(input.token)) invalid('a deletion preview token is required')
     return lock(target.cardId, async () => {
       const receipt = deletionHash(['receipt', target.cardId, target.nodeId, target.mode, input.token])
-      if (!jobs.get(target.cardId) && retired.get(receipt)?.token === input.token) {
+      // This receipt is written before local removal completes. A different
+      // active token means that the earlier job has already left its journal.
+      if (jobs.get(target.cardId)?.view.token !== input.token && retired.get(receipt)?.token === input.token) {
         return { ...target, deletedCard: target.cardId === target.nodeId, deletedNodeIds: [], promotedCardIds: [], alreadyDeleted: true }
       }
       const job = await lock('!delete', async () => {

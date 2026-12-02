@@ -217,7 +217,7 @@ export function createBoard(ctx, domain) {
     discuss(input) {
       const id = requireId(input?.cardId, 'cardId is missing or malformed')
       return withLock(id, () => {
-        deletion.guardOperation(input.operationId)
+        deletion.guardOperation(id, input.operationId)
         return startDiscussion(ctx, cards, threads, id, input)
       })
     },

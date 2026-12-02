@@ -122,6 +122,68 @@ async function checkV3DeletionJournal(phase) {
   assert.equal(edges.get(edgeIdentity(newEnd,external).id).deleted, false)
 }
 
+async function checkDeletionReceipts() {
+  const data = fixture()
+  let board = data.open()
+  const owner = await board.createCard({ title: 'Owner' }, 'human')
+  const sibling = await board.createCard({ title: 'Independent owner' }, 'human')
+  const operationId = 'import-001'
+  const threads = data.table('threads')
+  for (const [card, id] of [[owner, 'old-node'], [sibling, 'surviving-node']]) {
+    await board.createNode({ id: card.id, nodeId: id, title: id })
+    threads.update(id, row => ({ ...row, sessionId: 'session-' + id, operationId }))
+  }
+  const retrySibling = () => board.discuss({ cardId: sibling.id, nodeId: 'surviving-node', operationId, message: 'retry' })
+  const first = await board.planNodeDeletion({ cardId: owner.id, nodeId: 'old-node', mode: 'subtree' })
+  await board.deleteNode(first)
+  board = await data.reopen()
+  assert.equal((await retrySibling()).sessionId, 'session-surviving-node')
+  await assert.rejects(board.discuss({ cardId: owner.id, operationId, message: 'late retry' }), { code: 'invalid_payload' })
+  const independent = await board.createCard({ title: 'New independent operation' }, 'human')
+  const project = await mkdtemp(join(tmpdir(), 'cardbench-operation-scope-'))
+  try {
+    data.table('cards').update(independent.id, row => ({ ...row, projectPath: project }))
+    data.services.workspaceController = { create: () => ({ created: false, workspace: { workspaceId: 'w' } }) }
+    data.services.sessionController = { create: ({ sessionId }) => ({ sessionId }), prompt() {} }
+    data.services.sessions = { get: id => ({ id }), flush: () => true }
+    const result = await board.discuss({ cardId: independent.id, operationId, message: 'Start here for the first time' })
+    assert.ok(result.sessionId)
+    assert.equal(result.thread.operationId, operationId)
+  } finally {
+    assert.equal(dirname(resolve(project)), resolve(tmpdir()))
+    await rm(project, { recursive: true, force: true })
+  }
+
+  const second = await board.createNode({ id: owner.id, nodeId: 'later-node', title: 'Another deletion' })
+  const later = await board.planNodeDeletion({ cardId: owner.id, nodeId: second.id, mode: 'node' })
+  data.state.fail = 'threads'
+  await assert.rejects(board.deleteNode(later), { code: 'node_delete_pending' })
+  board = await data.reopen()
+  assert.equal((await board.deleteNode(first)).alreadyDeleted, true)
+  assert.equal(board.snapshot().deletions[0].token, later.token)
+  assert.ok(threads.get(second.id))
+  await board.deleteNode(later)
+  assert.equal(threads.get(second.id), undefined)
+
+  // V3 and early v4 store only the digest of an operation ID. An existing
+  // binding or intent on another card has enough provenance to keep working.
+  data.table('retired').put(v3Hash(['discussion', operationId]), { token: first.token })
+  const pending = await board.createCard({ title: 'Interrupted independent start' }, 'human')
+  data.table('cards').update(pending.id, row => ({ ...row, pendingDiscussion: {
+    operationId, nodeId: 'recover-me', kind: 'discussion', phase: 'allocating', mode: 'fork',
+    parentSessionId: 'parent-session', workspaceId: 'workspace', title: 'Recover', prompt: 'Saved prompt',
+    requestId: 'cardbench-00000000-0000-4000-a000-000000000001',
+  } }))
+  const unbound = await board.createCard({ title: 'No matching intent' }, 'human')
+  board = await data.reopen()
+  assert.equal((await retrySibling()).sessionId, 'session-surviving-node')
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const result = await board.discuss({ cardId: pending.id, operationId, recovery: 'dismiss' })
+    assert.equal(result.card.pendingDiscussion, undefined)
+  }
+  await assert.rejects(board.discuss({ cardId: unbound.id, operationId, message: 'orphaned retry' }), { code: 'invalid_payload' })
+}
+
 export async function checkNodeDeletion() {
   const data = fixture()
   let board = data.open()
@@ -234,7 +296,7 @@ export async function checkNodeDeletion() {
   await board.deleteNode(cascade)
   assert.equal(threads.get('other').sessionId, 'shared')
   assert.deepEqual(board.snapshot().edges, [])
-  await assert.rejects(board.discuss({ cardId: external.id, operationId: 'first-op', message: 'old request' }), { code: 'invalid_payload' })
+  await assert.rejects(board.discuss({ cardId: 'first', operationId: 'first-op', message: 'old request' }), { code: 'invalid_payload' })
   assert.ok(data.table('retired').entries().every(([key, value]) => /^[0-9a-f]{64}$/.test(key) && Object.keys(value).join() === 'token'))
 
   const bound = await board.createNode({ id: external.id, nodeId: 'busy-test', title: 'Native' })
@@ -314,4 +376,5 @@ export async function checkNodeDeletion() {
   assert.equal(held.threads[0].nativeArchivedAt, archived.createdAt)
   await checkV3DeletionJournal('native')
   await checkV3DeletionJournal('local')
+  await checkDeletionReceipts()
 }

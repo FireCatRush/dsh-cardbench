@@ -8,7 +8,7 @@ import { projectPathFor } from './discussions.js'
 
 export const deletionHash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex')
 export const retiredNodeKey = id => deletionHash(['node', id.toLowerCase()])
-export const retiredOperationKey = id => deletionHash(['discussion', id])
+export const retiredOperationKey = (cardId, operationId) => deletionHash(['discussion', cardId, operationId])
 const rows = table => Array.from(table.entries(), ([, row]) => row)
 const compare = (a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0
 
@@ -79,7 +79,7 @@ export async function buildDeletion(ctx, domain, { cardId, nodeId, mode }) {
   const puts = { cards: [], threads: [], edges: [] }
   const removes = { cards: [], threads: targets.filter(n => n.thread).map(n => n.id), edges: [], positions: [] }
   const retired = deletedNodeIds.map(retiredNodeKey)
-  for (const n of targets) if (n.thread?.operationId) retired.push(retiredOperationKey(n.thread.operationId))
+  for (const n of targets) if (n.thread?.operationId) retired.push(retiredOperationKey(cardId, n.thread.operationId))
   const owners = new Map()
   const projectPath = card.projectPath ?? projectPathFor(card.projectOwnerId ?? card.id)
   const positions = []
