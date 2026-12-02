@@ -146,6 +146,19 @@ function memoryDomain() {
 }
 
 // These contracts also run from a fresh checkout without a DSH profile.
+{
+  const board = createBoard({}, memoryDomain())
+  const a = await board.createCard({ title: 'One' }, 'human')
+  const b = await board.createCard({ title: 'Two' }, 'human')
+  const first = { id: a.id, nodeId: 'Trial-A', title: 'First observation' }
+  const results = await Promise.allSettled([board.createNode(first),
+    board.createNode({ id: b.id, nodeId: 'trial-a', title: 'Other observation' })])
+  assert.equal(results[0].status, 'fulfilled')
+  assert.equal(results[1].reason?.code, 'invalid_payload')
+  assert.equal((await board.createNode(first)).id, first.nodeId)
+  await assert.rejects(board.createNode({ ...first, nodeId: b.id.toUpperCase() }), { code: 'invalid_payload' })
+}
+
 async function checkProducerContract() {
   const board = createBoard({}, memoryDomain())
   const { id, rev } = await board.createCard({ title: 'Legacy card', body: 'Old text', kind: 'reference' }, 'human')

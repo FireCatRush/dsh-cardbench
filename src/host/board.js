@@ -161,7 +161,7 @@ export function createBoard(ctx, domain) {
       const nodeId = requireId(input?.nodeId, 'nodeId is missing or malformed')
       // Card operations share their lock; independently guard a client-issued
       // id against concurrent attempts to attach it to two different cards.
-      return withLock(cardId, () => withLock('node:' + nodeId, () => addIdea(cards, threads, cardId, nodeId, input)))
+      return withLock(cardId, () => withLock('node:' + nodeId.toLowerCase(), () => addIdea(cards, threads, cardId, nodeId, input)))
     },
 
     /** Start a native session or fork sourceThreadId, keeping it associated with cardId. */

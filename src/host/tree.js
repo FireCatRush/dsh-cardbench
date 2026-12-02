@@ -59,6 +59,14 @@ export async function addIdea(cards, threads, cardId, nodeId, input) {
     invalid('node ID already in use')
   }
   requireNewId(nodeId, 'nodeId')
+  // The JSON backend uses one filename per key. Preserve exact legacy IDs
+  // for reads and retries, but reserve every new spelling across both tables.
+  const folded = nodeId.toLowerCase()
+  for (const table of [cards, threads]) {
+    for (const [key] of table.entries()) {
+      if (key.toLowerCase() === folded) invalid('node ID already in use with different casing')
+    }
+  }
   const parents = nodeLineage(threads, card, parentId)
   if (parents[0].archivedAt) invalid('restore the archived parent before adding a node')
   const node = {
