@@ -2,9 +2,7 @@ import { KINDS } from '../shared/protocol.js'
 import { publicBoardResult } from './discussion-journal.js'
 import { BoardError } from './errors.js'
 
-// A raw ToolDefinition (no `defineTool` import) because a linked bundle must
-// stay dependency-free (P13). `parameters` is the supported JSON Schema subset
-// that the registry validates before exposing the tool to a model.
+// DSH validates this JSON Schema when it registers the tool.
 
 const TOOL_PARAMETERS = {
   type: 'object',

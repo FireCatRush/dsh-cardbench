@@ -2,8 +2,7 @@
 node_modules/
 .pnpm-store/
 
-# Local development workspace: docs, research, verification scripts, isolated DSH_HOME.
-# Not committed while the project is still validating its MVP.
+# Local research, verification scripts, and isolated DSH profiles
 .dev_content/
 
 # Logs and temporary files

@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Cardbench whiteboard",
-    "description": "Organize notes, add child nodes, and start or resume a discussion from any node."
+    "description": "Group and arrange cards, break tasks into child nodes, connect them with directed or undirected links, and resume discussions from each node."
   }
 }

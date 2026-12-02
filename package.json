@@ -1,9 +1,14 @@
 {
   "name": "dsh-cardbench",
-  "version": "0.0.1",
+  "version": "0.0.2",
   "private": true,
   "type": "module",
-  "description": "Cardbench - a whiteboard of sticky notes for DeepSeek Harness.",
+  "description": "A DeepSeek Harness whiteboard for grouping cards, linking nodes, and continuing discussions from each node.",
+  "homepage": "https://github.com/FireCatRush/dsh-cardbench#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/FireCatRush/dsh-cardbench.git"
+  },
   "license": "UNLICENSED",
   "exports": {
     ".": "./src/host/index.js",

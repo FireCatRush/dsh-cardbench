@@ -34,7 +34,6 @@ import { checkSessionDeletion } from './check-session-delete.mjs'
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 
 // Directories that are generated, local-only, or vendored third-party source.
-// `.dev_content/` is the local-only development workspace (not committed yet).
 const SKIP_DIRS = new Set(['.git', '.dev_content', 'node_modules', '.pnpm-store', '__pycache__', 'coverage', 'dist', 'build', 'dsh-src'])
 
 const SYNTAX_EXTS = new Set(['.js', '.mjs', '.cjs'])

@@ -1,5 +1,5 @@
 /**
- * Two-half protocol constants for the v0 whiteboard.
+ * Protocol shared by the Cardbench Host and client.
  *
  * The Host imports these constants directly. The client build inlines the
  * parts used by the board so the DSH browser loader only needs React.
@@ -47,7 +47,7 @@ export const DOMAIN = {
 /** Discussion records, idea nodes with optional sessions, and the card's own root session. */
 export const THREAD_KINDS = ['discussion', 'idea', 'root']
 
-/** HTTP paths; `connection.fetch.register` requires the full `/api/` prefix (P04). */
+/** DSH registers these routes with their full /api/ prefix. */
 export const ROUTES = {
   cards: '/api/cardbench/cards',
   dispatch: '/api/cardbench/dispatch',

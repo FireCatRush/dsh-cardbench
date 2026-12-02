@@ -1,10 +1,12 @@
 # 节点动作与资源生命周期
 
-Cardbench 以卡为单位协调大多数写入。卡片 A 正在归档时，用户仍可阅读 A、编辑 B、贴新卡，或连接 B 与 C。要从 B 连接到 A，则要等 A 的归档结束。本页描述开发快照中的并发与恢复行为，供接入方设计操作入口和状态反馈。[HTTP 接口与版本范围](integrations.md)
+Cardbench 0.0.2 按卡协调写入。归档卡片 A 时，用户仍可阅读 A、编辑 B、贴新卡，也可连接 B 与 C。从 B 连到 A 的操作会占用 A 和 B 两张卡，要等 A 完成归档并恢复为可写状态。[HTTP 接口与快照](integrations.md)
 
 ## 节点身份与关联
 
-每张卡本身就是一棵树的根，根的 `nodeId` 等于 `card.id`。根在建立讨论前通常没有独立的 `Thread` 记录。子节点使用 `thread.id`，以 `cardId` 标记所属卡。`parentThreadId` 表达大纲层级，`sessionId` 绑定原生讨论。两个节点之间还可建立有向边，同一对节点可以各自指向对方。
+每张卡本身就是一棵树的根，根的 `nodeId` 等于 `card.id`。根在建立讨论前通常没有独立的 `Thread` 记录。子节点使用 `thread.id`，以 `cardId` 标记所属卡。`parentThreadId` 表达大纲层级，`sessionId` 绑定原生讨论。
+
+根和子节点都可作为关联端点。两个端点间可有一条无向记录，或分别向对方建立有向记录。两条相反的有向记录画成双箭头，解除其中一个方向只改变对应记录的修订。无向关联从任一端操作都使用同一记录和修订号。
 
 ```mermaid
 classDiagram
@@ -27,8 +29,9 @@ classDiagram
         cardId
         nodeId
     }
-    class DirectedEdge {
+    class Edge {
         id
+        directed
         deleted
         rev
     }
@@ -42,8 +45,8 @@ classDiagram
         nodeId
     }
     Card "1" *-- "0..*" Thread : contains
-    DirectedEdge --> "1" Endpoint : a / source
-    DirectedEdge --> "1" Endpoint : b / target
+    Edge --> "1" Endpoint : a
+    Edge --> "1" Endpoint : b
     LocalOperation --> "1..*" ResourceKey : reserves
     HostArchiveActivity --> "1" Card : queues on
 ```
@@ -55,7 +58,7 @@ classDiagram
 | 阅读、搜索、筛选、切页 | 无写入占用 | 正在操作的卡仍可查看。 |
 | 贴卡、管理分组 | 贴卡框或分组目录 | 两个入口各自处理重复提交，均可与既有卡的归档并行。 |
 | 改名、保存正文、移动、开聊、处理节点或删除 | 目标所属卡 | 同卡写入由 Host 排队。同一棵树的不同子节点也共用这条队列。 |
-| 建立、解除或撤销有向边 | 起点卡与终点卡 | Host 按卡 ID 的固定顺序取锁。同卡两端只占用一张卡。 |
+| 建立关联、解除关联或撤销解除 | 两个端点所属的卡 | Host 按卡 ID 的固定顺序取锁，在锁内校验类型冲突。同卡两端只占用一张卡。 |
 | 核对归档或恢复结果 | 目标所属卡的核对入口 | 发起只读查询，同一面板在核对结束前只发出一次查询。 |
 
 面板用本地记录避免用户重复发起冲突操作。其他窗口和插件仍可直接请求 Host，因此更新时应使用目标记录的修订号。例如，移动卡片检查 `position.rev`，修改正文检查 `card.rev`。永久删除使用预览返回的确认令牌。[修订号与删除接口](integrations.md)
@@ -103,7 +106,7 @@ sequenceDiagram
     end
 ```
 
-开发快照中的面板最多等待写回执 15 秒。超时或收到不完整回执时，再发一次最多等待 6.5 秒的只读请求。用户点「再次核对」会重新读取。单独恢复原生会话时，即使写入返回 200，也要核对同一 `nodeId` 和 `sessionId` 的 `nativeArchiveStatus.archived` 已为 `false`。[原生状态查询](integrations.md)
+面板最多等待归档或恢复写回执 15 秒。超时或收到不完整回执时，再发一次最多等待 6.5 秒的只读请求。用户点「再次核对」会重新读取。单独恢复原生会话时，即使写入返回 200，也要核对同一 `nodeId` 和 `sessionId` 的 `nativeArchiveStatus.archived` 已为 `false`。[原生状态查询](integrations.md)
 
 ```mermaid
 stateDiagram-v2

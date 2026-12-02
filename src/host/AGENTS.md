@@ -6,6 +6,7 @@
 
 - [records.js](records.js) 处理卡片和讨论的持久化格式。[blocks.js](blocks.js) 处理数据块格式、容量和修订号。复用已有校验和错误类型，用旧卡、重复插入和过期修订号验证写入。
 - [discussion-journal.js](discussion-journal.js) 区分内部恢复记录与公开响应。向客户端和 Agent 只返回恢复操作所需的信息。
+- 修改关联存储时，同时检查无向端点交换、反向有向记录、删除标记和节点晋升。新格式接纳请求前须完成旧记录及未完成删除计划的转换，重开存储仍能沿用原确认令牌。[关联迁移](directed-edges.js) · [删除计划](node-delete-plan.js)
 
 ## 会话与归档
 
