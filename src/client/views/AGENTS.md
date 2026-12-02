@@ -1,6 +1,13 @@
 # 白板视图与交互
 
-- [page.js](page.js) 组合白板、布局切换与归档箱，[notes.js](notes.js) 渲染便签，[detail.js](detail.js) 和 [idea-tree.js](idea-tree.js) 分别承载卡片详情和节点详情。复用客户端控制器的操作，让同一张卡在不同布局里有一致的行为。
-- 用宿主主题变量 `--dsw-alias-*` 配置颜色，在亮色、暗色下检查选中态、焦点和次要文字。图标按钮需要可读名称，交互提示通过 `tr` 取中英文案。
-- 网格、并排和窄屏共享选择与讨论入口。按面板实际可用宽高测试，特别是短窗口打开详情表单后，正文和提交按钮是否仍可滚动到达。
-- 保留键盘和触摸入口。修改手柄后，用方向键移动一次、用 Esc 取消一次，并在触屏拖放结束后单点另一张卡确认能选中。卡片正文和侧列应能自然滚动。
+[page.js](page.js) 组合白板、布局切换和归档箱。[notes.js](notes.js) 渲染卡片，[detail.js](detail.js) 提供详情与编辑，[idea-tree.js](idea-tree.js) 展示节点树。网格、并排和窄屏沿用同一套选择、编辑、归档与讨论操作。
+
+## 界面和文案
+
+- 颜色使用宿主主题变量 `--dsw-alias-*`。在亮色和暗色下检查焦点、选中态与次要文字。文案通过 `tr` 读取，图标按钮提供可读名称。
+- 调整布局、层级和焦点时按需参阅仓库内的 [UI/UX Pro Max](../../../.agent/skills/ui-ux-pro-max/SKILL.md)。从根目录运行 `python .agent/skills/ui-ux-pro-max/scripts/search.py "keyboard focus" --domain ux -n 3` 可检索键盘焦点建议。[上游版本](https://github.com/nextlevelbuilder/ui-ux-pro-max-skill/tree/8dcc92c1970fa40d204dcdcce42bda9862371501/.claude/skills/ui-ux-pro-max) · [许可证](../../../.agent/skills/ui-ux-pro-max/LICENSE)
+
+## 按受影响的操作验收
+
+- 按面板实际宽高检查。窄屏和短窗口打开详情表单后，正文和提交按钮应能滚动到达。
+- 改动拖动手柄时，实测方向键排序、Esc 取消、触屏拖放后单击另一张卡。卡片正文和并排侧列应可自然滚动。

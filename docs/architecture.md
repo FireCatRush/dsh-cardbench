@@ -6,8 +6,6 @@
 
 地图从客户端源码入口和 Host 入口读取 esbuild 的静态导入记录，包括参与构建的样式。DSH 通过 Cordis 注入的服务、浏览器发出的 HTTP 请求和 UI 事件需要结合下面的运行路径阅读。[esbuild 构建元数据](https://esbuild.github.io/api/#metafile)
 
-如果以后要在 PR 中强制执行分层，可以用 dependency-cruiser 把“shared 不能导入 client 或 host”等约束写成规则，让违规导入直接定位到文件。逐行检查可交给 SonarQube for IDE；并发编辑、归档归属和开聊重试仍需要按实际操作复验。[dependency-cruiser](https://github.com/sverweij/dependency-cruiser) · [SonarQube for IDE](https://docs.sonarsource.com/sonarqube-for-intellij/using/investigating-issues)
-
 ## 代码从哪里读
 
 ```mermaid
@@ -44,7 +42,7 @@ sequenceDiagram
     U->>V: 点击活动节点
     alt 已绑定活动会话，点继续讨论
         V->>D: uiWorkspace.openSession(sessionId)
-    else 未绑定，输入首句并点开始讨论
+    else 未绑定，点开始讨论，输入首句并发送
         V->>H: POST /api/cardbench/discuss
         H->>B: 读取卡片与祖先节点
         H->>D: 登记或复用本卡工作区
@@ -80,7 +78,7 @@ sequenceDiagram
 | 优先级 | 怎样触发，实际结果 | 建议与验收条件 |
 | --- | --- | --- |
 | P2 · 开聊回执 | 会话已绑定，首句被 DSH 拒收，第一次错误回执又丢失。同一 `operationId` 重试时返回已有会话 ID，日志却仍处于 `rejected`。客户端据成功响应清除草稿。[请求重放](../src/host/discussions.js) · [投递阶段](../src/host/session-start.js) | 重放时先判断同一个操作是否还有未完成日志。保留显式恢复入口，验证原会话 ID 不变且首句最终只被接纳一次。 |
-| P2 · 长笔记 | 粘贴 201 个 ASCII 字符的标题和 4003 个字符的正文，提交时分别截到 200 和 4000。成功后清空草稿，末尾内容消失。[文本提交](../src/client/controller.js) · [协议上限](../src/shared/protocol.js) | 在提交前指出超限的字段，保留全文供用户缩短。新建和编辑都应验证边界以及含 emoji 的输入。 |
+| P2 · 快速贴卡 | 白板底部的快速输入框接受超长内容。粘贴 201 个 ASCII 字符的标题和 4003 个字符的正文，提交时分别截到 200 和 4000，成功后清空草稿。详情页的独立编辑框已限制输入长度。[快速贴卡](../src/client/controller.js) · [详情编辑](../src/client/views/detail.js) · [协议上限](../src/shared/protocol.js) | 在快速贴卡提交前指出超限的字段，保留全文供用户缩短。验证标题、正文以及含 emoji 的边界输入。 |
 | P2 · 归档可写 | UI 将归档卡显示为只读，数据块写入也检查归档状态；HTTP 或 Agent 更新正文时只要带上最新修订号，Host 仍接受修改。[卡片写入](../src/host/board.js) · [数据块写入](../src/host/blocks.js) | 在 Host 的正文更新回调中统一应用可写条件。验证已归档及归档进行中的卡片，失败时保留原文和修订号。 |
 
 **接入实时曲线前要看刷新粒度。** 通过实际的卡片读路由运行内存实验，100 张卡各放 2048 个数值。数据未变时带 ETag 返回 304；替换一张卡的一个读数后，下次读取返回全部 100 张卡，未压缩 JSON 响应为 970165 字节。这测量的是响应体积。桌面渲染耗时和网络传输耗时需要另行测量。接入高频数据时可先给可见卡片单独刷新数据块，保留整板读取作为首次加载和恢复路径。[路由与 ETag](../src/host/routes.js) · [快照](../src/host/board.js) · [客户端刷新](../src/client/board-refresh.js)

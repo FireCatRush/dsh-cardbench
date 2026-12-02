@@ -1,36 +1,39 @@
 # 在 Cardbench 仓库工作
 
-先读 [README](README.md) 了解用户怎样在 DSH 里贴卡、添加子节点和继续讨论，然后运行 `git status` 看当前分支及已有改动。
+先读 [README](README.md) 了解贴卡、添加节点和继续讨论的流程，再用 `git status` 确认分支与已有改动。README 面向用户，数据接入示例放在[集成指南](docs/integrations.md)。
 
-## 按改动范围阅读
+## 按目录阅读
 
-本文件适用于整个仓库。进入子目录后，沿目标文件的路径逐层阅读 `AGENTS.md`。例如，改节点树界面要读源码规则、客户端规则，再读视图规则。
+修改源码时，从 [src/AGENTS.md](src/AGENTS.md) 开始，沿目标目录逐层阅读。
 
-| 位置 | 何时读 |
+| 改动范围 | 对应指引 |
 | --- | --- |
-| [src](src/AGENTS.md) | 改产品源码、共享协议、翻译、图标或插件清单 |
-| [src/host](src/host/AGENTS.md) | 改卡片存储、数据接入、会话绑定、归档或卸载逻辑 |
-| [src/client](src/client/AGENTS.md) | 改客户端装配、状态、刷新、拖动或渲染性能 |
-| [src/client/views](src/client/views/AGENTS.md) | 改页面、卡片、节点树、表单或键盘交互 |
+| 插件清单、资源、共享协议 | [src](src/AGENTS.md) |
+| 存储、数据块、会话和归档 | [src/host](src/host/AGENTS.md) |
+| 客户端装配、状态、刷新和拖动性能 | [src/client](src/client/AGENTS.md) |
+| 页面布局、表单和键盘交互 | [src/client/views](src/client/views/AGENTS.md) |
 
-仓库根目录可以直接安装为 DSH 插件。产品代码放在 `src/`，仓库自检放在 `scripts/`。README 面向用户，接口细节随对应的集成文档维护。文本文件统一使用 UTF-8 无 BOM。
+跨层改动可参考[架构地图](docs/architecture.md)。运行 `npm run architecture` 可生成当前源码的依赖图。
 
-跨层评审先看[架构地图](docs/architecture.md)。运行 `npm run architecture` 可以浏览当前源码的模块依赖，再沿文档中的开聊和存储路径核对宿主行为。
+## 开发与验收
 
-## 开发和验证
+- 从最新的 `main` 建主题分支。使用 Node.js 22 或更高版本，首次运行 `npm ci`。
+- 改动客户端源码后运行 `npm run build`，将生成的 `src/client/client.js` 一并提交。文本文件使用 UTF-8 无 BOM。
+- 提交前运行 `npm run check`。涉及交付文件时用 `npm pack --dry-run --json` 检查包内容。
+- 在 DSH 中验收时使用独立的 `DSH_HOME` 和测试 profile，实际操作受影响的流程。开发时可在该实例的插件页填入仓库绝对路径，链接当前工作区。测试数据留在对应实例中。
 
-1. 从最新的 `main` 建主题分支，如 `feat/idea-tree` 或 `fix/session-archive`。一次完成一个能单独验证的改动。
-2. 使用 Node.js 22 或更高版本。首次构建运行 `npm ci`。客户端输入文件有改动时，运行 `npm run build` 并把生成的单文件一并提交。
-3. 提交前运行 `npm run check`。它检查编码、语法、JSON、文档链接，以及数据块、归档和会话导航的契约。涉及打包时运行 `npm pack --dry-run --json` 核对清单。
-4. 验收宿主行为用独立的 `DSH_HOME` 和测试 profile。在隔离实例验证 UI 时实际操作受影响的流程。实验数据只随对应的实例使用，保留日常桌面 profile 和已有测试数据。
-5. 用 `<type>: <summary>` 提交已验证的小步。合回前确认工作区干净。源码清单与锁文件使用相同的基础版本，日常功能和修复沿用该版本。交付开发快照时运行 `npm run pack:beta`，包版本带有 `-beta`、HEAD 的提交时间（UTC）和短哈希。用户决定发布正式版时，使用 `npm pack` 生成安装包，并给同一提交打 `v<版本>` 标签。
-6. 推送后核对远端 `main`，已合入且没有开放 PR 的主题分支可以清理。交接时附上验证命令和结果，标明未验证的部分。
+## 提交与发布
 
-## 有本地开发资料时
+用 `<type>: <summary>` 提交可独立验证的改动，合回前确认工作区干净。`package.json` 和锁文件使用相同的基础版本，日常开发沿用该版本。
 
-`.dev_content/` 保存本机研究、测试脚本、日志和隔离数据，整目录由 Git 忽略。新克隆可直接使用上面的仓库命令。已有本地资料的工作区沿用以下交接方式。
+- **开发快照**　运行 `npm run pack:beta`。包版本带有 `-beta`、HEAD 提交时间（UTC）和短哈希。
+- **正式版**　用户决定发布里程碑后，从已验证的提交运行 `npm pack`，将 `v<版本>` 标签指向同一提交。发布后核对远端 `main`、标签和安装包。
+- **交接**　记录验证命令、结果及尚未验证的部分。可以清理已合入且没有开放 PR 的主题分支。
 
-- 开工先读 `.dev_content/README.md`、`docs/04-log.md` 最新一条、`docs/05-pitfalls.md` 各条记录。此处的 `docs/` 与 `research/` 均相对于 `.dev_content/`。
-- 需求调整先记入 `docs/02-requirements.md`。架构改变时在 `docs/03-plan.md` 的 ADR 写清原方案、变更原因和证据。DSH API 的实测结论在 `research/`。
-- 按改动选择索引里的客户端契约或隔离端到端脚本。完成后在 `docs/04-log.md` 顶部记录日期、改动、结论、证据与下一步。
-- 新问题在 `docs/05-pitfalls.md` 按场景、现象、排查过程、根因、结果、规则六段记录。结果选「解决」「妥协」或「废弃」，说明代价。
+## 本地开发记录
+
+如果工作区有 Git 忽略的 `.dev_content/`，先读其中的 `README.md`、`docs/04-log.md` 最新记录和 `docs/05-pitfalls.md`。下列路径均相对于该目录。
+
+需求调整记入 `docs/02-requirements.md`，架构决策及依据记入 `docs/03-plan.md` 的 ADR，DSH API 实测结论放在 `research/`。按本地 README 的索引选择契约或隔离端到端测试。
+
+完成后在 `docs/04-log.md` 顶部记录日期、改动、结论、证据和下一步。新问题在 `docs/05-pitfalls.md` 按场景、现象、排查、根因、结果和规则记录，结果注明「解决」「妥协」或「废弃」及相应代价。
