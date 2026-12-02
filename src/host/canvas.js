@@ -3,15 +3,10 @@ import { pendingThreadAction } from '../shared/thread-status.js'
 import { coordinate, endpoint, requireId } from './records.js'
 import { BoardError, invalid } from './errors.js'
 import { writableCard } from './tree.js'
+import { edgeIdentity } from './directed-edges.js'
 
 function digest(value) {
   return createHash('sha256').update(value).digest('hex')
-}
-
-export function edgeIdentity(a, b) {
-  const keys = [a, b].map(p => JSON.stringify([p.cardId, p.nodeId]))
-  const ordered = keys[0] < keys[1] ? [a, b] : [b, a]
-  return { id: digest(JSON.stringify(keys.sort())), a: ordered[0], b: ordered[1] }
 }
 
 function checkBaseRevision(current, expected, field) {

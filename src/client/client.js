@@ -906,7 +906,7 @@
     }
     async function changeEdge(verb, a, b, expectedRev) {
       const same = (p, q) => p.cardId === q.cardId && p.nodeId === q.nodeId;
-      const prior = state.edges.find((edge) => same(edge.a, a) && same(edge.b, b) || same(edge.b, a) && same(edge.a, b));
+      const prior = state.edges.find((edge) => same(edge.a, a) && same(edge.b, b));
       function accept(edge) {
         if (!edge || state.edges.some((row) => row.id === edge.id && row.rev >= edge.rev)) return;
         set({ edges: [...state.edges.filter((row) => row.id !== edge.id), edge] });
@@ -2963,6 +2963,25 @@
   var endpointKey = ({ cardId, nodeId }) => cardId + "/" + nodeId;
   var rowHeight = 44;
   var headerHeight = 48;
+  function markSameNames(siblings, labels2) {
+    if (siblings.length < 2) return;
+    const byTitle = /* @__PURE__ */ new Map();
+    for (const node of siblings) {
+      if (!byTitle.has(node.title)) byTitle.set(node.title, []);
+      byTitle.get(node.title).push(node);
+    }
+    for (const [title, peers] of byTitle) {
+      if (peers.length < 2) continue;
+      const longest = peers.reduce((max, peer) => Math.max(max, peer.id.length), 0);
+      let width = 4;
+      while (width < longest && new Set(peers.map((peer) => peer.id.slice(-width))).size < peers.length) width++;
+      for (const peer of peers) {
+        let label = "[#" + peer.id.slice(-width) + "] " + title;
+        while (byTitle.has(label)) label = "#" + label;
+        labels2.set(peer, label);
+      }
+    }
+  }
   function buildNetwork(cards, threads, edges, folded) {
     const byCard = /* @__PURE__ */ new Map();
     for (const thread of threads) {
@@ -2971,6 +2990,8 @@
     }
     const nodes = /* @__PURE__ */ new Map();
     const cardsInOrder = cards.filter((card) => card.status === "active" && !card.pendingAction).sort((a, b) => (a.createdAt || "").localeCompare(b.createdAt || "") || a.id.localeCompare(b.id));
+    const labels2 = /* @__PURE__ */ new Map();
+    markSameNames(cardsInOrder, labels2);
     const boxes = cardsInOrder.map((card) => {
       const { root } = buildNodeTree(card, byCard.get(card.id) || []);
       const rows = [];
@@ -2981,17 +3002,20 @@
         const archived = node !== root && Boolean(node.thread?.archivedAt) && !pending;
         const endpoint = { cardId: card.id, nodeId: node.id };
         const key = endpointKey(endpoint);
+        const title = labels2.get(node === root ? card : node) ?? node.title;
         const row = {
           key,
           endpoint,
           node,
           parent,
-          title: node.title,
+          title,
           depth: node.depth,
           index: rows.length,
           writable: !node.thread?.archivedAt && !pending,
           representative: visibleParent || key,
-          hiddenEdges: /* @__PURE__ */ new Set(),
+          hiddenIn: 0,
+          hiddenOut: 0,
+          hiddenInside: 0,
           connections: [],
           hasChildren: false
         };
@@ -3006,6 +3030,7 @@
           if (!visibleParent) rows.push(row);
           if (folded.has(key)) nextVisibleParent ||= key;
         }
+        markSameNames(node.children, labels2);
         for (let i = node.children.length - 1; i >= 0; i--) {
           stack.push({ node: node.children[i], parent: row, visibleParent: nextVisibleParent });
         }
@@ -3013,26 +3038,38 @@
       return { card, rows };
     });
     const links = [];
+    const visibleDirections = /* @__PURE__ */ new Set();
     for (const edge of edges || []) {
       if (edge.deleted) continue;
       const a = nodes.get(endpointKey(edge.a)), b = nodes.get(endpointKey(edge.b));
       if (!a?.writable || !b?.writable) continue;
-      const link = { edge, a, b };
-      links.push(link);
       const left = nodes.get(a.representative), right = nodes.get(b.representative);
+      const link = { edge, a, b, start: left, end: right, lane: 0 };
+      links.push(link);
       left.connections.push(link);
       if (left !== right) right.connections.push(link);
-      if (left !== a) left.hiddenEdges.add(edge.id);
-      if (right !== b) right.hiddenEdges.add(edge.id);
+      if (left === right) left.hiddenInside++;
+      else {
+        visibleDirections.add(left.key + ">" + right.key);
+        if (left !== a) left.hiddenOut++;
+        if (right !== b) right.hiddenIn++;
+      }
+    }
+    for (const link of links) {
+      if (visibleDirections.has(link.end.key + ">" + link.start.key)) {
+        link.lane = link.start.key < link.end.key ? -1 : 1;
+      }
     }
     return { nodes, boxes, links };
   }
   function nodePath2(row) {
-    return nodePath(row.node).map((node) => node.title).join(" › ");
+    const path = [];
+    for (let ancestor = row; ancestor; ancestor = ancestor.parent) path.push(ancestor.title);
+    return path.reverse().join(" › ");
   }
   function layoutNetwork(boxes, width, positions) {
     const narrow = width < 600;
-    const gutter = narrow ? 40 : 32;
+    const gutter = narrow ? 56 : 44;
     const boxWidth = Math.min(238, Math.max(120, narrow ? width - gutter - 26 : width * 0.36));
     const range = Math.max(0, width - 2 * gutter - boxWidth);
     const bottoms = [22, narrow ? 22 : 56];
@@ -3057,20 +3094,32 @@
       side: box.left ? -1 : 1
     };
   }
-  function wirePath(p, q, layout2, ordinal) {
-    if (p.x === q.x && p.y === q.y) return "";
+  function wireRoute(p, q, layout2, ordinal, lane = 0) {
+    if (p.x === q.x && p.y === q.y) return null;
+    q = { ...q, x: q.x + q.side * 8 };
     const boxes = [...layout2.boxes.values()];
     const intersects = (a, b, box) => Math.max(a.x, b.x) > box.x && Math.min(a.x, b.x) < box.x + box.width && Math.max(a.y, b.y) > box.y && Math.min(a.y, b.y) < box.y + box.height;
-    if (!layout2.narrow && p.side !== q.side && (q.x - p.x) * p.side > 24 && !boxes.some((box) => intersects(p, q, box))) {
+    const top = { x: p.x, y: Math.min(p.y, q.y) - Math.abs(lane) * 14 };
+    const bottom = { x: q.x, y: Math.max(p.y, q.y) + Math.abs(lane) * 14 };
+    if (!layout2.narrow && p.side !== q.side && (q.x - p.x) * p.side > 24 && !boxes.some((box) => intersects(top, bottom, box))) {
       const bend = Math.max(20, Math.abs(q.x - p.x) * 0.55);
-      return `M ${p.x} ${p.y} C ${p.x + p.side * bend} ${p.y}, ${q.x + q.side * bend} ${q.y}, ${q.x} ${q.y}`;
+      if (lane) {
+        const x = (p.x + q.x) / 2, y = (p.y + q.y) / 2 + lane * 14;
+        const reach = Math.min(64, bend * 0.45) * p.side;
+        return {
+          d: `M ${p.x} ${p.y} C ${p.x + reach} ${p.y}, ${x - reach} ${y}, ${x} ${y} S ${q.x - reach} ${q.y}, ${q.x} ${q.y}`,
+          arrow: { x, y, angle: p.side > 0 ? 0 : 180 }
+        };
+      }
+      return { d: `M ${p.x} ${p.y} C ${p.x + p.side * bend} ${p.y}, ${q.x + q.side * bend} ${q.y}, ${q.x} ${q.y}` };
     }
-    const gap2 = 14 + ordinal % 5 * 4;
-    const start = { x: p.x + p.side * gap2, y: p.y };
-    const end = { x: q.x + q.side * gap2, y: q.y };
+    const gap2 = layout2.narrow ? lane ? 36 + lane * 10 : 34 + ordinal % 5 : lane ? 31 + lane * 9 : 22 + ordinal % 5 * 3;
+    const rise = layout2.narrow ? 0 : lane * 8;
+    const start = { x: p.x + p.side * gap2, y: p.y + rise };
+    const end = { x: q.x + q.side * (gap2 - 8), y: q.y + rise };
     const minX = boxes.reduce((low, box) => Math.min(low, box.x), Infinity);
     const maxX = boxes.reduce((high, box) => Math.max(high, box.x + box.width), 0);
-    const rails = layout2.narrow ? [minX - gap2] : [start.x, end.x, (start.x + end.x) / 2, minX - gap2, maxX + gap2];
+    const rails = layout2.narrow ? [minX - gap2] : [start.x, end.x, (start.x + end.x) / 2 + lane * 9, minX - gap2, maxX + gap2];
     let best, score = Infinity;
     function consider(midpoints) {
       const points2 = [start, ...midpoints, end];
@@ -3085,20 +3134,32 @@
         score = cost;
       }
     }
-    for (const x of rails) consider([{ x, y: p.y }, { x, y: q.y }]);
+    for (const x of rails) consider([{ x, y: start.y }, { x, y: end.y }]);
     if (!layout2.narrow && score >= 1e5) {
       for (const box of boxes) {
         for (const y of [Math.max(4, box.y - gap2), box.y + box.height + gap2]) consider([{ x: start.x, y }, { x: end.x, y }]);
       }
     }
-    const points = [p, ...best, q].filter((pt, i, arr) => !i || pt.x !== arr[i - 1].x || pt.y !== arr[i - 1].y);
+    const points = [p, { x: start.x, y: p.y }, ...best, { x: end.x, y: q.y }, q].filter((pt, i, arr) => !i || pt.x !== arr[i - 1].x || pt.y !== arr[i - 1].y);
     let path = "M " + p.x + " " + p.y;
     for (let i = 1; i < points.length - 1; i++) {
       const a = points[i - 1], b = points[i], c = points[i + 1];
       const r = Math.min(10, Math.hypot(a.x - b.x, a.y - b.y) / 2, Math.hypot(c.x - b.x, c.y - b.y) / 2);
       path += ` L ${b.x + Math.sign(a.x - b.x) * r} ${b.y + Math.sign(a.y - b.y) * r} Q ${b.x} ${b.y} ${b.x + Math.sign(c.x - b.x) * r} ${b.y + Math.sign(c.y - b.y) * r}`;
     }
-    return path + " L " + q.x + " " + q.y;
+    let arrow;
+    if (lane) {
+      let longest = 0;
+      for (let i = 1; i < points.length - 2; i++) {
+        const a = points[i], b = points[i + 1], dx = b.x - a.x, dy = b.y - a.y;
+        const length = Math.abs(dx) + Math.abs(dy);
+        if (length > longest) {
+          longest = length;
+          arrow = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, angle: Math.atan2(dy, dx) * 180 / Math.PI };
+        }
+      }
+    }
+    return { d: path + " L " + q.x + " " + q.y, arrow };
   }
 
   // src/client/network-gestures.js
@@ -3134,7 +3195,7 @@
       suppressClick = false;
       const handle = event.target.closest("[data-port], [data-grip]");
       if (!handle || handle.disabled) return;
-      const id = handle.dataset.port || handle.dataset.grip;
+      const id = handle.dataset.grip || handlers.current.pending() || handle.dataset.port;
       drag = {
         handle,
         id,
@@ -3212,7 +3273,7 @@
   }
 
   // src/client/network.css
-  var network_default = ".cb-network { position: relative; min-width: 0; }\n.cb-network-tools, .cb-network-actions, .cb-network-link {\n  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;\n}\n.cb-network-tools { justify-content: flex-end; margin-bottom: 8px; }\n.cb-network-map {\n  position: relative; isolation: isolate; overflow: hidden; border: 1px solid var(--dsw-alias-border-l1);\n  border-radius: 14px; background: radial-gradient(var(--dsw-alias-border-l1) 1px, transparent 1px) 0 0/16px 16px, var(--cb-canvas);\n}\n.cb-network-wires { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }\n.cb-wire { fill: none; stroke: var(--cb-accent); stroke-width: 2px; stroke-linejoin: round; }\n.cb-wire[data-emphasis] { stroke-width: 3.5px; }\n.cb-wire[data-muted] { opacity: .46; }\n.cb-wire[data-proxy], .cb-wire-preview { stroke-dasharray: 5 4; }\n.cb-wire-hit { fill: none; stroke: transparent; stroke-width: 14px; pointer-events: stroke; cursor: pointer; }\n.cb-network-card {\n  position: absolute; box-sizing: border-box; border-radius: 10px;\n  background: var(--cb-surface); box-shadow: 0 0 0 1px var(--dsw-alias-border-l2), 0 2px 6px var(--dsw-alias-border-l1);\n}\n.cb-network-card:focus-within { z-index: 1; }\n.cb-net-row {\n  box-sizing: border-box; position: relative; display: flex; align-items: center; gap: 3px;\n  height: 44px; padding: 0 15px 0 calc(13px + var(--cb-depth) * 8px); border-top: 1px solid var(--dsw-alias-border-l1);\n}\n.cb-net-row:first-child { height: 48px; border: 0; border-radius: 10px 10px 0 0; background: var(--cb-tonal); box-shadow: inset 0 3px var(--cb-net-kind); }\n.cb-net-row:only-child { border-radius: 10px; }\n.cb-net-row[data-selected] { box-shadow: inset 0 -2px var(--cb-accent); }\n.cb-net-row button { background: transparent; border: 0; color: inherit; font: inherit; padding: 0; cursor: pointer; }\n.cb-net-fold, .cb-net-branch { flex: 0 0 20px; color: var(--dsw-alias-label-secondary); text-align: center; }\n.cb-net-fold, .cb-net-title { min-height: 32px; }\n.cb-net-title { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; text-align: start; }\n.cb-net-row .cb-net-title[data-grip] { font-weight: 600; cursor: grab; touch-action: none; }\n.cb-net-group { max-width: 34%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--dsw-alias-label-secondary); }\n.cb-net-count { color: var(--cb-on-tonal); white-space: nowrap; }\n.cb-net-row .cb-net-port {\n  position: absolute; right: -13px; top: 50%; transform: translateY(-50%); width: 26px; height: 40px;\n  display: grid; place-items: center; cursor: crosshair; touch-action: none;\n}\n.cb-network-card[data-left] .cb-net-port { left: -13px; right: auto; }\n.cb-net-port::after { content: ''; width: 10px; height: 10px; border: 2px solid var(--cb-accent); border-radius: 50%; background: var(--cb-surface); }\n.cb-net-port[data-wired]::after { background: var(--cb-accent); box-shadow: inset 0 0 0 2px var(--cb-surface); }\n.cb-net-port[data-existing]::after { outline: 2px dashed var(--cb-accent); outline-offset: 2px; }\n.cb-net-port[aria-pressed=true]::after, .cb-net-port:hover::after { outline: 2px solid var(--cb-accent); outline-offset: 2px; }\n.cb-network-actions { padding: 10px 0; }\n.cb-network-actions p { margin: 0 auto 0 0; overflow-wrap: anywhere; color: var(--dsw-alias-label-secondary); }\n.cb-network-links { margin-bottom: 10px; max-height: 260px; overflow: auto; }\n.cb-network-link { padding: 5px 0; border-bottom: 1px solid var(--dsw-alias-border-l1); }\n.cb-network-link .cb-link { margin: 0; text-align: start; overflow-wrap: anywhere; }\n.cb-network-link .cb-btn { margin-inline-start: auto; }\n.cb-network-menu {\n  position: absolute; z-index: 10; box-sizing: border-box; width: min(320px, calc(100% - 8px));\n  display: grid; overflow: auto; gap: 4px; padding: 10px; border: 1px solid var(--dsw-alias-border-l2); border-radius: 10px;\n  background: var(--cb-surface); box-shadow: 0 5px 16px var(--dsw-alias-border-l1);\n}\n.cb-network-menu .cb-btn { white-space: normal; text-align: start; overflow-wrap: anywhere; }\n@media (pointer: coarse) {\n  .cb-net-row .cb-net-port { width: 38px; height: 44px; right: -19px; }\n  .cb-network-card[data-left] .cb-net-port { left: -19px; right: auto; }\n  .cb-net-fold, .cb-net-title, .cb-network-menu .cb-btn { min-height: 44px; }\n}\n";
+  var network_default = ".cb-network { position: relative; min-width: 0; }\n.cb-network-tools, .cb-network-actions, .cb-network-link {\n  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;\n}\n.cb-network-tools { justify-content: space-between; margin-bottom: 8px; }\n.cb-network-tools p { flex: 1 1 180px; margin: 0; color: var(--dsw-alias-label-secondary); font-size: 13px; }\n.cb-network-map {\n  position: relative; isolation: isolate; overflow: hidden; border: 1px solid var(--dsw-alias-border-l1);\n  border-radius: 14px; background: radial-gradient(var(--dsw-alias-border-l1) 1px, transparent 1px) 0 0/16px 16px, var(--cb-canvas);\n}\n.cb-network-wires { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }\n.cb-wire { fill: none; stroke: var(--cb-accent); stroke-width: 2px; stroke-linejoin: round; }\n.cb-wire-arrow { fill: var(--cb-accent); }\n.cb-wire-mid-arrow { pointer-events: none; fill: var(--cb-accent); stroke: var(--cb-canvas); stroke-width: 1px; paint-order: stroke fill; }\n.cb-wire-mid-arrow[data-muted] { opacity: .75; }\n.cb-wire[data-emphasis] { stroke-width: 3.5px; }\n.cb-wire[data-muted] { opacity: .46; }\n.cb-wire[data-proxy], .cb-wire-preview { stroke-dasharray: 5 4; }\n.cb-wire-hit { fill: none; stroke: transparent; stroke-width: 14px; pointer-events: stroke; cursor: pointer; }\n.cb-network-card {\n  position: absolute; box-sizing: border-box; border-radius: 10px;\n  background: var(--cb-surface); box-shadow: 0 0 0 1px var(--dsw-alias-border-l2), 0 2px 6px var(--dsw-alias-border-l1);\n}\n.cb-network-card:focus-within { z-index: 1; }\n.cb-net-row {\n  box-sizing: border-box; position: relative; display: flex; align-items: center; gap: 3px;\n  height: 44px; padding: 0 15px 0 calc(13px + var(--cb-depth) * 8px); border-top: 1px solid var(--dsw-alias-border-l1);\n}\n.cb-net-row:first-child { height: 48px; border: 0; border-radius: 10px 10px 0 0; background: var(--cb-tonal); box-shadow: inset 0 3px var(--cb-net-kind); }\n.cb-net-row:only-child { border-radius: 10px; }\n.cb-net-row[data-selected] { box-shadow: inset 0 -2px var(--cb-accent); }\n.cb-net-row button { background: transparent; border: 0; color: inherit; font: inherit; padding: 0; cursor: pointer; }\n.cb-net-fold, .cb-net-branch { flex: 0 0 20px; color: var(--dsw-alias-label-secondary); text-align: center; }\n.cb-net-fold, .cb-net-title { min-height: 32px; }\n.cb-net-title { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; text-align: start; }\n.cb-net-row .cb-net-title[data-grip] { font-weight: 600; cursor: grab; touch-action: none; }\n.cb-net-group { max-width: 34%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--dsw-alias-label-secondary); }\n.cb-net-meta { display: grid; flex: 0 1 auto; max-width: 48%; gap: 2px; text-align: end; line-height: 1.15; }\n.cb-net-meta .cb-net-group { max-width: 100%; }\n.cb-net-count { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 1px 5px; color: var(--cb-on-tonal); }\n.cb-net-count span { white-space: nowrap; }\n.cb-net-row .cb-net-port {\n  position: absolute; right: -13px; top: 50%; transform: translateY(-50%); width: 26px; height: 40px;\n  display: grid; place-items: center; cursor: crosshair; touch-action: none;\n}\n.cb-network-card[data-left] .cb-net-port { left: -13px; right: auto; }\n.cb-net-port::after { content: ''; width: 10px; height: 10px; border: 2px solid var(--cb-accent); border-radius: 50%; background: var(--cb-surface); }\n.cb-net-port[data-wired]::after { background: var(--cb-accent); box-shadow: inset 0 0 0 2px var(--cb-surface); }\n.cb-net-port[data-existing]::after { outline: 2px dashed var(--cb-accent); outline-offset: 2px; }\n.cb-net-port[aria-pressed=true]::after, .cb-net-port:hover::after { outline: 2px solid var(--cb-accent); outline-offset: 2px; }\n.cb-network-actions { padding: 10px 0; }\n.cb-network-actions p { margin: 0 auto 0 0; overflow-wrap: anywhere; color: var(--dsw-alias-label-secondary); }\n.cb-network-links { margin-bottom: 10px; max-height: 260px; overflow: auto; }\n.cb-network-link { padding: 5px 0; border-bottom: 1px solid var(--dsw-alias-border-l1); }\n.cb-network-link .cb-link { margin: 0; text-align: start; overflow-wrap: anywhere; }\n.cb-network-link .cb-btn { margin-inline-start: auto; }\n.cb-network-menu {\n  position: absolute; z-index: 10; box-sizing: border-box; width: min(320px, calc(100% - 8px));\n  display: grid; overflow: auto; gap: 4px; padding: 10px; border: 1px solid var(--dsw-alias-border-l2); border-radius: 10px;\n  background: var(--cb-surface); box-shadow: 0 5px 16px var(--dsw-alias-border-l1);\n}\n.cb-network-menu .cb-btn { white-space: normal; text-align: start; overflow-wrap: anywhere; }\n@media (pointer: coarse) {\n  .cb-net-row .cb-net-port { width: 38px; height: 44px; right: -19px; }\n  .cb-network-card[data-left] .cb-net-port { left: -19px; right: auto; }\n  .cb-net-fold, .cb-net-title, .cb-network-menu .cb-btn { min-height: 44px; }\n}\n";
 
   // src/client/views/network.js
   var positionKey = "dsh-cardbench.network.positions.v1";
@@ -3234,11 +3295,12 @@
     } catch {
     }
   }
-  var edgeName = (link) => nodePath2(link.a) + " ↔ " + nodePath2(link.b);
+  var edgeName = (link) => nodePath2(link.a) + " → " + nodePath2(link.b);
   function createNetworkView({ React, controller, tr, format }) {
     const h = React.createElement;
     const { useState, useMemo, useRef, useLayoutEffect, useEffect } = React;
     const action = (text, fn, props) => h("button", { type: "button", className: "cb-btn", onClick: fn, ...props }, text);
+    const direction = (a, b) => tr("netDirection").replace(/\{(from|to)\}/g, (_, role) => nodePath2(role === "from" ? a : b));
     return function Network({ initialCardId, onOpen }) {
       const cards = controller.useStore((s) => s.cards);
       const threads = controller.useStore((s) => s.threads);
@@ -3257,6 +3319,8 @@
       const [notice, setNotice] = useState("");
       const [undo, setUndo] = useState(null);
       const [busy, setBusy] = useState(false);
+      const markerId = "cb-net-arrow-" + React.useId();
+      const markerEnd = "url(#" + markerId + ")";
       const map = useRef(null), menu = useRef(null), handlers = useRef(null);
       const live = useRef(false), lock = useRef(false), focusAfter = useRef(null);
       const graph = useMemo(() => buildNetwork(cards, threads, edges, folded), [cards, threads, edges, folded]);
@@ -3348,7 +3412,7 @@
             setNotice(tr(verb === "removeEdge" ? "netAlreadyRemoved" : "netExists"));
             return;
           }
-          setNotice(tr(verb === "removeEdge" ? "netRemoved" : "netAdded") + " · " + nodePath2(a) + " ↔ " + nodePath2(b));
+          setNotice(tr(verb === "removeEdge" ? "netRemoved" : "netAdded") + " · " + direction(a, b));
           setUndo(verb === "removeEdge" ? receipt.edge : null);
         } catch (error) {
           if (live.current) setNotice(error?.message || tr("errGeneric"));
@@ -3364,7 +3428,7 @@
           setNotice(tr("netChooseDifferent"));
           return;
         }
-        const existing = graph.links.find((link) => link.a === a && link.b === b || link.a === b && link.b === a);
+        const existing = graph.links.find((link) => link.a === a && link.b === b);
         if (existing) {
           setSelectedEdge(existing.edge.id);
           setNotice(tr("netExists"));
@@ -3445,7 +3509,7 @@
         }
       }
       handlers.current = {
-        pending: () => Boolean(source),
+        pending: () => source?.key,
         origin: (id) => layout2.boxes.get(id),
         cancel,
         connect,
@@ -3462,19 +3526,22 @@
         }
       };
       function pathFor(link, index) {
-        const a = graph.nodes.get(link.a.representative), b = graph.nodes.get(link.b.representative);
-        const d = wirePath(portPoint(a, scene), portPoint(b, scene), scene, index);
-        if (!d) return null;
+        const { start: a, end: b } = link;
+        const route = wireRoute(portPoint(a, scene), portPoint(b, scene), scene, index, link.lane);
+        if (!route) return null;
+        const { d, arrow } = route;
         const emphasized = activeLink ? activeLink === link : a.key === picked || b.key === picked;
+        const muted = !emphasized && Boolean(activeLink || picked) || void 0;
         return h(
           "g",
-          { key: link.edge.id },
+          { key: link.edge.id, "data-from": link.a.key, "data-to": link.b.key },
           h("path", {
             d,
             className: "cb-wire",
             "data-emphasis": emphasized || void 0,
-            "data-muted": !emphasized && Boolean(activeLink || picked) || void 0,
-            "data-proxy": a !== link.a || b !== link.b || void 0
+            "data-muted": muted,
+            "data-proxy": a !== link.a || b !== link.b || void 0,
+            markerEnd
           }),
           h("path", { d, className: "cb-wire-hit", "data-edge": link.edge.id, onClick: () => {
             if (handlers.current.pending()) {
@@ -3484,7 +3551,13 @@
             setSelectedEdge(link.edge.id);
             setPicked(null);
             setNotice("");
-          } })
+          } }),
+          arrow && h("path", {
+            className: "cb-wire-mid-arrow",
+            d: "M -7 -6 L 7 0 L -7 6 L -4 0 Z",
+            transform: "translate(" + arrow.x + " " + arrow.y + ") rotate(" + arrow.angle + ")",
+            "data-muted": muted
+          })
         );
       }
       function renderCard({ card, rows }) {
@@ -3496,7 +3569,7 @@
           {
             key: card.id,
             className: "cb-network-card",
-            "aria-label": card.title,
+            "aria-label": rows[0].title,
             "data-card-id": card.id,
             "data-left": box.left || void 0,
             style: {
@@ -3508,7 +3581,10 @@
           },
           rows.map((row) => {
             const root = row.index === 0;
-            const linkedTarget = source && row.connections.some((link) => link.a === source && link.b === row || link.b === source && link.a === row);
+            const linkedTarget = source && row.connections.some((link) => link.a === source && link.b === row);
+            const hidden = row.hiddenIn || row.hiddenOut || row.hiddenInside;
+            const counts = hidden ? [[row.hiddenIn, "netHiddenIn"], [row.hiddenOut, "netHiddenOut"], [row.hiddenInside, "netHiddenInside"]].filter(([n]) => n).map(([n, label]) => tr(label).replace("{n}", String(n))) : [];
+            const groupTag = root && h("small", { className: "cb-net-group", title: group }, group);
             const toggleText = tr(folded.has(row.key) ? "treeExpand" : "treeCollapse").replace("{title}", () => row.title);
             const choose = () => source ? connect(source.key, row.key) : focus(row);
             return h(
@@ -3525,7 +3601,8 @@
                 "data-fold": row.key,
                 "aria-expanded": !folded.has(row.key),
                 "aria-label": toggleText,
-                title: toggleText
+                title: toggleText,
+                "aria-description": hidden ? counts.join(" · ") : void 0
               }) : h("span", { className: "cb-net-branch", "aria-hidden": true }, root ? "" : "└"),
               action(row.title, choose, {
                 className: "cb-net-title",
@@ -3541,17 +3618,17 @@
                   }
                 } : void 0
               }),
-              root && h("small", { className: "cb-net-group", title: group }, group),
-              row.hiddenEdges.size > 0 && h(
-                "small",
-                { className: "cb-net-count", title: tr("netHidden") },
-                tr("netHiddenCount").replace("{n}", String(row.hiddenEdges.size))
-              ),
+              hidden ? h(
+                "span",
+                { className: "cb-net-meta" },
+                groupTag,
+                h("small", { className: "cb-net-count", title: counts.join(" · ") }, counts.map((label) => h("span", { key: label }, label)))
+              ) : groupTag,
               action(null, () => start(row.key), {
                 className: "cb-net-port",
                 "data-port": row.key,
                 disabled: busy || !row.writable,
-                "aria-label": tr("netPort") + " · " + nodePath2(row) + (linkedTarget ? " · " + tr("netExists") : ""),
+                "aria-label": tr(!source ? "netStartPort" : source === row ? "netSourcePort" : "netEndPort") + " · " + nodePath2(row) + (linkedTarget ? " · " + tr("netExists") : ""),
                 "aria-pressed": row.key === pending,
                 "data-existing": linkedTarget || void 0,
                 "data-wired": row.connections.length > 0 || void 0
@@ -3571,6 +3648,7 @@
         h(
           "div",
           { className: "cb-network-tools" },
+          h("p", null, tr("netHint")),
           action(tr("netLinks") + " · " + graph.links.length, () => setShowList(!showList), { "aria-expanded": showList })
         ),
         showList && h(
@@ -3579,13 +3657,13 @@
           !graph.links.length && h("p", null, tr("netEmpty")),
           graph.links.map((link) => h(
             "div",
-            { key: link.edge.id, className: "cb-network-link" },
-            action(nodePath2(link.a), () => focus(link.a), { className: "cb-link" }),
-            "↔",
-            action(nodePath2(link.b), () => focus(link.b), { className: "cb-link" }),
+            { key: link.edge.id, className: "cb-network-link", role: "group", "aria-label": direction(link.a, link.b) },
+            action(nodePath2(link.a), () => focus(link.a), { className: "cb-link", "aria-label": tr("netSourcePort") + " · " + nodePath2(link.a) }),
+            h("span", { "aria-hidden": true }, "→"),
+            action(nodePath2(link.b), () => focus(link.b), { className: "cb-link", "aria-label": tr("netTarget") + " · " + nodePath2(link.b) }),
             action(tr("netRemove"), () => write("removeEdge", link.a, link.b), {
               disabled: busy,
-              "aria-label": tr("netRemove") + " · " + edgeName(link)
+              "aria-label": tr("netRemove") + " · " + direction(link.a, link.b)
             })
           ))
         ),
@@ -3595,22 +3673,44 @@
           h(
             "svg",
             { className: "cb-network-wires", "aria-hidden": true },
+            h("defs", null, h(
+              "marker",
+              {
+                id: markerId,
+                viewBox: "0 0 10 10",
+                refX: 10,
+                refY: 5,
+                markerWidth: 10,
+                markerHeight: 10,
+                markerUnits: "userSpaceOnUse",
+                orient: "auto"
+              },
+              h("path", { d: "M0 0 L10 5 L0 10 L2 5 Z", className: "cb-wire-arrow" })
+            )),
             wireElements,
-            preview && h("path", { className: "cb-wire cb-wire-preview", d: "M " + preview.x + " " + preview.y + " L " + cursor.x + " " + cursor.y })
+            preview && h("path", {
+              className: "cb-wire cb-wire-preview",
+              markerEnd,
+              d: "M " + preview.x + " " + preview.y + " L " + cursor.x + " " + cursor.y
+            })
           ),
           graph.boxes.map(renderCard)
         ),
         h(
           "div",
           { className: "cb-network-actions" },
-          h("p", { role: "status" }, notice || (source ? tr("netLinking").replace("{title}", () => nodePath2(source)) : activeLink ? edgeName(activeLink) : selected ? nodePath2(selected) : tr("netHint"))),
+          h("p", { role: "status" }, notice || (source ? tr("netLinking").replace("{title}", () => nodePath2(source)) : activeLink ? direction(activeLink.a, activeLink.b) : selected ? nodePath2(selected) : "")),
           source ? action(tr("cancel"), cancel) : activeLink ? action(tr("netRemove"), () => write("removeEdge", activeLink.a, activeLink.b), { disabled: busy }) : selected && h(
             React.Fragment,
             null,
             action(tr("netOpen"), () => onOpen(selected.endpoint, false)),
             selected.writable && action(tr("treeAddChild"), () => onOpen(selected.endpoint, true))
           ),
-          undoA?.writable && undoB?.writable && canUndo && action(tr("undo"), () => write("addEdge", undoA, undoB, undo.rev), { disabled: busy })
+          undoA?.writable && undoB?.writable && canUndo && action(
+            tr("undo"),
+            () => write("addEdge", undoA, undoB, undo.rev),
+            { disabled: busy, title: direction(undoA, undoB) }
+          )
         ),
         chooseLinks?.length > 0 && h(
           "section",
@@ -3625,7 +3725,7 @@
           chooseLinks.map((link) => action(
             edgeName(link),
             () => write("removeEdge", link.a, link.b),
-            { key: link.edge.id, disabled: busy }
+            { key: link.edge.id, disabled: busy, "aria-label": direction(link.a, link.b) }
           )),
           action(tr("cancel"), () => {
             setChoices(null);
@@ -4971,18 +5071,23 @@
       treeNetwork: "关系图",
       netLinks: "关联列表",
       netOpen: "打开节点",
-      netHint: "点两个端口或拖线建立关联。右键连线可解除。",
+      netHint: "先点起点，再点终点，也可从起点拖到终点。右键连线可解除。",
       netEmpty: "还没有关联",
       netChooseDifferent: "请选择两个不同的活动端点。",
-      netExists: "这两个端点已有连线。",
+      netExists: "这个方向的关联已存在。",
       netAdded: "已关联",
       netRemoved: "已解除关联",
       netRemove: "解除关联",
-      netPort: "关联端口",
+      netStartPort: "选择为起点",
+      netEndPort: "连接到此终点",
+      netSourcePort: "起点",
+      netTarget: "终点",
+      netDirection: "从「{from}」指向「{to}」",
       netChooseLink: "选择要解除的关联",
-      netLinking: "选择「{title}」的另一端，右键或 Esc 取消。",
-      netHidden: "收起的节点涉及的关联数",
-      netHiddenCount: "{n} 线",
+      netLinking: "起点为「{title}」，请选择终点。右键或 Esc 可取消。",
+      netHiddenIn: "入 {n}",
+      netHiddenOut: "出 {n}",
+      netHiddenInside: "内部 {n}",
       netMoveTitle: "拖动卡名或按方向键移动卡片",
       allGroups: "全部分组",
       ungrouped: "未分组",
@@ -5216,18 +5321,23 @@
       treeNetwork: "Network",
       netLinks: "Connections",
       netOpen: "Open node",
-      netHint: "Click two ports or drag to connect. Right-click a connection to remove it.",
+      netHint: "Choose the source, then the target, or drag between them. Right-click a line to disconnect it.",
       netEmpty: "No connections yet",
       netChooseDifferent: "Choose two different active endpoints.",
-      netExists: "These endpoints are already connected.",
+      netExists: "A connection already exists in this direction.",
       netAdded: "Connected",
       netRemoved: "Connection removed",
       netRemove: "Disconnect",
-      netPort: "Connection port",
+      netStartPort: "Choose as source",
+      netEndPort: "Connect to this target",
+      netSourcePort: "Source",
+      netTarget: "Target",
+      netDirection: "From “{from}” to “{to}”",
       netChooseLink: "Choose a connection to remove",
-      netLinking: "Choose another endpoint for “{title}”. Right-click or press Esc to cancel.",
-      netHidden: "Connections on collapsed nodes",
-      netHiddenCount: "{n} linked",
+      netLinking: "Source is “{title}”. Choose a target, or right-click or press Esc to cancel.",
+      netHiddenIn: "{n} in",
+      netHiddenOut: "{n} out",
+      netHiddenInside: "{n} internal",
       netMoveTitle: "Drag the title or use arrow keys to move this card",
       allGroups: "All groups",
       ungrouped: "Ungrouped",

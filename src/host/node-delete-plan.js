@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { buildNodeTree, nodePath, walkSubtree } from '../shared/node-tree.js'
 import { pendingThreadAction } from '../shared/thread-status.js'
-import { edgeIdentity } from './canvas.js'
+import { edgeIdentity } from './directed-edges.js'
 import { BoardError, invalid } from './errors.js'
 import { inspectSessionDeletion } from './session-delete.js'
 import { projectPathFor } from './discussions.js'
@@ -113,8 +113,8 @@ export async function buildDeletion(ctx, domain, { cardId, nodeId, mode }) {
     if (touchesRemoved) {
       if (!edge.deleted) edgeCount++
     } else {
-      const [a, b] = ends.map(end => end.cardId === cardId ? { ...end, cardId: owners.get(end.nodeId) } : end)
-      puts.edges.push({ ...edgeIdentity(a, b), deleted: edge.deleted, rev: edge.rev + 1 })
+      const [source, target] = ends.map(end => end.cardId === cardId ? { ...end, cardId: owners.get(end.nodeId) } : end)
+      puts.edges.push({ ...edgeIdentity(source, target), deleted: edge.deleted, rev: edge.rev + 1 })
       if (!edge.deleted) rewiredEdgeCount++
     }
   }
@@ -143,6 +143,6 @@ export async function buildDeletion(ctx, domain, { cardId, nodeId, mode }) {
     missingSessionCount: native.filter(target => target.createdAt === null).length,
     sharedSessionCount: sessions.length - native.length }
   const edgeCards = [...new Set(affectedEdges.flatMap(edge => [edge.a.cardId, edge.b.cardId]))]
-  return { view, puts, removes, native, retired, deletedNodeIds, promotedCardIds: [...new Set(owners.values())],
+  return { view, edgeFormat: 'directed', puts, removes, native, retired, deletedNodeIds, promotedCardIds: [...new Set(owners.values())],
     edgeCards, sessions }
 }

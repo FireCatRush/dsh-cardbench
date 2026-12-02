@@ -60,8 +60,10 @@ ctx.effect(() =>
 | `renameGroup`、`deleteGroup` | `{ id, name }` 或 `{ id }` | 传读取时的 `group.rev`。删除会保留标记，展示该组成员时按「未分组」处理。 |
 | `create`、`update` | 原卡片字段及可选的 `groupId` | 分组为单选。显式 `null` 表示未分组。旧卡缺少该字段时使用 `kind` 匹配仍可用的默认组。更新使用 `card.rev`。 |
 | `moveCard` | `{ id, x, y }` | 接受有限的画布坐标，包括负值。首次定位传 0，否则传 `position.rev`，响应的 `position` 包含坐标、叠放次序 `z` 和新修订号。 |
-| `addEdge`、`removeEdge` | `{ a: { cardId, nodeId }, b: { cardId, nodeId } }` | 卡根使用 `nodeId = cardId`，其他节点使用其 `thread.id`。两端互换仍是同一条边。可用 `ifRev` 限定读取到的边版本，首次创建传 0。回执包含 `edge` 和表示本次是否实际写入的 `changed`。 |
+| `addEdge`、`removeEdge` | `{ a: { cardId, nodeId }, b: { cardId, nodeId } }` | `a` 是起点，`b` 是终点。卡根使用 `nodeId = cardId`，其他节点使用其 `thread.id`。两个方向有各自的 ID 和修订号。`ifRev` 对应本方向的已知版本，从未创建时传 0。回执包含 `edge` 和表示本次是否写入的 `changed`。 |
 | `planNodeDeletion` | `{ cardId, nodeId, mode }` | 返回只读的 `plan`。模式 `node` 会提升子节点，`subtree` 包括后代。向用户展示计划中的删除数量、保留的共享会话和迁移的关联。 |
 | `deleteNode` | `{ cardId, nodeId, mode, token }` | 用户确认后，原样传回对应计划的令牌。范围已变化时返回 409，重新展示新计划并再次确认。若已确认的操作中断，可从白板快照的 `deletions` 取得待完成计划，以同一令牌重试。 |
 
 显示有效关联时过滤 `edge.deleted`、已归档的卡和节点，以及正在归档或恢复的端点。恢复后可重用同一端点和边 ID。删除回执的 `edge.rev` 可用作撤销时的 `ifRev`，防止旧窗口覆盖之后的操作。修订冲突返回 HTTP 409，响应带回相应的现存记录。移动卡片和创建普通关联各用独立的修订号。
+
+从旧开发版升级后，请重新读取白板快照和边 ID。旧版将无向关联的两个端点按 ID 排序。升级后两个方向都继承原修订号与删除状态，后续各自更新。

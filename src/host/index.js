@@ -1,7 +1,7 @@
 /** Cordis entry point for the Cardbench Host plugin. */
 import { ERRORS } from '../shared/protocol.js'
 import { registerAgent } from './agent.js'
-import { createBoard } from './board.js'
+import { openBoard } from './board.js'
 import { registerBlockService } from './blocks.js'
 import { BoardError } from './errors.js'
 import { domainSpec } from './records.js'
@@ -17,11 +17,12 @@ export const inject = ['storageDomain', 'connection']
 export function apply(ctx) {
   let domain
   let openError
+  let boardReady
   let disposed = false
   const inFlight = new Set()
   const ready = ctx.storageDomain.open(domainSpec).then((opened) => {
     domain = opened
-    return disposed ? null : createBoard(ctx, opened)
+    return opened
   }).catch((error) => {
     openError = error
     try {
@@ -33,14 +34,21 @@ export function apply(ctx) {
   })
 
   async function withBoard(operation) {
-    const board = await ready
-    if (disposed || !board) {
+    const opened = await ready
+    if (disposed || !opened) {
       throw new BoardError(503, ERRORS.storage, {
         message: disposed ? 'Cardbench is unloading' : 'Cardbench storage could not be opened',
         detail: String(openError?.message ?? openError ?? ''),
       }, 'cardbench storage is unavailable')
     }
-    const result = Promise.resolve().then(() => operation(board))
+    // A transient write failure during migration leaves replayable records.
+    // Reuse the domain and retry initialization on the next panel or Agent call.
+    boardReady ??= openBoard(ctx, opened).catch(error => {
+      boardReady = undefined
+      throw new BoardError(503, ERRORS.storage, { message: 'Cardbench could not initialize its board. Retry to continue.',
+        detail: String(error?.message ?? error) })
+    })
+    const result = boardReady.then(operation)
     inFlight.add(result)
     try {
       return await result

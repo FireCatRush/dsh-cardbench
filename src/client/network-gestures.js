@@ -33,7 +33,7 @@ export function watchNetworkPointers(map, handlers) {
     suppressClick = false
     const handle = event.target.closest('[data-port], [data-grip]')
     if (!handle || handle.disabled) return
-    const id = handle.dataset.port || handle.dataset.grip
+    const id = handle.dataset.grip || handlers.current.pending() || handle.dataset.port
     drag = { handle, id, pointer: event.pointerId, start: local(event), moved: false,
       type: handle.dataset.grip ? 'move' : 'wire', origin: handlers.current.origin(id) }
     handle.setPointerCapture(event.pointerId)

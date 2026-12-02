@@ -54,12 +54,18 @@ for (const source of [[binding,branch,shared,leaf], [shared,binding,leaf,branch]
 const keyedReads = { get: id => table.get(id), entries() { throw Error('direct parent IDs need no table scan') } }
 assert.deepEqual(ids(nodeLineage(keyedReads, card, kept.id)), [kept.id,archived.id,card.id])
 
+const leafEnd = {cardId:card.id,nodeId:leaf.id}, otherRoot = {cardId:other.id,nodeId:other.id}
 const edges = [
-  { id:'cross', a:{cardId:card.id,nodeId:leaf.id}, b:{cardId:other.id,nodeId:other.id}, rev:1 },
-  { id:'reverse', a:{cardId:card.id,nodeId:leaf.id}, b:{cardId:card.id,nodeId:card.id}, rev:1 },
+  { id:'cross', a:leafEnd, b:otherRoot, directed:true, rev:1 },
+  { id:'back', a:otherRoot, b:leafEnd, directed:true, rev:3 },
+  { id:'to-root', a:leafEnd, b:{cardId:card.id,nodeId:card.id}, directed:true, rev:1 },
 ]
 const graph = buildNetwork([card,other], records, edges, new Set([card.id + '/' + branch.id]))
-assert.equal(graph.links.length, 2)
+assert.equal(graph.links.length, 3)
+const outgoing = graph.links.find(link => link.edge.id === 'cross')
+const incoming = graph.links.find(link => link.edge.id === 'back')
+assert.equal(outgoing.a, incoming.b)
+assert.equal(outgoing.b, incoming.a)
 const leafRow = graph.nodes.get(card.id + '/' + leaf.id)
 assert.equal(leafRow.representative, card.id + '/' + branch.id)
 assert.equal(networkPath(leafRow), 'Renamed root › branch › leaf')
@@ -73,9 +79,34 @@ assert.equal(promotedGraph.nodes.get(card.id + '/' + card.id).writable, false)
 assert.equal(promotedGraph.nodes.get(card.id + '/' + kept.id).writable, true)
 assert.equal(promotedGraph.nodes.get(card.id + '/' + card.id).node.thread, archivedRoot)
 
+// Folded menus and link lists use the same real endpoint names as the canvas.
+const twinCards = [card, other].map(record => ({ ...record, title:'Topic' }))
+const twinBranches = ['draft-a1234','draft-b1234'].map(id => row(id, {title:'Plan',parentThreadId:card.id}))
+const twinLeaves = twinBranches.map(parent => row('leaf-' + parent.id, {title:'Result',parentThreadId:parent.id}))
+const literal = row('literal', {title:'[#a1234] Plan',parentThreadId:card.id})
+const twinRows = [...twinBranches, ...twinLeaves, literal, row('other-leaf', {title:'Result', cardId:other.id})]
+const ends = twinLeaves.map(leaf => ({cardId:leaf.cardId,nodeId:leaf.id}))
+const twinEdges = [{id:'forward',a:ends[0],b:ends[1]}, {id:'reverse',a:ends[1],b:ends[0]}]
+const twinGraph = buildNetwork(twinCards, twinRows, twinEdges, new Set(['card/card']))
+const openTwins = buildNetwork([...twinCards].reverse(), [...twinRows].reverse(), twinEdges, new Set())
+const twinNode = id => twinGraph.nodes.get(card.id + '/' + id)
+assert.notEqual(twinNode(card.id).title, twinGraph.nodes.get('other/other').title)
+assert.equal(new Set([...twinBranches,literal].map(node => twinNode(node.id).title)).size, 3)
+assert.equal(twinNode(literal.id).title, literal.title)
+for (const [key,node] of twinGraph.nodes) assert.equal(networkPath(node), networkPath(openTwins.nodes.get(key)))
+for (const [i,leaf] of twinLeaves.entries()) {
+  assert.equal(twinNode(leaf.id).title, 'Result')
+  assert.equal(networkPath(twinNode(leaf.id)), [twinNode(card.id).title,twinNode(twinBranches[i].id).title,'Result'].join(' › '))
+}
+const directions = twinNode(card.id).connections.map(link => networkPath(link.a) + ' → ' + networkPath(link.b))
+assert.equal(new Set(directions).size, 2)
+
 const deepRows = []
 for (let i = 0; i < 12000; i++) deepRows.push(row(String(i), {parentThreadId:i ? String(i-1) : card.id}))
 const deep = buildNodeTree(card, deepRows)
 assert.equal(deep.nodes.get('11999').depth, deepRows.length)
 assert.equal([...walkSubtree(deep.root)].length, deepRows.length + 1)
-console.log('OK: card root, stable parent paths, legacy forks, orphan/cycle repair, graph projection and deep subtrees')
+const foldedDeep = buildNetwork([card], deepRows, [], new Set(['card/card']))
+assert.equal(foldedDeep.boxes[0].rows.length, 1)
+assert.equal(networkPath(foldedDeep.nodes.get('card/11999')).split(' › ').length, deepRows.length + 1)
+console.log('OK: card root, stable parent paths, legacy forks, orphan/cycle repair, distinct graph paths and deep subtrees')

@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { mkdtemp, rm } from 'node:fs/promises'
-import { createBoard } from '../src/host/board.js'
+import { createBoard, openBoard } from '../src/host/board.js'
+import { edgeIdentity } from '../src/host/directed-edges.js'
 import { projectPathFor } from '../src/host/discussions.js'
 import { domainSpec } from '../src/host/records.js'
 
@@ -16,6 +18,7 @@ function fixture() {
     const get = id => data.has(id) ? JSON.parse(data.get(id)) : undefined
     function put(id, row) {
       domainSpec.tables[name].valueSchema.parse(row)
+      state.beforePut?.(name, id, row)
       data.set(id, JSON.stringify(row))
     }
     return { get, put, entries: () => [...data.keys()].map(id => [id, get(id)]),
@@ -35,7 +38,88 @@ function fixture() {
     state.activity?.()
     return state.busy ? ['active'] : []
   } }
-  return { state, table, services, open: () => createBoard(ctx, { table }) }
+  return { state, table, services, open: () => createBoard(ctx, { table }), reopen: () => openBoard(ctx, { table }) }
+}
+
+const v3Hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex')
+
+// V3 sorted the two endpoint tuples, then hashed their serialized strings.
+function v3Edge(a, b, rev, deleted = false) {
+  const key = end => JSON.stringify([end.cardId, end.nodeId])
+  const [first, second] = key(a) < key(b) ? [a,b] : [b,a]
+  return { id:v3Hash([key(first),key(second)]), a:first, b:second, rev, deleted }
+}
+
+async function checkV3DeletionJournal(phase) {
+  const data = fixture()
+  const original = data.open()
+  const card = await original.createCard({ title:'V3 parent' }, 'human')
+  const outside = await original.createCard({ title:'Keep this card' }, 'human')
+  const child = await original.createNode({ id:card.id, nodeId:'child', title:'Promote me' })
+  const sibling = await original.createNode({ id:outside.id, nodeId:'outside-child', title:'Other node' })
+  const rootEnd = { cardId:card.id, nodeId:card.id }
+  const oldEnd = { cardId:card.id, nodeId:child.id }, newEnd = { cardId:child.id, nodeId:child.id }
+  const external = { cardId:outside.id, nodeId:outside.id }, other = { cardId:outside.id, nodeId:sibling.id }
+  const removed = v3Edge(rootEnd, external, 5)
+  const kept = v3Edge(oldEnd, external, 7), tombstone = v3Edge(oldEnd, other, 3, true)
+  const promoted = v3Edge(newEnd, external, kept.rev + 1)
+  const promotedTombstone = v3Edge(newEnd, other, tombstone.rev + 1, true)
+  const unaffected = v3Edge(external, other, 9)
+  const token = v3Hash(['saved v3 confirmation',card.id])
+  const receipt = v3Hash(['receipt',card.id,card.id,'node',token])
+  const view = { cardId:card.id, nodeId:card.id, mode:'node', title:card.title, path:[card.title], token,
+    nodeCount:1, directChildren:1, edgeCount:1, rewiredEdgeCount:1, sessionCount:0, sharedSessionCount:0, missingSessionCount:0 }
+  const job = { view, phase, retired:[v3Hash(['node',card.id.toLowerCase()]),receipt], native:[], sessions:[],
+    deletedNodeIds:[card.id], promotedCardIds:[child.id], edgeCards:[card.id,outside.id],
+    puts:{ cards:[{ ...card, id:child.id, title:child.title, projectOwnerId:card.id, projectPath:projectPathFor(card.id), rev:child.rev+1 }],
+      threads:[], edges:[promoted,promotedTombstone] },
+    removes:{ cards:[card.id], threads:[child.id], positions:[], edges:[removed.id,kept.id,tombstone.id] } }
+  const jobs = data.table('deletions'), edges = data.table('edges')
+  jobs.put(card.id, job)
+  // In the later crash all the old edge keys have already been erased; the only record
+  // identifying some keys is the approved list of hashes. The v3 rewrites are on disk.
+  const sourceRows = phase === 'native' ? [removed,kept,tombstone] : [promoted,promotedTombstone]
+  for (const row of [...sourceRows,unaffected]) edges.put(row.id, row)
+
+  let writes = 0
+  data.state.beforePut = name => {
+    if (name === 'edges' && ++writes === 2) throw Error('interrupted two-arc upgrade')
+  }
+  await assert.rejects(data.reopen(), /interrupted two-arc upgrade/)
+  data.state.beforePut = null
+  const migrated = await data.reopen()
+  const saved = jobs.get(card.id)
+  assert.equal(saved.phase, phase)
+  assert.equal(saved.edgeFormat, 'directed')
+  assert.deepEqual(saved.view, { ...view, edgeCount:2, rewiredEdgeCount:2 })
+  assert.deepEqual(saved.retired, job.retired)
+  const expandedKeys = [removed,kept,tombstone].flatMap(e => [edgeIdentity(e.a,e.b).id,edgeIdentity(e.b,e.a).id])
+  assert.deepEqual([...saved.removes.edges].sort(), expandedKeys.sort())
+  assert.equal(saved.puts.edges.length, 4)
+  data.state.beforePut = () => assert.fail('reopening completed migration must not write')
+  await data.reopen()
+  data.state.beforePut = null
+  const pending = await migrated.planNodeDeletion(view)
+  assert.equal(pending.token, token)
+  assert.equal(pending.rewiredEdgeCount, 2)
+  data.state.fail = 'threads'
+  await assert.rejects(migrated.deleteNode(view), {code:'node_delete_pending'})
+  const restarted = await data.reopen()
+  await restarted.deleteNode(view)
+  assert.equal((await restarted.deleteNode(view)).alreadyDeleted, true)
+  assert.equal(edges.entries().length, 6)
+  for (const row of [promoted,promotedTombstone,unaffected]) {
+    for (const [a,b] of [[row.a,row.b],[row.b,row.a]]) {
+      const identity = edgeIdentity(a,b)
+      assert.deepEqual(edges.get(identity.id), { ...identity, rev:row.rev, deleted:row.deleted })
+    }
+  }
+  for (const key of [...expandedKeys, ...job.removes.edges]) assert.equal(edges.get(key), undefined)
+  assert.deepEqual(restarted.snapshot().deletions, [])
+  const reversed = await restarted.removeEdge({ a:external, b:newEnd, ifRev:promoted.rev })
+  assert.equal(reversed.edge.rev, promoted.rev + 1)
+  assert.equal(edges.get(edgeIdentity(newEnd,external).id).rev, promoted.rev)
+  assert.equal(edges.get(edgeIdentity(newEnd,external).id).deleted, false)
 }
 
 export async function checkNodeDeletion() {
@@ -56,22 +140,29 @@ export async function checkNodeDeletion() {
   const ep = nodeId => ({ cardId: card.id, nodeId })
   const outside = { cardId: external.id, nodeId: external.id }
   const touch = await board.addEdge({ a: ep(card.id), b: outside })
+  const incoming = await board.addEdge({ a: outside, b: ep(card.id) })
   const keep = await board.addEdge({ a: ep('leaf'), b: outside })
   const keepInternal = await board.addEdge({ a: ep('first'), b: ep('second') })
   const tombstone = await board.addEdge({ a: ep('first'), b: outside })
   await board.removeEdge({ a: ep('first'), b: outside, ifRev: tombstone.edge.rev })
+  await board.addEdge({ a: outside, b: ep('first') })
   await board.setThreadArchived('second', threads.get('second').rev, true)
   await board.moveCard({ id: card.id, x: 4, y: 6, ifRev: 0 })
   const params = { cardId: card.id, nodeId: card.id, mode: 'node' }
   const stale = await board.planNodeDeletion(params)
   await add('third')
   await assert.rejects(board.deleteNode(stale), { code: 'stale_revision' })
+  const oneWay = await board.planNodeDeletion(params)
+  const reverse = await board.addEdge({ a: outside, b: ep('leaf') })
+  await assert.rejects(board.deleteNode(oneWay), { code: 'stale_revision' })
   const preview = await board.planNodeDeletion(params)
-  assert.deepEqual([preview.nodeCount, preview.directChildren, preview.edgeCount, preview.rewiredEdgeCount], [1,3,1,2])
+  assert.deepEqual([preview.nodeCount, preview.directChildren, preview.edgeCount, preview.rewiredEdgeCount], [1,3,2,4])
   data.state.fail = 'threads'
   await assert.rejects(board.deleteNode(preview), e => e.code === 'node_delete_pending' && e.details.plan.token === preview.token)
-  board = data.open()
+  assert.equal(data.table('deletions').get(card.id).edgeFormat, 'directed')
+  board = await data.reopen()
   assert.equal(board.snapshot().deletions[0].token, preview.token)
+  assert.equal(board.snapshot().deletions[0].rewiredEdgeCount, 4)
   await assert.rejects(board.updateCard('first', data.table('cards').get('first').rev, { title: 'during deletion' }), { code: 'node_delete_pending' })
   await assert.rejects(board.planNodeDeletion({ cardId: external.id, nodeId: external.id, mode: 'subtree' }), { code: 'node_delete_pending' })
   await board.updateCard(external.id, external.rev, { title: 'Allowed on another card' })
@@ -116,10 +207,23 @@ export async function checkNodeDeletion() {
   assert.equal(threads.get('leaf').parentThreadId, 'grandchild')
   const snapshot = board.snapshot()
   assert.equal(snapshot.positions.length, 0)
-  assert.equal(snapshot.edges.length, 3)
+  assert.equal(snapshot.edges.length, 5)
   assert.ok(snapshot.edges.every(edge => edge.a.cardId !== card.id && edge.b.cardId !== card.id))
-  assert.ok([touch, keep, keepInternal, tombstone].every(old => !data.table('edges').get(old.edge.id)))
-  assert.ok(snapshot.edges.some(edge => edge.deleted && edge.rev === 3))
+  assert.ok([touch, incoming, keep, reverse, keepInternal, tombstone].every(old => !data.table('edges').get(old.edge.id)))
+  const movedLeaf = { cardId: 'first', nodeId: 'leaf' }, movedFirst = { cardId:'first', nodeId:'first' }
+  const arc = (a,b) => data.table('edges').get(edgeIdentity(a,b).id)
+  assert.deepEqual(arc(movedFirst, outside), { ...edgeIdentity(movedFirst, outside), deleted:true, rev:3 })
+  assert.deepEqual(arc(outside, movedFirst), { ...edgeIdentity(outside, movedFirst), deleted:false, rev:2 })
+  const forward = arc(movedLeaf, outside)
+  assert.equal(forward.rev, keep.edge.rev + 1)
+  assert.equal(arc(outside, movedLeaf).rev, reverse.edge.rev + 1)
+  const hidden = await board.setThreadArchived('leaf', threads.get('leaf').rev, true)
+  await assert.rejects(board.removeEdge({a:outside,b:movedLeaf,ifRev:2}), {code:'invalid_payload'})
+  await board.setThreadArchived('leaf', hidden.rev, false)
+  const disconnected = await board.removeEdge({a:outside, b:movedLeaf, ifRev:2})
+  const restored = await board.addEdge({a:outside, b:movedLeaf, ifRev:disconnected.edge.rev})
+  assert.equal(restored.edge.rev, 4)
+  assert.deepEqual(arc(movedLeaf, outside), forward)
 
   const single = await board.planNodeDeletion({ cardId: 'first', nodeId: 'grandchild', mode: 'node' })
   await board.deleteNode(single)
@@ -208,4 +312,6 @@ export async function checkNodeDeletion() {
   assert.equal(held.card.status, 'active')
   assert.equal(held.threads[0].archivedAt, archived.createdAt)
   assert.equal(held.threads[0].nativeArchivedAt, archived.createdAt)
+  await checkV3DeletionJournal('native')
+  await checkV3DeletionJournal('local')
 }

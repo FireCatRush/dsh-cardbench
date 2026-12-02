@@ -2,13 +2,17 @@
 .cb-network-tools, .cb-network-actions, .cb-network-link {
   display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
 }
-.cb-network-tools { justify-content: flex-end; margin-bottom: 8px; }
+.cb-network-tools { justify-content: space-between; margin-bottom: 8px; }
+.cb-network-tools p { flex: 1 1 180px; margin: 0; color: var(--dsw-alias-label-secondary); font-size: 13px; }
 .cb-network-map {
   position: relative; isolation: isolate; overflow: hidden; border: 1px solid var(--dsw-alias-border-l1);
   border-radius: 14px; background: radial-gradient(var(--dsw-alias-border-l1) 1px, transparent 1px) 0 0/16px 16px, var(--cb-canvas);
 }
 .cb-network-wires { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
 .cb-wire { fill: none; stroke: var(--cb-accent); stroke-width: 2px; stroke-linejoin: round; }
+.cb-wire-arrow { fill: var(--cb-accent); }
+.cb-wire-mid-arrow { pointer-events: none; fill: var(--cb-accent); stroke: var(--cb-canvas); stroke-width: 1px; paint-order: stroke fill; }
+.cb-wire-mid-arrow[data-muted] { opacity: .75; }
 .cb-wire[data-emphasis] { stroke-width: 3.5px; }
 .cb-wire[data-muted] { opacity: .46; }
 .cb-wire[data-proxy], .cb-wire-preview { stroke-dasharray: 5 4; }
@@ -31,7 +35,10 @@
 .cb-net-title { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; text-align: start; }
 .cb-net-row .cb-net-title[data-grip] { font-weight: 600; cursor: grab; touch-action: none; }
 .cb-net-group { max-width: 34%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--dsw-alias-label-secondary); }
-.cb-net-count { color: var(--cb-on-tonal); white-space: nowrap; }
+.cb-net-meta { display: grid; flex: 0 1 auto; max-width: 48%; gap: 2px; text-align: end; line-height: 1.15; }
+.cb-net-meta .cb-net-group { max-width: 100%; }
+.cb-net-count { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 1px 5px; color: var(--cb-on-tonal); }
+.cb-net-count span { white-space: nowrap; }
 .cb-net-row .cb-net-port {
   position: absolute; right: -13px; top: 50%; transform: translateY(-50%); width: 26px; height: 40px;
   display: grid; place-items: center; cursor: crosshair; touch-action: none;

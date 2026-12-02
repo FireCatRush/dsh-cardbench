@@ -12,6 +12,7 @@ import { snapshotBlock, writeBlock } from './blocks.js'
 import { groupDirectory } from './groups.js'
 import { createCanvas } from './canvas.js'
 import { nodeDeletion } from './node-delete.js'
+import { migrateDirectedEdges } from './directed-edges.js'
 
 function byUpdatedAtDesc(a, b) {
   if (a.updatedAt === b.updatedAt) return a.id < b.id ? 1 : -1
@@ -27,8 +28,14 @@ function rows(table) {
   return [...table.entries()].map(([, record]) => record)
 }
 
+/** Open an existing domain for reading and writing, including interrupted edge upgrades. */
+export async function openBoard(ctx, domain) {
+  await migrateDirectedEdges(domain)
+  return createBoard(ctx, domain)
+}
+
 /**
- * Bind card operations to one open DSH storage domain. Create once per plugin
+ * Bind card operations to one fresh or already migrated domain. Create once per plugin
  * instance so HTTP requests and Agent calls share the discussion/archive queue.
  * Edits and archive operations require the revision returned by a previous read.
  */

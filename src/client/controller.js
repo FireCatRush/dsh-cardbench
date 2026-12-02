@@ -386,8 +386,7 @@ export function createBoardController(React, tr, clientServices) {
 
   async function changeEdge(verb, a, b, expectedRev) {
     const same = (p, q) => p.cardId === q.cardId && p.nodeId === q.nodeId
-    const prior = state.edges.find(edge =>
-      (same(edge.a, a) && same(edge.b, b)) || (same(edge.b, a) && same(edge.a, b)))
+    const prior = state.edges.find(edge => same(edge.a, a) && same(edge.b, b))
     function accept(edge) {
       if (!edge || state.edges.some(row => row.id === edge.id && row.rev >= edge.rev)) return
       set({ edges: [...state.edges.filter(row => row.id !== edge.id), edge] })

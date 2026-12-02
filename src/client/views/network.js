@@ -1,5 +1,5 @@
 import { cardGroupId } from '../../shared/groups.js'
-import { buildNetwork, endpointKey, layoutNetwork, nodePath, portPoint, wirePath } from '../network-model.js'
+import { buildNetwork, endpointKey, layoutNetwork, nodePath, portPoint, wireRoute } from '../network-model.js'
 import { watchNetworkPointers } from '../network-gestures.js'
 import styles from '../network.css'
 
@@ -19,12 +19,13 @@ function readPositions() {
 function save(key, values) {
   try { window.localStorage.setItem(key, JSON.stringify([...values])) } catch { /* The current view remains usable. */ }
 }
-const edgeName = link => nodePath(link.a) + ' ↔ ' + nodePath(link.b)
+const edgeName = link => nodePath(link.a) + ' → ' + nodePath(link.b)
 
 export function createNetworkView({ React, controller, tr, format }) {
   const h = React.createElement
   const { useState, useMemo, useRef, useLayoutEffect, useEffect } = React
   const action = (text, fn, props) => h('button', { type: 'button', className: 'cb-btn', onClick: fn, ...props }, text)
+  const direction = (a, b) => tr('netDirection').replace(/\{(from|to)\}/g, (_, role) => nodePath(role === 'from' ? a : b))
 
   return function Network({ initialCardId, onOpen }) {
     const cards = controller.useStore(s => s.cards)
@@ -44,6 +45,8 @@ export function createNetworkView({ React, controller, tr, format }) {
     const [notice, setNotice] = useState('')
     const [undo, setUndo] = useState(null)
     const [busy, setBusy] = useState(false)
+    const markerId = 'cb-net-arrow-' + React.useId()
+    const markerEnd = 'url(#' + markerId + ')'
     const map = useRef(null), menu = useRef(null), handlers = useRef(null)
     const live = useRef(false), lock = useRef(false), focusAfter = useRef(null)
     const graph = useMemo(() => buildNetwork(cards, threads, edges, folded), [cards, threads, edges, folded])
@@ -124,7 +127,7 @@ export function createNetworkView({ React, controller, tr, format }) {
           setNotice(tr(verb === 'removeEdge' ? 'netAlreadyRemoved' : 'netExists'))
           return
         }
-        setNotice(tr(verb === 'removeEdge' ? 'netRemoved' : 'netAdded') + ' · ' + nodePath(a) + ' ↔ ' + nodePath(b))
+        setNotice(tr(verb === 'removeEdge' ? 'netRemoved' : 'netAdded') + ' · ' + direction(a, b))
         setUndo(verb === 'removeEdge' ? receipt.edge : null)
       } catch (error) {
         if (live.current) setNotice(error?.message || tr('errGeneric'))
@@ -137,7 +140,7 @@ export function createNetworkView({ React, controller, tr, format }) {
       const a = graph.nodes.get(from), b = graph.nodes.get(to)
       cancel()
       if (!a?.writable || !b?.writable || from === to) { setNotice(tr('netChooseDifferent')); return }
-      const existing = graph.links.find(link => (link.a === a && link.b === b) || (link.a === b && link.b === a))
+      const existing = graph.links.find(link => link.a === a && link.b === b)
       if (existing) { setSelectedEdge(existing.edge.id); setNotice(tr('netExists')); return }
       void write('addEdge', a, b)
     }
@@ -192,7 +195,7 @@ export function createNetworkView({ React, controller, tr, format }) {
       }
     }
     handlers.current = {
-      pending: () => Boolean(source), origin: id => layout.boxes.get(id), cancel, connect, move, context,
+      pending: () => source?.key, origin: id => layout.boxes.get(id), cancel, connect, move, context,
       preview(key, point) {
         if (lock.current) return
         if (key) { setPending(key); setNotice(''); setSelectedEdge(null) }
@@ -200,47 +203,55 @@ export function createNetworkView({ React, controller, tr, format }) {
       },
     }
     function pathFor(link, index) {
-      const a = graph.nodes.get(link.a.representative), b = graph.nodes.get(link.b.representative)
-      const d = wirePath(portPoint(a, scene), portPoint(b, scene), scene, index)
-      if (!d) return null
+      const { start: a, end: b } = link
+      const route = wireRoute(portPoint(a, scene), portPoint(b, scene), scene, index, link.lane)
+      if (!route) return null
+      const { d, arrow } = route
       const emphasized = activeLink ? activeLink === link : a.key === picked || b.key === picked
-      return h('g', { key: link.edge.id },
+      const muted = !emphasized && Boolean(activeLink || picked) || undefined
+      return h('g', { key: link.edge.id, 'data-from': link.a.key, 'data-to': link.b.key },
         h('path', { d, className: 'cb-wire', 'data-emphasis': emphasized || undefined,
-          'data-muted': !emphasized && Boolean(activeLink || picked) || undefined,
-          'data-proxy': a !== link.a || b !== link.b || undefined }),
+          'data-muted': muted,
+          'data-proxy': a !== link.a || b !== link.b || undefined, markerEnd }),
         h('path', { d, className: 'cb-wire-hit', 'data-edge': link.edge.id, onClick: () => {
           if (handlers.current.pending()) { cancel(); return }
           setSelectedEdge(link.edge.id); setPicked(null); setNotice('')
-        } }))
+        } }),
+        arrow && h('path', { className: 'cb-wire-mid-arrow', d: 'M -7 -6 L 7 0 L -7 6 L -4 0 Z',
+          transform: 'translate(' + arrow.x + ' ' + arrow.y + ') rotate(' + arrow.angle + ')', 'data-muted': muted }))
     }
     function renderCard({ card, rows }) {
       const box = scene.boxes.get(card.id)
       const groupId = cardGroupId(card, groups)
       const group = format.groupLabel(groupId, groups)
-      return h('article', { key: card.id, className: 'cb-network-card', 'aria-label': card.title,
+      return h('article', { key: card.id, className: 'cb-network-card', 'aria-label': rows[0].title,
         'data-card-id': card.id, 'data-left': box.left || undefined, style: { left: box.x, top: box.y, width: box.width,
           '--cb-net-kind': format.kindColor(groupId) } },
         rows.map(row => {
           const root = row.index === 0
-          const linkedTarget = source && row.connections.some(link =>
-            (link.a === source && link.b === row) || (link.b === source && link.a === row))
+          const linkedTarget = source && row.connections.some(link => link.a === source && link.b === row)
+          const hidden = row.hiddenIn || row.hiddenOut || row.hiddenInside
+          const counts = hidden ? [[row.hiddenIn, 'netHiddenIn'], [row.hiddenOut, 'netHiddenOut'], [row.hiddenInside, 'netHiddenInside']]
+            .filter(([n]) => n).map(([n, label]) => tr(label).replace('{n}', String(n))) : []
+          const groupTag = root && h('small', { className: 'cb-net-group', title: group }, group)
           const toggleText = tr(folded.has(row.key) ? 'treeExpand' : 'treeCollapse').replace('{title}', () => row.title)
           const choose = () => source ? connect(source.key, row.key) : focus(row)
           return h('div', { key: row.key, className: 'cb-net-row', 'data-network-row': row.key,
             'data-selected': row.key === picked || undefined, style: { '--cb-depth': Math.min(5, row.depth) } },
             row.hasChildren ? action(folded.has(row.key) ? '▸' : '▾', () => toggle(row), { className: 'cb-net-fold',
-              'data-fold': row.key, 'aria-expanded': !folded.has(row.key), 'aria-label': toggleText, title: toggleText }) :
+              'data-fold': row.key, 'aria-expanded': !folded.has(row.key), 'aria-label': toggleText, title: toggleText,
+              'aria-description': hidden ? counts.join(' · ') : undefined }) :
               h('span', { className: 'cb-net-branch', 'aria-hidden': true }, root ? '' : '└'),
             action(row.title, choose, { className: 'cb-net-title', 'data-select': row.key, 'data-grip': root ? card.id : undefined,
               title: root ? tr('netMoveTitle') : nodePath(row), onKeyDown: root ? e => {
                 const delta = { ArrowLeft: [-1,0], ArrowRight: [1,0], ArrowUp: [0,-1], ArrowDown: [0,1] }[e.key]
                 if (delta) { e.preventDefault(); const step = e.shiftKey ? 32 : 8; move(card.id, step * delta[0], step * delta[1], box, true) }
               } : undefined }),
-            root && h('small', { className: 'cb-net-group', title: group }, group),
-            row.hiddenEdges.size > 0 && h('small', { className: 'cb-net-count', title: tr('netHidden') },
-              tr('netHiddenCount').replace('{n}', String(row.hiddenEdges.size))),
+            hidden ? h('span', { className: 'cb-net-meta' }, groupTag,
+              h('small', { className: 'cb-net-count', title: counts.join(' · ') }, counts.map(label => h('span', { key: label }, label)))) : groupTag,
             action(null, () => start(row.key), { className: 'cb-net-port', 'data-port': row.key, disabled: busy || !row.writable,
-              'aria-label': tr('netPort') + ' · ' + nodePath(row) + (linkedTarget ? ' · ' + tr('netExists') : ''),
+              'aria-label': tr(!source ? 'netStartPort' : source === row ? 'netSourcePort' : 'netEndPort') + ' · ' + nodePath(row) +
+                (linkedTarget ? ' · ' + tr('netExists') : ''),
               'aria-pressed': row.key === pending, 'data-existing': linkedTarget || undefined,
               'data-wired': row.connections.length > 0 || undefined }))
         }))
@@ -252,28 +263,36 @@ export function createNetworkView({ React, controller, tr, format }) {
     return h('section', { className: 'cb-network', 'aria-label': tr('treeNetwork') },
       h('style', null, styles),
       h('div', { className: 'cb-network-tools' },
+        h('p', null, tr('netHint')),
         action(tr('netLinks') + ' · ' + graph.links.length, () => setShowList(!showList), { 'aria-expanded': showList })),
       showList && h('div', { className: 'cb-network-links' },
         !graph.links.length && h('p', null, tr('netEmpty')),
-        graph.links.map(link => h('div', { key: link.edge.id, className: 'cb-network-link' },
-          action(nodePath(link.a), () => focus(link.a), { className: 'cb-link' }), '↔',
-          action(nodePath(link.b), () => focus(link.b), { className: 'cb-link' }),
+        graph.links.map(link => h('div', { key: link.edge.id, className: 'cb-network-link', role: 'group', 'aria-label': direction(link.a, link.b) },
+          action(nodePath(link.a), () => focus(link.a), { className: 'cb-link', 'aria-label': tr('netSourcePort') + ' · ' + nodePath(link.a) }),
+          h('span', { 'aria-hidden': true }, '→'),
+          action(nodePath(link.b), () => focus(link.b), { className: 'cb-link', 'aria-label': tr('netTarget') + ' · ' + nodePath(link.b) }),
           action(tr('netRemove'), () => write('removeEdge', link.a, link.b), { disabled: busy,
-            'aria-label': tr('netRemove') + ' · ' + edgeName(link) })))),
+            'aria-label': tr('netRemove') + ' · ' + direction(link.a, link.b) })))),
       h('div', { ref: map, className: 'cb-network-map', style: { height } },
-        h('svg', { className: 'cb-network-wires', 'aria-hidden': true }, wireElements,
-          preview && h('path', { className: 'cb-wire cb-wire-preview', d: 'M ' + preview.x + ' ' + preview.y + ' L ' + cursor.x + ' ' + cursor.y })),
+        h('svg', { className: 'cb-network-wires', 'aria-hidden': true },
+          h('defs', null, h('marker', { id: markerId, viewBox: '0 0 10 10', refX: 10, refY: 5,
+            markerWidth: 10, markerHeight: 10, markerUnits: 'userSpaceOnUse', orient: 'auto' },
+          h('path', { d: 'M0 0 L10 5 L0 10 L2 5 Z', className: 'cb-wire-arrow' }))),
+          wireElements, preview && h('path', { className: 'cb-wire cb-wire-preview', markerEnd,
+            d: 'M ' + preview.x + ' ' + preview.y + ' L ' + cursor.x + ' ' + cursor.y })),
         graph.boxes.map(renderCard)),
       h('div', { className: 'cb-network-actions' },
         h('p', { role: 'status' }, notice || (source ? tr('netLinking').replace('{title}', () => nodePath(source)) :
-          activeLink ? edgeName(activeLink) : selected ? nodePath(selected) : tr('netHint'))),
+          activeLink ? direction(activeLink.a, activeLink.b) : selected ? nodePath(selected) : '')),
         source ? action(tr('cancel'), cancel) : activeLink ? action(tr('netRemove'), () => write('removeEdge', activeLink.a, activeLink.b), { disabled: busy }) :
           selected && h(React.Fragment, null, action(tr('netOpen'), () => onOpen(selected.endpoint, false)),
             selected.writable && action(tr('treeAddChild'), () => onOpen(selected.endpoint, true))),
-        undoA?.writable && undoB?.writable && canUndo && action(tr('undo'), () => write('addEdge', undoA, undoB, undo.rev), { disabled: busy })),
+        undoA?.writable && undoB?.writable && canUndo && action(tr('undo'), () => write('addEdge', undoA, undoB, undo.rev),
+          { disabled: busy, title: direction(undoA, undoB) })),
       chooseLinks?.length > 0 && h('section', { ref: menu, role: 'dialog', 'aria-label': tr('netChooseLink'), className: 'cb-network-menu',
         style: { left: choices.x, top: choices.y, maxHeight: choices.maxHeight } },
         h('strong', null, tr('netChooseLink')), chooseLinks.map(link => action(edgeName(link), () => write('removeEdge', link.a, link.b),
-          { key: link.edge.id, disabled: busy })), action(tr('cancel'), () => { setChoices(null); choices.origin?.focus() }, { className: 'cb-btn cb-network-keep' })))
+          { key: link.edge.id, disabled: busy, 'aria-label': direction(link.a, link.b) })),
+        action(tr('cancel'), () => { setChoices(null); choices.origin?.focus() }, { className: 'cb-btn cb-network-keep' })))
   }
 }

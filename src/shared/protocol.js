@@ -39,7 +39,7 @@ export const ERRORS = {
 /** The single domain declared by this plugin. */
 export const DOMAIN = {
   name: 'cardbench',
-  version: 3,
+  version: 4,
   table: 'cards',
   threads: 'threads',
 }
