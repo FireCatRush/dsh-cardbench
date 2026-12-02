@@ -1,7 +1,9 @@
 import { createTransport } from './transport.js'
 import { newRequestId } from './request-id.js'
 import { forkBlockReason } from './format.js'
-import { keepBoardOnArchive } from './archive-navigation.js'
+import { keepBoardOnArchive, stopArchiveNavigation } from './archive-navigation.js'
+import { archiveOutcomeFor, createArchiveRequests } from './archive-request.js'
+import { createOperations } from './operations.js'
 import { KINDS as KIND_ORDER, MAX_BODY, MAX_TITLE, ROUTES as API } from '../shared/protocol.js'
 import { ALL_GROUPS, DEFAULT_GROUPS, cardGroupId } from '../shared/groups.js'
 import { pendingThreadAction } from '../shared/thread-status.js'
@@ -26,6 +28,7 @@ function reconcileRead(records, initial, current) {
 export function createBoardController(React, tr, clientServices) {
 
   const { api, messageOf, readBoard, readLatestTurn } = createTransport(tr)
+  const archiveRequests = createArchiveRequests({ api, readBoard })
 
   // ---------------------------------------------------------------- store
   const viewKey = 'dsh-cardbench.view.v1'
@@ -79,7 +82,9 @@ export function createBoardController(React, tr, clientServices) {
     openCardId: null,
     drawerEdit: null,
     discussDraft: '',
-    discussBusy: false,
+    operations: Object.freeze({}),
+    archiveOperations: [],
+    archiveChecks: Object.create(null),
     discussMode: 'new',
     forkThreadId: null,
     renamingThread: null,
@@ -88,7 +93,6 @@ export function createBoardController(React, tr, clientServices) {
     showArchivedThreads: false,
     error: null,
     toast: null,
-    busy: false,
   }
 
   function getSnapshot() {
@@ -100,8 +104,9 @@ export function createBoardController(React, tr, clientServices) {
     return () => listeners.delete(listener)
   }
 
-  let composerAttempt
+  let composerAttempt, disposed = false
   function set(patch) {
+    if (disposed) return
     // Clearing the text explicitly abandons the original post, even if the user
     // types identical text next. Board refreshes never replace the composer text.
     if (patch.composer === '' && state.composer !== '') composerAttempt = undefined
@@ -114,6 +119,46 @@ export function createBoardController(React, tr, clientServices) {
   function useStore(select = getSnapshot) {
     const read = () => select(state)
     return React.useSyncExternalStore(subscribe, read, read)
+  }
+
+  const operations = createOperations(snapshot => set({ operations: snapshot }))
+  const cardKey = id => 'card:' + id
+  const remoteOperation = id => state.archiveOperations.find(operation => operation.cardId === id)
+  const cardOperation = id => state.operations[cardKey(id)] ?? remoteOperation(id) ?? (Object.hasOwn(state.archiveChecks, id) ? state.archiveChecks[id] : undefined)
+  const isCardBusy = id => Boolean(state.operations[cardKey(id)] || remoteOperation(id))
+  const isComposerBusy = () => Boolean(state.operations.composer)
+  const isGroupBusy = () => Boolean(state.operations.groups)
+
+  function mayWriteCard(id, verb, token, nodeId, retryingArchive = false) {
+    if (isCardBusy(id)) return false
+    const checkpoint = state.archiveChecks[id]
+    if (!retryingArchive && checkpoint && !['changed', 'missing'].includes(checkpoint.outcome) &&
+        ['archive', 'restore', 'archiveThread', 'restoreThread', 'restoreNativeSession'].includes(verb)) {
+      const target = archiveTargets.get(id)
+      const row = target && archiveRow(target)
+      // A persisted, interrupted node transition can be retried or reversed on
+      // that same binding. Another node must not overwrite its recovery controls.
+      if (checkpoint.outcome !== 'pending' || target?.kind !== 'thread' || !nodeId || nodeId !== row?.id ||
+          target.record.sessionId !== row.sessionId || pendingThreadAction(row) !== target.action) return false
+    }
+    const deletion = state.deletions.find(plan => plan.cardId === id)
+    if (deletion) return verb === 'deleteNode' && deletion.token === token
+    const card = findCard(id)
+    if (!card) return verb === 'deleteNode' && Boolean(token)
+    if (card.pendingAction && card.pendingAction !== verb) return false
+    if (card.status === 'archived' && verb !== 'restore' && verb !== 'deleteNode') return false
+    return !card.pendingDiscussion || !['archive', 'restore', 'deleteNode', 'discuss'].includes(verb)
+  }
+  async function cardWrite(ids, verb, task, { required = false, nodeId, token } = {}) {
+    if (ids.some(id => !mayWriteCard(id, verb, token))) {
+      if (required) throw new Error(tr('operationUnavailable'))
+      return
+    }
+    return operations.run(ids.map(cardKey), { verb, ...(nodeId ? { nodeId } : {}) }, task)
+  }
+  function activeNode(cardId, nodeId) {
+    const row = getNodesFor(cardId).find(node => node.id === nodeId)
+    return row ? !row.archivedAt && !pendingThreadAction(row) : nodeId === cardId
   }
 
   // DSH owns this set. Workspace renames, pins and ordering changes do not affect Cardbench.
@@ -155,6 +200,7 @@ export function createBoardController(React, tr, clientServices) {
   // The host unmounts the panel on navigation but keeps this controller and its drafts.
   function leavePage() {
     navigationVersion++
+    stopArchiveNavigation(clientServices)
     if (state.deleteTarget) set({ deleteTarget: null })
   }
 
@@ -191,9 +237,10 @@ export function createBoardController(React, tr, clientServices) {
   }
 
   let toastTimer = null
-  function showToast(message, actionLabel, action) {
+  function showToast(message, actionLabel, action, cardId) {
+    if (disposed) return
     if (toastTimer !== null) clearTimeout(toastTimer)
-    set({ toast: { message, actionLabel, action } })
+    set({ toast: { message, actionLabel, action, ...(cardId ? { cardId } : {}) } })
     toastTimer = setTimeout(() => {
       toastTimer = null
       set({ toast: null })
@@ -257,64 +304,80 @@ export function createBoardController(React, tr, clientServices) {
     }
   }
 
+  function hostArchives(data) {
+    const next = (data.archiveOperations ?? []).map(row => {
+      const previous = state.archiveOperations.find(op => op.cardId === row.cardId && op.nodeId === row.nodeId && op.verb === row.verb)
+      return previous ?? Object.freeze({ ...row, phase: 'requesting' })
+    })
+    return next.length === state.archiveOperations.length && next.every((row, i) => row === state.archiveOperations[i])
+      ? state.archiveOperations : next
+  }
+
+  let readOrder = 0, lastAcceptedRead = 0, archiveFacts = {}
+  function acceptBoard(data, initial, etag, order) {
+    if (!Array.isArray(data?.cards) || ['threads', 'groups', 'positions', 'edges', 'deletions', 'archiveOperations'].some(
+      field => data[field] !== undefined && !Array.isArray(data[field]))) {
+      throw new Error(tr('errBoardFormat'))
+    }
+    if (order < lastAcceptedRead) return
+    lastAcceptedRead = order
+    archiveFacts = { archiveOperations: data.archiveOperations, nativeArchiveStatus: data.nativeArchiveStatus }
+    const cards = sortCards(reconcileRead(data.cards, initial.cards, state.cards))
+    const canCacheSnapshot = boardTables.every(key => initial[key] === state[key])
+    const lostOpenCard = state.openCardId && !cards.some(card => card.id === state.openCardId)
+    if (lostOpenCard) navigationVersion++
+    set({
+      phase: 'ready',
+      ...(state.phase === 'error' ? { error: null } : {}),
+      ...(lostOpenCard ? { openCardId: null, drawerEdit: null, drawerError: null } : {}),
+      cards,
+      threads: reconcileRead(data.threads ?? [], initial.threads, state.threads),
+      positions: reconcileRead(data.positions ?? [], initial.positions, state.positions),
+      edges: reconcileRead(data.edges ?? [], initial.edges, state.edges),
+      deletions: data.deletions ?? [],
+      archiveOperations: hostArchives(data),
+      kinds: Array.isArray(data?.kinds) && data.kinds.length > 0 ? data.kinds : KIND_ORDER.slice(),
+      ...groupState(reconcileRead(data.groups ?? DEFAULT_GROUPS, initial.groups, state.groups)),
+    })
+    boardETag = canCacheSnapshot ? etag : undefined
+    for (const [id, target] of archiveTargets) {
+      const outcome = archiveOutcomeFor(target, archiveRow(target), data)
+      if (outcome === 'confirmed' || outcome === 'missing') rememberArchive(id, target)
+      else if (outcome !== 'unknown' && outcome !== state.archiveChecks[id]?.outcome) rememberArchive(id, target, outcome)
+    }
+  }
+
   let latestRead = 0
   async function load({ background = false, signal } = {}) {
     if (background && state.phase === 'loading') return
     const request = ++latestRead
+    const order = ++readOrder
     const initial = state
     if (!background) set({ phase: 'loading', error: null })
     try {
       const result = await readBoard(boardETag, signal)
-      if (request !== latestRead || signal?.aborted) return
+      if (request !== latestRead || order < lastAcceptedRead || signal?.aborted) return
       if (result.unchanged) {
         if (state.phase !== 'ready') set({ phase: 'ready', error: null })
         return
       }
-      const { data } = result
-      if (!Array.isArray(data?.cards) || ['threads', 'groups', 'positions', 'edges', 'deletions'].some(
-        field => data[field] !== undefined && !Array.isArray(data[field]))) {
-        throw new Error(tr('errBoardFormat'))
-      }
-      const cards = sortCards(reconcileRead(data.cards, initial.cards, state.cards))
-      const canCacheSnapshot = boardTables.every(key => initial[key] === state[key])
-      const lostOpenCard = state.openCardId && !cards.some(card => card.id === state.openCardId)
-      if (lostOpenCard) navigationVersion++
-      set({
-        phase: 'ready',
-        ...(state.phase === 'error' ? { error: null } : {}),
-        ...(lostOpenCard ? { openCardId: null, drawerEdit: null, drawerError: null } : {}),
-        cards,
-        threads: reconcileRead(data.threads ?? [], initial.threads, state.threads),
-        positions: reconcileRead(data.positions ?? [], initial.positions, state.positions),
-        edges: reconcileRead(data.edges ?? [], initial.edges, state.edges),
-        deletions: data.deletions ?? [],
-        kinds: Array.isArray(data?.kinds) && data.kinds.length > 0 ? data.kinds : KIND_ORDER.slice(),
-        ...groupState(reconcileRead(data.groups ?? DEFAULT_GROUPS, initial.groups, state.groups)),
-      })
-      boardETag = canCacheSnapshot ? result.etag : undefined
+      acceptBoard(result.data, initial, result.etag, order)
     } catch (error) {
-      if (request === latestRead && !signal?.aborted && (!background || !state.cards.length)) {
+      if (request === latestRead && order >= lastAcceptedRead && !signal?.aborted && (!background || !state.cards.length)) {
         set({ phase: 'error', error: messageOf(error) })
       }
     }
   }
 
-  let pendingWrites = 0
-  async function send(verb, payload, ifRev) {
-    pendingWrites++
-    if (pendingWrites === 1) set({ busy: true })
-    try {
-      const body = { verb, payload }
-      if (ifRev !== undefined) body.ifRev = ifRev
-      return await api(API.dispatch, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(body),
-      })
-    } finally {
-      pendingWrites--
-      if (pendingWrites === 0) set({ busy: false })
-    }
+  function send(verb, payload, ifRev) {
+    const body = { verb, payload, ifRev }
+    return post(API.dispatch, body)
+  }
+  async function post(path, body) {
+    const signal = operations.signal
+    const result = await api(path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal })
+    signal.throwIfAborted()
+    return result
   }
 
   function rememberDeletion(plan) {
@@ -354,6 +417,7 @@ export function createBoardController(React, tr, clientServices) {
     // Invalidate older reads before pruning confirmed removals. The fresh board also
     // provides promoted roots, updated parent links and rewritten graph endpoints.
     latestRead++
+    lastAcceptedRead = ++readOrder
     boardETag = undefined
     set({
       cards: data.deletedCard ? state.cards.filter(card => card.id !== cardId) : state.cards,
@@ -364,7 +428,7 @@ export function createBoardController(React, tr, clientServices) {
     })
     if (data.deletedCard && state.openCardId === cardId) closeDrawer()
     showToast(tr('nodeDeleted').replace('{title}', () => plan.title), null, null)
-    await load()
+    await load({ background: true })
     return data
   }
 
@@ -375,11 +439,10 @@ export function createBoardController(React, tr, clientServices) {
     }
   }
 
-  const movingCards = new Set()
-  async function moveCard(id, x, y, ifRev) {
-    const card = findCard(id)
-    if (card?.status !== 'active' || card.pendingAction || movingCards.has(id)) return
-    movingCards.add(id)
+  function moveCard(id, x, y, ifRev) {
+    return cardWrite([id], 'moveCard', () => placeCard(id, x, y, ifRev))
+  }
+  async function placeCard(id, x, y, ifRev) {
     try {
       const result = await send('moveCard', { id, x, y }, ifRev)
       if (result?.position?.id !== id || !Number.isInteger(result.position.rev)) throw new Error(tr('errIncompleteResponse'))
@@ -388,8 +451,6 @@ export function createBoardController(React, tr, clientServices) {
       if (error.data?.position?.id === id) mergePosition(error.data.position)
       else void load({ background: true })
       showToast(error.code === 'stale_revision' ? tr('canvasConflict') : messageOf(error), null, null)
-    } finally {
-      movingCards.delete(id)
     }
   }
 
@@ -440,7 +501,7 @@ export function createBoardController(React, tr, clientServices) {
     const version = navigationVersion
     const focus = globalThis.document?.activeElement
     const { title, body, sizeError } = splitNote(draft)
-    if (!title || sizeError || state.busy) return
+    if (!title || sizeError) return
     const placement = state.view === 'canvas' && elements.canvasPlacement?.()
     // Snapshot the submitted group. A concurrent deletion can reset the picker to
     // ungrouped while the original write is committed but still unacknowledged.
@@ -548,7 +609,7 @@ export function createBoardController(React, tr, clientServices) {
 
   async function saveDrawerEdit() {
     const edit = state.drawerEdit
-    if (!edit || state.busy) return
+    if (!edit) return
     const { card, field, value, kind } = edit
     const changes = {}
     if (field === 'title') {
@@ -601,11 +662,7 @@ export function createBoardController(React, tr, clientServices) {
   async function chatWithNode(cardId, nodeId, message, isCurrent = () => true) {
     let data
     try {
-      data = await api(API.discuss, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ cardId, nodeId, message }),
-      })
+      data = await post(API.discuss, { cardId, nodeId, message })
     } catch (error) {
       // A failed first prompt can still leave a valid, resumable native session.
       applyBinding(error.data)
@@ -630,46 +687,148 @@ export function createBoardController(React, tr, clientServices) {
     else showToast(message, null, null)
   }
 
-  async function changeThreadStatus(thread, verb) {
-    const version = navigationVersion
-    if (isCurrentDetail(version, thread.cardId) && state.drawerError) set({ drawerError: null })
-    const finishNavigation = verb === 'archiveThread' && thread.sessionId
-      ? keepBoardOnArchive(clientServices, [thread.sessionId]) : undefined
-    try {
-      const data = await send(verb, { id: thread.id }, thread.rev)
-      if (data?.thread?.id !== thread.id) throw new Error(tr('errIncompleteResponse'))
-      setThread(data.thread)
-      if (verb === 'archiveThread') {
-        showToast(tr(thread.sessionId ? 'toastThreadArchived' : 'toastDraftArchived'), tr('undo'), () => changeThreadStatus(data.thread, 'restoreThread'))
-      }
-    } catch (error) {
-      reportThreadError(error, thread, version)
-      // A lost response or older host can leave a durable intent without a thread in the error.
-      if (!error.data?.thread) void load({ background: true })
-    } finally { finishNavigation?.() }
+  const archiveTargets = new Map()
+  function rememberArchive(id, target, outcome) {
+    const archiveChecks = Object.assign(Object.create(null), state.archiveChecks)
+    if (outcome) {
+      archiveTargets.set(id, target)
+      archiveChecks[id] = Object.freeze({ ...archiveDetails(target), cardId: id, phase: 'unknown', outcome })
+    } else {
+      archiveTargets.delete(id)
+      delete archiveChecks[id]
+    }
+    set({ archiveChecks })
   }
 
-  const nativeRestores = new Map()
-  async function restoreNativeSession(thread) {
-    const card = findCard(thread.cardId)
-    const binding = getNodesFor(thread.cardId).find(node => node.id === thread.id)
-    if (card?.status !== 'active' || card.pendingAction || !binding?.sessionId ||
-      binding.sessionId !== thread.sessionId || binding.archivedAt) {
-      throw new Error(tr('nativeRestoreUnavailable'))
+  function archiveDetails({ kind, record, action }) {
+    if (kind === 'card') return { verb: action }
+    return { verb: kind === 'native' ? 'restoreNativeSession' : action + 'Thread', nodeId: record.id }
+  }
+  function archiveRow(target) {
+    return target.kind === 'card' ? findCard(target.record.id) :
+      getNodesFor(target.record.cardId).find(thread => thread.id === target.record.id)
+  }
+  function reportArchiveError(error, target, version) {
+    const { kind, record } = target
+    if (kind === 'thread') {
+      if (version === navigationVersion && archiveRow(target)) return reportThreadError(error, record, version)
+      if (error.data?.thread?.id === record.id) setThread(error.data.thread)
+      if (error.data?.card?.id === record.cardId) upsert(error.data.card)
+      return
     }
-    const { sessionId } = binding
-    if (nativeRestores.has(sessionId)) return nativeRestores.get(sessionId)
-    if (!isSessionArchived(sessionId)) return
-    const request = send('restoreNativeSession', { id: thread.id }, thread.rev).then(applyBinding).catch(error => {
-      applyBinding(error.data)
+    if (kind === 'native') {
+      if (error.data?.thread?.id === record.id) setThread(error.data.thread)
       if (error.code === 'session_missing') throw new Error(tr('turnSessionMissing'))
       if (error.code === 'session_sync_failed') throw new Error(tr('nativeRestoreFailed'))
       if (error.code === 'stale_revision') throw new Error(tr('nodeChanged'))
-      throw new Error(messageOf(error))
-    })
-    nativeRestores.set(sessionId, request)
-    try { await request } finally { nativeRestores.delete(sessionId) }
+      throw error
+    }
+    if (error.data?.card) upsert(error.data.card)
+    if (!findCard(record.id)) return
+    const failures = error.data?.failedThreads || []
+    const detail = failures.map(row => row.title + ' — ' + (row.code === 'workspace/session-active' ? tr('sessionRunning') : row.message || tr('errGeneric'))).join('\n')
+    const message = error.code === 'session_sync_failed' ? [tr('syncFailed'), detail || messageOf(error)].join('\n') : messageOf(error)
+    set({ noteErrors: { ...state.noteErrors, [record.id]: message } })
   }
+
+  async function observeArchive(target, handle, checking) {
+    const { kind, record, action } = target
+    const cardId = kind === 'card' ? record.id : record.cardId
+    const version = navigationVersion
+    let initial = state, order = checking ? ++readOrder : 0
+    function beginCheck() {
+      initial = state
+      order = ++readOrder
+      handle.setPhase('confirming')
+    }
+    const ids = kind === 'card' ? getThreadsFor(cardId).map(row => row.sessionId) : [record.sessionId].filter(Boolean)
+    const stopNavigation = !checking && action === 'archive' ? keepBoardOnArchive(clientServices, ids) : undefined
+    try {
+      const result = checking ? await archiveRequests.check(target, handle) : await archiveRequests.run(target, {
+        ...handle, onChecking: beginCheck, onWriteEnd: confirmed => stopNavigation?.(!confirmed),
+      })
+      if (handle.signal.aborted || result.outcome === 'cancelled') return
+      const superseded = result.snapshot && order < lastAcceptedRead
+      if (result.snapshot && !superseded) acceptBoard(result.snapshot, initial, undefined, order)
+      const current = archiveRow(target)
+      // A newer local snapshot may already contain a later external restore,
+      // deletion, or a promoted binding. Its state wins over an older receipt.
+      if (!current || current.cardId !== record.cardId || (kind !== 'card' && current.sessionId !== record.sessionId)) {
+        rememberArchive(cardId, target)
+        return
+      }
+      if (superseded || (result.row && current.rev > result.row.rev)) {
+        const observed = archiveOutcomeFor(target, current, archiveFacts)
+        rememberArchive(cardId, target, observed === 'confirmed' ? undefined : observed)
+        return
+      }
+      if (result.row && !result.snapshot) {
+        if (kind === 'card') upsert(result.row)
+        else setThread(result.row)
+      }
+      if (result.outcome !== 'confirmed') {
+        rememberArchive(cardId, target, result.outcome)
+        return
+      }
+      rememberArchive(cardId, target)
+      if (version !== navigationVersion) return
+      if (kind === 'card') {
+        if (state.openCardId === cardId && state.boardStatus !== result.row.status) closeDrawer()
+        if (action === 'archive') showToast(tr('toastArchived'), tr('undo'), () => changeNoteStatus(result.row, 'restore'), cardId)
+        else showToast(tr('toastRestored'), null, null)
+      } else if (kind === 'thread' && action === 'archive') {
+        showToast(tr(record.sessionId ? 'toastThreadArchived' : 'toastDraftArchived'), tr('undo'), () => changeThreadStatus(result.row, 'restoreThread'), cardId)
+      }
+    } catch (error) {
+      if (!handle.signal.aborted) reportArchiveError(error, target, version)
+    }
+  }
+
+  async function startArchive(target, retrying = false) {
+    const { kind, record, action } = target
+    const id = kind === 'card' ? record.id : record.cardId
+    const details = archiveDetails(target)
+    const current = archiveRow(target)
+    if (!current || !mayWriteCard(id, details.verb, undefined, details.nodeId, retrying)) return
+    if (kind !== 'card' && current.sessionId !== record.sessionId) return
+    if (kind === 'thread' && action === 'archive' && findCard(id).pendingDiscussion?.nodeId === record.id) return
+    if (kind === 'native') {
+      if (!current.sessionId || current.archivedAt && !pendingThreadAction(current)) throw new Error(tr('nativeRestoreUnavailable'))
+      if (!retrying && !isSessionArchived(current.sessionId)) return
+    }
+    return operations.run([cardKey(id)], details, handle => {
+      if (state.noteErrors[id]) {
+        const noteErrors = { ...state.noteErrors }
+        delete noteErrors[id]
+        set({ noteErrors })
+      }
+      if (state.drawerError && state.openCardId === id) set({ drawerError: null })
+      if (archiveTargets.has(id)) rememberArchive(id, target)
+      return observeArchive(target, handle, false)
+    })
+  }
+
+  function checkArchive(id) {
+    const target = archiveTargets.get(id)
+    if (!target || state.operations[cardKey(id)]) return
+    return operations.run([cardKey(id)], { ...archiveDetails(target), phase: 'confirming' }, handle => observeArchive(target, handle, true))
+  }
+  async function retryArchive(id) {
+    const target = archiveTargets.get(id)
+    if (!target || !['unchanged', 'pending', 'unknown'].includes(state.archiveChecks[id]?.outcome)) return
+    if (isCardBusy(id)) return
+    if (target.kind === 'native' && !isSessionArchived(target.record.sessionId)) {
+      // The UI workspace feed can lag the Host. Recheck this binding before an
+      // explicit retry when the feed says it is already restored.
+      await checkArchive(id)
+      if (archiveTargets.get(id) !== target || state.archiveChecks[id]?.outcome !== 'unchanged') return
+    }
+    const record = archiveRow(target)
+    if (record && record.sessionId === target.record.sessionId) return startArchive({ ...target, record }, true)
+  }
+  const changeNoteStatus = (card, action) => startArchive({ kind: 'card', record: card, action })
+  const changeThreadStatus = (thread, verb) => startArchive({ kind: 'thread', record: thread, action: verb === 'archiveThread' ? 'archive' : 'restore' })
+  const restoreNativeSession = thread => startArchive({ kind: 'native', record: thread, action: 'restore' })
 
   function startFork(thread) {
     const blocked = forkBlockReason(thread, isSessionArchived(thread.sessionId))
@@ -697,7 +856,7 @@ export function createBoardController(React, tr, clientServices) {
     const draft = state.renameDraft
     const title = draft.trim()
     const version = navigationVersion
-    if (!thread || !title || state.busy) return
+    if (!thread || !title) return
     const sameEditor = () => isCurrentDetail(version, thread.cardId) && state.renamingThread === thread
     try {
       const data = await send('renameThread', { id: thread.id, title }, thread.rev)
@@ -776,7 +935,7 @@ export function createBoardController(React, tr, clientServices) {
     const message = draft.trim()
     const version = navigationVersion
     const sourceThreadId = state.forkThreadId
-    if (!card || card.status !== 'active' || card.pendingAction || card.pendingDiscussion || message.length === 0 || state.discussBusy) return
+    if (!card || !message) return
     const forking = state.discussMode === 'fork' && sourceThreadId !== null
     if (forking) {
       const source = getThreadsFor(card.id).find(thread => thread.id === sourceThreadId)
@@ -786,16 +945,12 @@ export function createBoardController(React, tr, clientServices) {
         return
       }
     }
-    set({ discussBusy: true, drawerError: null })
+    set({ drawerError: null })
     try {
       const operationId = drawerRequestId(card.id, message, sourceThreadId)
       const payload = { cardId: card.id, message, operationId }
       if (forking) payload.sourceThreadId = sourceThreadId
-      const data = await api(API.discuss, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(payload),
-      })
+      const data = await post(API.discuss, payload)
       if (!data?.sessionId || typeof data.sessionId !== 'string') throw new Error(tr('errIncompleteResponse'))
       applyBinding(data)
       forgetAttempt(operationId)
@@ -815,20 +970,15 @@ export function createBoardController(React, tr, clientServices) {
           openSession(sessionId)
         })
       }
-    } finally {
-      set({ discussBusy: false })
     }
   }
 
   async function recoverDiscussion(card, recovery) {
     const pending = card.pendingDiscussion
-    if (!pending || state.discussBusy) return
-    set({ discussBusy: true, drawerError: null })
+    if (!pending || findCard(card.id)?.pendingDiscussion?.operationId !== pending.operationId) return
+    set({ drawerError: null })
     try {
-      const data = await api(API.discuss, {
-        method: 'POST', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ cardId: card.id, operationId: pending.operationId, recovery }),
-      })
+      const data = await post(API.discuss, { cardId: card.id, operationId: pending.operationId, recovery })
       if (data?.card?.id !== card.id || (recovery === 'resume' && typeof data.sessionId !== 'string')) {
         throw new Error(tr('errIncompleteResponse'))
       }
@@ -838,58 +988,72 @@ export function createBoardController(React, tr, clientServices) {
     } catch (error) {
       applyBinding(error.data)
       showToast(messageOf(error), null, null)
-    } finally { set({ discussBusy: false }) }
+    }
   }
 
-  async function changeNoteStatus(card, action) {
-    if (state.busy || state.discussBusy) return
-    const version = navigationVersion
-    const noteErrors = { ...state.noteErrors }
-    delete noteErrors[card.id]
-    set({ noteErrors })
-    const finishNavigation = action === 'archive'
-      ? keepBoardOnArchive(clientServices, getThreadsFor(card.id).map(thread => thread.sessionId)) : undefined
-    try {
-      const data = await send(action, { id: card.id }, card.rev)
-      upsert(data.card)
-      const current = findCard(card.id)
-      if (!current) return
-      if (state.openCardId === card.id && state.boardStatus !== current.status) closeDrawer()
-      if (action === 'archive') {
-        showToast(tr('toastArchived'), tr('undo'), () => changeNoteStatus(data.card, 'restore'))
-      } else {
-        showToast(tr('toastRestored'), null, null)
-      }
-    } catch (error) {
-      const current = error?.data?.card || card
-      if (error?.data?.card) upsert(current)
-      const failures = error?.data?.failedThreads || []
-      const detail = failures.map((thread) => {
-        const reason = thread.code === 'workspace/session-active'
-          ? tr('sessionRunning')
-          : thread.message || thread.code || tr('errGeneric')
-        return `${thread.title || thread.sessionId} — ${reason}`
-      }).join('\n')
-      const message = error?.code === 'session_sync_failed'
-        ? [tr('syncFailed'), detail || messageOf(error)].join('\n')
-        : messageOf(error)
-      // Undo can fail while the archived note is outside the current view.
-      if (version === navigationVersion && state.boardStatus !== current.status) changeBoardStatus(current.status)
-      set({ noteErrors: { ...state.noteErrors, [card.id]: message } })
-    } finally { finishNavigation?.() }
+  function disposeOperations() {
+    if (disposed) return
+    archiveTargets.clear()
+    set({ archiveChecks: Object.create(null), archiveOperations: [] })
+    operations.dispose()
+    disposed = true
+    clearTimeout(toastTimer)
+    stopArchiveNavigation(clientServices)
   }
   return {
-    changeView, changeBoardStatus, showBoard, openIdeaTree, leavePage,
-    changeEdge,
-    createIdeaNode, chatWithNode, readLatestTurn, getNodesFor, getSnapshot, set, useStore, load,
-    planNodeDeletion, deleteNode,
-    splitNote, focusComposer, createNote, findCard, openCard, moveCard,
-    closeDrawer, beginDrawerEdit, changeDrawerEdit, cancelDrawerEdit, saveDrawerEdit,
+    getSnapshot, useStore, set, load, getNodesFor, getThreadsFor, findCard, readLatestTurn,
+    changeView, changeBoardStatus, showBoard, openIdeaTree, leavePage, openCard, closeDrawer,
+    openSession, openProject, followSessionArchives, isSessionArchived, filterGroup,
+    elements, KIND_ORDER, splitNote, focusComposer, beginDrawerEdit, changeDrawerEdit, cancelDrawerEdit,
+    startFork, cancelFork, startRename, cancelRename, planNodeDeletion,
+    cardOperation, isCardBusy, isComposerBusy, isGroupBusy, mayWriteCard, disposeOperations,
+    changeNoteStatus, checkArchive, retryArchive, restoreNativeSession, moveCard,
     archiveThread: thread => changeThreadStatus(thread, 'archiveThread'),
     restoreThread: thread => changeThreadStatus(thread, 'restoreThread'),
-    followSessionArchives, isSessionArchived, restoreNativeSession,
-    startFork, cancelFork, startRename, cancelRename,
-    saveRename, openSession, openProject, submitDiscussion, recoverDiscussion, changeNoteStatus,
-    elements, KIND_ORDER, getThreadsFor, filterGroup, writeGroup, moveToGroup,
+
+    createNote() {
+      return operations.run(['composer'], { verb: 'create' }, createNote)
+    },
+    async writeGroup(verb, payload, ifRev) {
+      if (isGroupBusy()) throw new Error(tr('operationUnavailable'))
+      return operations.run(['groups'], { verb }, () => writeGroup(verb, payload, ifRev))
+    },
+    moveToGroup(card, groupId) {
+      return cardWrite([card.id], 'update', () => moveToGroup(card, groupId), { required: true })
+    },
+    saveDrawerEdit() {
+      return cardWrite([state.drawerEdit?.card.id], 'update', saveDrawerEdit)
+    },
+    saveRename() {
+      const thread = state.renamingThread
+      if (!thread || !activeNode(thread.cardId, thread.id)) return
+      return cardWrite([thread.cardId], 'renameThread', saveRename, { nodeId: thread.id })
+    },
+    async createIdeaNode(cardId, parent, title, nodeId) {
+      const parentId = parent ?? cardId
+      if (!activeNode(cardId, parentId)) throw new Error(tr('operationUnavailable'))
+      return cardWrite([cardId], 'createNode', () => createIdeaNode(cardId, parentId, title, nodeId), {
+        required: true, nodeId: parentId,
+      })
+    },
+    async chatWithNode(cardId, nodeId, message, isCurrent) {
+      if (!activeNode(cardId, nodeId)) throw new Error(tr('operationUnavailable'))
+      return cardWrite([cardId], 'discuss', () => chatWithNode(cardId, nodeId, message, isCurrent), { required: true, nodeId })
+    },
+    submitDiscussion() {
+      return cardWrite([state.openCardId], 'discuss', submitDiscussion)
+    },
+    recoverDiscussion(card, recovery) {
+      return cardWrite([card.id], 'recoverDiscussion', () => recoverDiscussion(card, recovery))
+    },
+    deleteNode(plan) {
+      return cardWrite([plan.cardId], 'deleteNode', () => deleteNode(plan), {
+        required: true, nodeId: plan.nodeId, token: plan.token,
+      })
+    },
+    async changeEdge(verb, a, b, expectedRev) {
+      if (!activeNode(a.cardId, a.nodeId) || !activeNode(b.cardId, b.nodeId)) return null
+      return cardWrite([a.cardId, b.cardId], verb, () => changeEdge(verb, a, b, expectedRev))
+    },
   }
 }

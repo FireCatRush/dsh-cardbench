@@ -17,6 +17,8 @@ export function createGroupPicker({ React, controller, tr, format }) {
     const available = s.groups.filter(group => !group.deleted)
     const label = id => format.groupLabel(id, s.groups)
     const isFilter = mode === 'filter'
+    const cardBusy = card && !controller.mayWriteCard(card.id, 'update')
+    const groupBusy = controller.isGroupBusy()
     const heading = tr(isFilter ? 'filterGroups' : 'chooseGroup')
     const counts = React.useMemo(() => {
       const byGroup = new Map()
@@ -44,7 +46,7 @@ export function createGroupPicker({ React, controller, tr, format }) {
       const version = latest.current
       if (mode === 'card') {
         try {
-          if (s.busy) return
+          if (!controller.mayWriteCard(originalCard.current.id, 'update')) return
           if (id !== value) await controller.moveToGroup(originalCard.current, id)
         } catch (reason) {
           if (version !== latest.current) return
@@ -111,7 +113,7 @@ export function createGroupPicker({ React, controller, tr, format }) {
 
     const requestId = React.useRef(null)
     async function submit() {
-      if (s.busy) return
+      if (controller.isGroupBusy()) return
       const version = latest.current
       try {
         let group
@@ -147,7 +149,7 @@ export function createGroupPicker({ React, controller, tr, format }) {
       const count = isFilter ? counts.get(id)?.[s.boardStatus] ?? 0 : null
       return button(h(React.Fragment, null, h('span', {className:'cb-group-name'}, text),
         count !== null && h('small', null, count), h('span', {'aria-hidden':true}, value === id ? '✓' : '')), () => choose(id),
-      { key:id ?? 'ungrouped', role:'option', 'aria-selected':value === id, className:'cb-group-option' })
+      { key:id ?? 'ungrouped', role:'option', 'aria-selected':value === id, disabled:Boolean(cardBusy), className:'cb-group-option' })
     }
     function keys(event) {
       if (event.nativeEvent?.isComposing) return
@@ -174,16 +176,16 @@ export function createGroupPicker({ React, controller, tr, format }) {
       const impact = { name: label(base.id), ...members }
       body = h(React.Fragment, null, h('p', null, tr('deleteGroupImpact').replace(/\{(name|active|archived)\}/g, (_, key) => impact[key])),
         h('div', {className:'cb-group-footer'}, button(tr('cancel'), back, {'data-initial':''}),
-          button(tr('confirmDeleteGroup'), submit, {disabled:s.busy})))
+          button(tr('confirmDeleteGroup'), submit, {disabled:groupBusy})))
     } else if (page) {
       body = h(React.Fragment, null,
         h('label', {className:'cb-group-field'}, tr('groupName'), h('input', {value:name,maxLength:MAX_GROUP_NAME,
-          readOnly:s.busy,onChange:event => setName(event.target.value),onKeyDown:event => {
+          readOnly:groupBusy,onChange:event => setName(event.target.value),onKeyDown:event => {
             if (event.key === 'Enter' && name.trim() && !event.nativeEvent?.isComposing) { event.preventDefault(); void submit() }
           }})),
         h('div', {className:'cb-group-footer'}, page === 'rename' && button(tr('deleteGroup'), () => enter('delete')),
           button(tr('cancel'), back), button(tr(page === 'create' ? 'createGroup' : 'save'), submit,
-            { className:'cb-btn cb-btn-primary', disabled:s.busy || !name.trim() })))
+            { className:'cb-btn cb-btn-primary', disabled:groupBusy || !name.trim() })))
     }
     return h('div', {className:'cb-group-picker'},
       button(label(value) + (mode === 'composer' ? ' ▴' : ' ▾'), () => {
@@ -194,7 +196,7 @@ export function createGroupPicker({ React, controller, tr, format }) {
         }
       }, {
         'aria-label':heading + ' · ' + label(value), 'aria-haspopup':'dialog', 'aria-expanded':Boolean(page),
-        ref:trigger, className:'cb-btn cb-group-trigger',
+        ref:trigger, className:'cb-btn cb-group-trigger', disabled:Boolean(cardBusy),
       }),
       page && h('section', {ref:pop, popover:'manual', className:'cb-group-pop', role:'dialog', 'aria-label':title[page], onKeyDown:keys},
         h('strong', null,title[page]), body, error && h('p', {role:'alert'},error)))

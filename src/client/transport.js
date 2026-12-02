@@ -52,11 +52,12 @@ export function createTransport(tr) {
     return decode(await request(path, options), options?.signal)
   }
 
-  async function readBoard(etag, signal) {
+  async function readBoard(etag, signal, nativeStatusFor) {
     const deadline = globalThis.AbortSignal?.timeout(12000)
     const readSignal = signal && deadline ? AbortSignal.any([signal, deadline]) : (signal || deadline)
-    const response = await request(ROUTES.cards, {
-      cache: 'no-store', headers: etag ? { 'if-none-match': etag } : {}, signal: readSignal,
+    const path = nativeStatusFor ? ROUTES.cards + '?' + new URLSearchParams({ nativeStatusFor }) : ROUTES.cards
+    const response = await request(path, {
+      cache: 'no-store', headers: etag && !nativeStatusFor ? { 'if-none-match': etag } : {}, signal: readSignal,
     })
     if (response.status === 304) return { unchanged: true }
     return { data: await decode(response, readSignal), etag: response.headers?.get('etag') }

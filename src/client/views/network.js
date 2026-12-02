@@ -2,6 +2,7 @@ import { cardGroupId } from '../../shared/groups.js'
 import { buildNetwork, endpointKey, layoutNetwork, nodePath, portPoint, wireRoute } from '../network-model.js'
 import { watchNetworkPointers } from '../network-gestures.js'
 import styles from '../network.css'
+import { createCardOperationStatus } from './operation-status.js'
 
 const positionKey = 'dsh-cardbench.network.positions.v1'
 const foldKey = 'dsh-cardbench.network.folded.v1'
@@ -24,6 +25,7 @@ const edgeName = link => nodePath(link.a) + ' → ' + nodePath(link.b)
 export function createNetworkView({ React, controller, tr, format }) {
   const h = React.createElement
   const { useState, useMemo, useRef, useLayoutEffect, useEffect } = React
+  const CardOperationStatus = createCardOperationStatus({ React, controller, tr })
   const action = (text, fn, props) => h('button', { type: 'button', className: 'cb-btn', onClick: fn, ...props }, text)
   const direction = (a, b) => tr('netDirection').replace(/\{(from|to)\}/g, (_, role) => nodePath(role === 'from' ? a : b))
 
@@ -32,6 +34,9 @@ export function createNetworkView({ React, controller, tr, format }) {
     const threads = controller.useStore(s => s.threads)
     const edges = controller.useStore(s => s.edges)
     const groups = controller.useStore(s => s.groups)
+    const operations = controller.useStore(s => s.operations)
+    const archiveOperations = controller.useStore(s => s.archiveOperations)
+    const deletions = controller.useStore(s => s.deletions)
     const [folded, setFolded] = useState(() => new Set(read(foldKey)))
     const [positions, setPositions] = useState(readPositions)
     const [motion, setMotion] = useState(null)
@@ -44,12 +49,12 @@ export function createNetworkView({ React, controller, tr, format }) {
     const [showList, setShowList] = useState(false)
     const [notice, setNotice] = useState('')
     const [undo, setUndo] = useState(null)
-    const [busy, setBusy] = useState(false)
+    const [restoreControl, setRestoreControl] = useState(null)
     const markerId = 'cb-net-arrow-' + React.useId()
     const markerEnd = 'url(#' + markerId + ')'
     const map = useRef(null), menu = useRef(null), handlers = useRef(null)
-    const linksButton = useRef(null), undoButton = useRef(null), restoreControl = useRef(null)
-    const live = useRef(false), lock = useRef(false), focusAfter = useRef(null)
+    const linksButton = useRef(null), undoButton = useRef(null), lastKeyboardAction = useRef(null)
+    const live = useRef(false), focusAfter = useRef(null)
     const graph = useMemo(() => buildNetwork(cards, threads, edges, folded), [cards, threads, edges, folded])
     const layout = useMemo(() => layoutNetwork(graph.boxes, width, positions), [graph.boxes, width, positions])
     const scene = useMemo(() => {
@@ -60,6 +65,8 @@ export function createNetworkView({ React, controller, tr, format }) {
     }, [layout, motion])
     const selected = graph.nodes.get(picked)
     const source = graph.nodes.get(pending)
+    const unavailable = row => !row?.writable || !controller.mayWriteCard(row.endpoint.cardId, 'addEdge')
+    const linkBusy = link => unavailable(link.a) || unavailable(link.b)
     const activeLink = graph.links.find(link => link.edge.id === selectedEdge)
     const undoCurrent = undo && edges.find(edge => edge.id === undo.id)
     const canUndo = undoCurrent?.deleted && undoCurrent.rev === undo?.rev
@@ -103,33 +110,31 @@ export function createNetworkView({ React, controller, tr, format }) {
       }
     }, [choices])
     useEffect(() => {
-      if (pending && !source?.writable) { setPending(null); setCursor(null) }
-    }, [pending, source])
+      if (pending && unavailable(source)) { setPending(null); setCursor(null); setNotice(tr('networkWriteBlocked')) }
+    }, [pending, source, operations, archiveOperations, deletions])
     useEffect(() => {
-      if (!busy && undo && undoCurrent && !canUndo) {
+      if (undo && undoCurrent && !canUndo && !controller.isCardBusy(undo.a.cardId) && !controller.isCardBusy(undo.b.cardId)) {
         setUndo(null)
         setNotice(tr('netUndoExpired'))
       }
-    }, [busy, undo, undoCurrent, canUndo])
+    }, [operations, undo, undoCurrent, canUndo])
     useLayoutEffect(() => {
-      const request = restoreControl.current
-      if (busy || !request) return
-      restoreControl.current = null
+      const request = restoreControl
+      if (!request) return
       const doc = map.current.ownerDocument
       if (doc.activeElement !== doc.body && doc.activeElement !== request.origin) return
       const next = request.undo && undoButton.current || (request.origin.isConnected && request.origin) || linksButton.current
       next?.focus()
-    }, [busy])
+    }, [restoreControl])
 
     function cancel() {
       setPending(null); setCursor(null); setMotion(null); setNotice(''); setChoices(null)
     }
     async function write(verb, a, b, expectedRev, event) {
-      if (lock.current) return
+      if (unavailable(a) || unavailable(b)) { setNotice(tr('networkWriteBlocked')); return }
       const keyboardOrigin = event?.detail === 0 ? event.currentTarget : null
+      lastKeyboardAction.current = keyboardOrigin
       let focusUndo = false
-      lock.current = true
-      setBusy(true)
       cancel()
       setSelectedEdge(null)
       try {
@@ -145,23 +150,22 @@ export function createNetworkView({ React, controller, tr, format }) {
       } catch (error) {
         if (live.current) setNotice(error?.message || tr('errGeneric'))
       } finally {
-        lock.current = false
-        if (live.current) {
-          if (keyboardOrigin) restoreControl.current = { origin: keyboardOrigin, undo: focusUndo }
-          setBusy(false)
+        if (live.current && keyboardOrigin && keyboardOrigin === lastKeyboardAction.current) {
+          setRestoreControl({ origin: keyboardOrigin, undo: focusUndo })
         }
       }
     }
     function connect(from, to) {
       const a = graph.nodes.get(from), b = graph.nodes.get(to)
       cancel()
-      if (!a?.writable || !b?.writable || from === to) { setNotice(tr('netChooseDifferent')); return }
+      if (unavailable(a) || unavailable(b)) { setNotice(tr('networkWriteBlocked')); return }
+      if (from === to) { setNotice(tr('netChooseDifferent')); return }
       const existing = graph.links.find(link => link.a === a && link.b === b)
       if (existing) { setSelectedEdge(existing.edge.id); setNotice(tr('netExists')); return }
       void write('addEdge', a, b)
     }
     function start(key) {
-      if (lock.current) return
+      if (unavailable(graph.nodes.get(key))) { setNotice(tr('networkWriteBlocked')); return }
       if (source) { connect(source.key, key); return }
       setPending(key); setCursor(null); setChoices(null); setNotice(''); setSelectedEdge(null)
     }
@@ -191,7 +195,6 @@ export function createNetworkView({ React, controller, tr, format }) {
       save(positionKey, readPositions().set(key, point))
     }
     function context(e) {
-      if (lock.current) return
       const key = e.target.closest('[data-network-row]')?.dataset.networkRow
       const row = graph.nodes.get(key)
       let matches = row?.connections || []
@@ -213,7 +216,7 @@ export function createNetworkView({ React, controller, tr, format }) {
     handlers.current = {
       pending: () => source?.key, origin: id => layout.boxes.get(id), cancel, connect, move, context,
       preview(key, point) {
-        if (lock.current) return
+        if (key && unavailable(graph.nodes.get(key))) return
         if (key) { setPending(key); setNotice(''); setSelectedEdge(null) }
         setCursor(point)
       },
@@ -249,7 +252,9 @@ export function createNetworkView({ React, controller, tr, format }) {
           const hidden = row.hiddenIn || row.hiddenOut || row.hiddenInside
           const counts = hidden ? [[row.hiddenIn, 'netHiddenIn'], [row.hiddenOut, 'netHiddenOut'], [row.hiddenInside, 'netHiddenInside']]
             .filter(([n]) => n).map(([n, label]) => tr(label).replace('{n}', String(n))) : []
-          const groupTag = root && h('small', { className: 'cb-net-group', title: group }, group)
+          const readOnly = unavailable(row)
+          const groupTag = root && h('small', { className: 'cb-net-group', title: readOnly ? tr('networkWriteBlocked') : group },
+            readOnly ? tr('networkReadOnly') : group)
           const toggleText = tr(folded.has(row.key) ? 'treeExpand' : 'treeCollapse').replace('{title}', () => row.title)
           const choose = () => source ? connect(source.key, row.key) : focus(row)
           return h('div', { key: row.key, className: 'cb-net-row', 'data-network-row': row.key,
@@ -266,7 +271,7 @@ export function createNetworkView({ React, controller, tr, format }) {
             hidden ? h('span', { className: 'cb-net-meta' }, groupTag,
               h('small', { className: 'cb-net-count', title: counts.join(' · ') }, counts.map(label => h('span', { key: label }, label)))) : groupTag,
             action(null, () => start(row.key), { className: 'cb-net-port', 'data-port': row.key, disabled: !row.writable,
-              'aria-disabled': busy || !row.writable || undefined,
+              'aria-disabled': readOnly || undefined, title: readOnly ? tr('networkWriteBlocked') : undefined,
               'aria-label': tr(!source ? 'netStartPort' : source === row ? 'netSourcePort' : 'netEndPort') + ' · ' + nodePath(row) +
                 (linkedTarget ? ' · ' + tr('netExists') : ''),
               'aria-pressed': row.key === pending, 'data-existing': linkedTarget || undefined,
@@ -288,7 +293,7 @@ export function createNetworkView({ React, controller, tr, format }) {
           action(nodePath(link.a), () => focus(link.a), { className: 'cb-link', 'aria-label': tr('netSourcePort') + ' · ' + nodePath(link.a) }),
           h('span', { 'aria-hidden': true }, '→'),
           action(nodePath(link.b), () => focus(link.b), { className: 'cb-link', 'aria-label': tr('netTarget') + ' · ' + nodePath(link.b) }),
-          action(tr('netRemove'), e => write('removeEdge', link.a, link.b, undefined, e), { disabled: busy,
+          action(tr('netRemove'), e => write('removeEdge', link.a, link.b, undefined, e), { disabled: linkBusy(link),
             'aria-label': tr('netRemove') + ' · ' + direction(link.a, link.b) })))),
       h('div', { ref: map, className: 'cb-network-map', style: { height } },
         h('svg', { className: 'cb-network-wires', 'aria-hidden': true },
@@ -301,15 +306,16 @@ export function createNetworkView({ React, controller, tr, format }) {
       h('div', { className: 'cb-network-actions' },
         h('p', { role: 'status' }, notice || (source ? tr('netLinking').replace('{title}', () => nodePath(source)) :
           activeLink ? direction(activeLink.a, activeLink.b) : selected ? nodePath(selected) : '')),
-        source ? action(tr('cancel'), cancel) : activeLink ? action(tr('netRemove'), e => write('removeEdge', activeLink.a, activeLink.b, undefined, e), { disabled: busy }) :
+        source ? action(tr('cancel'), cancel) : activeLink ? action(tr('netRemove'), e => write('removeEdge', activeLink.a, activeLink.b, undefined, e), { disabled: linkBusy(activeLink) }) :
           selected && h(React.Fragment, null, action(tr('netOpen'), () => onOpen(selected.endpoint, false)),
-            selected.writable && action(tr('treeAddChild'), () => onOpen(selected.endpoint, true))),
+            selected.writable && action(tr('treeAddChild'), () => onOpen(selected.endpoint, true), { disabled: unavailable(selected) })),
         undoA?.writable && undoB?.writable && canUndo && action(tr('undo'), e => write('addEdge', undoA, undoB, undo.rev, e),
-          { ref: undoButton, disabled: busy, title: direction(undoA, undoB) })),
+          { ref: undoButton, disabled: unavailable(undoA) || unavailable(undoB), title: direction(undoA, undoB) })),
+      selected && h(CardOperationStatus, { card: cards.find(card => card.id === selected.endpoint.cardId) }),
       chooseLinks?.length > 0 && h('section', { ref: menu, role: 'dialog', 'aria-label': tr('netChooseLink'), className: 'cb-network-menu',
         style: { left: choices.x, top: choices.y, maxHeight: choices.maxHeight } },
         h('strong', null, tr('netChooseLink')), chooseLinks.map(link => action(edgeName(link), e => write('removeEdge', link.a, link.b, undefined, e),
-          { key: link.edge.id, disabled: busy, 'aria-label': direction(link.a, link.b) })),
+          { key: link.edge.id, disabled: linkBusy(link), 'aria-label': direction(link.a, link.b) })),
         action(tr('cancel'), () => { setChoices(null); choices.origin?.focus() }, { className: 'cb-btn cb-network-keep' })))
   }
 }

@@ -18,6 +18,9 @@ export function createNodeDeletionView({ React, controller, tr }) {
     const [hasChildren, setHasChildren] = React.useState(false)
     const plan = journal || unconfirmed || (preview?.mode === mode && preview)
     const root = target.nodeId === target.cardId
+    controller.useStore(s => s.operations)
+    controller.useStore(s => s.archiveOperations)
+    const blocked = !controller.mayWriteCard(target.cardId, 'deleteNode', plan?.token)
     const active = () => controller.getSnapshot().deleteTarget === target
     const close = () => controller.set({ deleteTarget: null })
 
@@ -81,7 +84,7 @@ export function createNodeDeletionView({ React, controller, tr }) {
     }
 
     async function confirm() {
-      if (!plan || gone || executing.current) return
+      if (!plan || gone || blocked || executing.current) return
       executing.current = true
       setWorking(true)
       setError('')
@@ -158,7 +161,8 @@ export function createNodeDeletionView({ React, controller, tr }) {
         button(tr(journal || unconfirmed || working || gone ? 'close' : 'cancel'), close, { ref: cancel }),
         !plan && !loading && !gone && button(tr('deleteRefreshPreview'), retryPreview),
         plan && !gone && button(tr(working ? 'deletingNode' : journal || unconfirmed ? 'resumeDeletion' : 'confirmPermanentDelete'), confirm,
-          { className: 'cb-btn cb-delete-confirm', disabled: working, 'aria-busy': working || undefined })))
+          { className: 'cb-btn cb-delete-confirm', disabled: working || blocked, 'aria-busy': working || undefined,
+            title: blocked && !working ? tr('operationUnavailable') : undefined })))
   }
 
   return function NodeDeletion() {

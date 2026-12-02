@@ -256,6 +256,8 @@
 .cb-recovery { padding: 10px 12px; border: 1px solid var(--dsw-alias-border-l1); border-radius: 6px; }
 .cb-recovery p { margin-block: 6px; }
 .cb-note-error { white-space: pre-line; overflow-wrap: anywhere; margin: 5px 0; color: var(--dsw-alias-state-error-primary); }
+.cb-operation-status { margin: 4px 0; color: var(--dsw-alias-label-secondary); font-size: 13px; }
+.cb-operation-actions { display: flex; gap: 8px; flex-wrap: wrap; }
 .cb-note-body {
   margin: 0;
   color: var(--dsw-alias-label-secondary);

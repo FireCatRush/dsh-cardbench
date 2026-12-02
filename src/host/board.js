@@ -43,6 +43,8 @@ export function createBoard(ctx, domain) {
   const cards = domain.table(DOMAIN.table)
   const threads = domain.table(DOMAIN.threads)
   const operations = new Map()
+  const archiveOperations = new Set()
+  let archiveRevision = 0
   const deletion = nodeDeletion(ctx, domain, serial)
   const groups = groupDirectory(domain, withLock)
   const canvas = createCanvas(domain, cards, threads, withLock)
@@ -74,18 +76,48 @@ export function createBoard(ctx, domain) {
     return withLock(id, () => writeBlock(cards, id, block, ifRev, mode))
   }
 
-  function withThread(id, ifRev, operation) {
+  // Register before the queued work gets its turn. Readers can distinguish a
+  // live request from a durable pendingAction left by a stopped or failed one.
+  function trackArchive(target, completion) {
+    archiveOperations.add(target)
+    archiveRevision++
+    return completion.finally(() => {
+      archiveOperations.delete(target)
+      archiveRevision++
+    })
+  }
+
+  function withThread(id, ifRev, operation, archiveVerb) {
     const thread = threads.get(id)
     if (!thread) throw new BoardError(404, ERRORS.notFound)
-    return withLock(thread.cardId, async () => {
+    const completion = withLock(thread.cardId, async () => {
       const current = threads.get(id)
       if (!current || current.cardId !== thread.cardId) throw new BoardError(404, ERRORS.notFound)
       checkRevision(current, ifRev, 'thread')
       return operation(current)
     })
+    return archiveVerb ? trackArchive({ verb: archiveVerb, cardId: thread.cardId, nodeId: id }, completion) : completion
   }
 
   return {
+    get archiveRevision() { return archiveRevision },
+    async nativeArchiveStatus(nodeId) {
+      requireId(nodeId, 'nativeStatusFor must be a node ID')
+      const thread = threads.get(nodeId)
+      if (!thread?.sessionId || !cards.get(thread.cardId)) return null
+      const { sessionId } = thread
+      // An absent archive marker can also mean that the native log was deleted.
+      // A live session or a matching storage header establishes its identity.
+      if (ctx.get?.('sessions')?.get(sessionId)?.id !== sessionId) {
+        const stored = await ctx.get?.('sessionPersistence')?.stat?.(sessionId)
+        if (stored?.header?.id !== sessionId) return null
+      }
+      const current = threads.get(nodeId)
+      if (current?.sessionId !== sessionId || current.cardId !== thread.cardId || !cards.get(thread.cardId)) return null
+      const archived = ctx.get?.('workspaceRegistry')?.archivedSessionIds
+      if (!Array.isArray(archived)) return null
+      return { nodeId, sessionId, archived: archived.includes(sessionId) }
+    },
     /** Complete board snapshot for the panel, including archived cards and threads. */
     snapshot() {
       return {
@@ -94,6 +126,7 @@ export function createBoard(ctx, domain) {
         groups: groups.list(),
         threads: rows(threads).sort(byCreatedAtDesc),
         deletions: deletion.pending(),
+        archiveOperations: [...archiveOperations],
         ...canvas.snapshot(),
       }
     },
@@ -209,7 +242,7 @@ export function createBoard(ctx, domain) {
       requireId(id)
       requireIfRev(ifRev)
       if (action !== 'archive' && action !== 'restore') invalid('unknown card lifecycle action')
-      return withLock(id, () => syncCardStatus(ctx, cards, threads, id, ifRev, action))
+      return trackArchive({ verb: action, cardId: id }, withLock(id, () => syncCardStatus(ctx, cards, threads, id, ifRev, action)))
     },
 
     /** Append a child below its parent without creating a workspace or session. */
@@ -243,14 +276,14 @@ export function createBoard(ctx, domain) {
           throw recoveryRequired(card, 'Resolve the unfinished discussion before archiving its node.')
         }
         return syncThreadStatus(ctx, threads, thread, archived ? 'archive' : 'restore')
-      })
+      }, archived ? 'archiveThread' : 'restoreThread')
     },
 
     /** Serialize a native-only restore with card and node archive operations. */
     restoreNativeSession(id, ifRev) {
       requireId(id)
       requireIfRev(ifRev)
-      return withThread(id, ifRev, thread => restoreExternalSession(ctx, writableCard(cards, thread.cardId), threads, thread))
+      return withThread(id, ifRev, thread => restoreExternalSession(ctx, writableCard(cards, thread.cardId), threads, thread), 'restoreNativeSession')
     },
 
     /** Rename the saved discussion and propagate its title to DSH when available. */

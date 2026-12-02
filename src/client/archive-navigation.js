@@ -1,6 +1,6 @@
 function archiveClearedPanel(layout, workspaces, sessionId) {
   return layout.panelInfo.getSnapshot().activePanelId === null &&
-    workspaces.getSnapshot().archivedSessionIds.includes(sessionId)
+    workspaces.getSnapshot()?.archivedSessionIds?.includes(sessionId) === true
 }
 
 // DSH releases mainView before clearing the panel, including for archives from another window.
@@ -21,7 +21,7 @@ export function watchExternalSessionArchives(layout, workspaces, sessions, host 
     if (panel === 'cardbench') {
       if (byId[boardSession]?.retainedBy?.mainView > 0) return
       const selected = Object.values(byId).find(row => row.retainedBy?.mainView > 0)
-      boardSession = selected && !workspaces.getSnapshot().archivedSessionIds.includes(selected.id)
+      boardSession = selected && workspaces.getSnapshot()?.archivedSessionIds?.includes(selected.id) === false
         ? selected.id : undefined
       return
     }
@@ -76,21 +76,34 @@ export function watchExternalSessionArchives(layout, workspaces, sessions, host 
   }
 }
 
+const archiveNavigation = new WeakMap()
+
+/** Drop even the brief post-acknowledgement guard when the panel or plugin leaves. */
+export function stopArchiveNavigation(services) {
+  for (const stop of archiveNavigation.get(services) ?? []) stop()
+}
+
 /** DSH can switch to its empty conversation when it archives the selected session. */
 export function keepBoardOnArchive(services, sessionIds, host = globalThis.window) {
   const layout = services.layout
   const workspaces = services.workspaces?.list
-  if (!sessionIds.length || layout?.panelInfo?.getSnapshot().activePanelId !== 'cardbench' || !workspaces) return
-  const byId = services.sessions?.list.getSnapshot().byId
+  if (!host || !sessionIds.length || layout?.panelInfo?.getSnapshot().activePanelId !== 'cardbench' || !workspaces) return
+  const byId = services.sessions?.list?.getSnapshot()?.byId
   // DSH's workspace tree marks the selection with the mainView retention owner.
   const current = sessionIds.find(id => byId?.[id]?.retainedBy?.mainView > 0)
-  if (!current || workspaces.getSnapshot().archivedSessionIds.includes(current)) return
+  if (!current || workspaces.getSnapshot()?.archivedSessionIds?.includes(current) !== false) return
 
   let watching = true
+  const active = archiveNavigation.get(services) ?? new Set()
+  archiveNavigation.set(services, active)
+  active.add(stop)
   const inputs = ['pointerdown', 'keydown', 'pagehide']
   const disposers = []
   function stop() {
+    if (!watching) return
     watching = false
+    active.delete(stop)
+    if (!active.size) archiveNavigation.delete(services)
     for (const dispose of disposers.splice(0)) dispose()
     for (const input of inputs) host.removeEventListener(input, stop, true)
     host.removeEventListener('blur', stop)
@@ -113,8 +126,9 @@ export function keepBoardOnArchive(services, sessionIds, host = globalThis.windo
   // A removed note can blur its focused button. Only a top-level blur leaves the window.
   host.addEventListener('blur', stop)
   // The workspace feed can arrive just after the HTTP acknowledgment.
-  return () => {
+  return (immediate = false) => {
     if (!watching) return
+    if (immediate) { stop(); return }
     const timer = setTimeout(stop, 2000)
     disposers.push(() => clearTimeout(timer))
   }

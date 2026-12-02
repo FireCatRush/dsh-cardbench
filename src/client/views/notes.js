@@ -1,4 +1,5 @@
 import { cardRoot } from '../../shared/node-tree.js'
+import { createCardOperationStatus } from './operation-status.js'
 
 export function createNoteViews({ React, controller, tr, format, CardBody, DragHandle, GroupPicker }) {
   const h = React.createElement
@@ -8,14 +9,16 @@ export function createNoteViews({ React, controller, tr, format, CardBody, DragH
   } = controller
   const { kindColor } = format
   const NotePreview = React.memo(CardBody)
+  const CardOperationStatus = createCardOperationStatus({ React, controller, tr })
 
   function Composer() {
     const s = useStore()
     const { title, sizeError } = splitNote(s.composer)
     const ready = Boolean(title) && !sizeError
+    const posting = controller.isComposerBusy()
 
     function submit() {
-      if (s.busy || !ready) return
+      if (posting || !ready) return
       void createNote()
     }
 
@@ -49,7 +52,7 @@ export function createNoteViews({ React, controller, tr, format, CardBody, DragH
         h('button', {
           type: 'button',
           className: 'cb-btn cb-btn-primary',
-          disabled: s.busy || !ready,
+          disabled: posting || !ready,
           title: tr('stick'),
           onClick: submit,
         }, tr('stick')),
@@ -61,18 +64,18 @@ export function createNoteViews({ React, controller, tr, format, CardBody, DragH
     return h('button', {
       type: 'button',
       className,
-      disabled: busy || Boolean(card.pendingDiscussion),
+      disabled: busy || !controller.mayWriteCard(card.id, 'restore'),
       title: card.pendingDiscussion ? tr('pendingDiscussion') : undefined,
       onClick: () => void changeNoteStatus(card, 'restore'),
     }, tr(card.pendingAction === 'restore' ? 'retryRestore' : 'restore'))
   }
 
   function NoteStatusError({ card, error }) {
-    const message = error || (card.pendingAction ? tr('syncPending') : '')
+    const message = error
     return message ? h('p', { className: 'cb-note-error', role: 'alert' }, message) : null
   }
 
-  function NoteCard({ card, threads, busy, error, timeLabel, localeKey, groupId, groupName, compact = false, canvas = false, current = false }) {
+  function NoteCard({ card, threads, busy, canMove, error, timeLabel, localeKey, groupId, groupName, compact = false, canvas = false, current = false }) {
     const node = cardRoot(card, threads.find(thread => thread.id === card.id))
     const activeThreads = threads.filter(thread => thread.sessionId && !thread.archivedAt).length
 
@@ -96,12 +99,12 @@ export function createNoteViews({ React, controller, tr, format, CardBody, DragH
           'aria-current': current ? 'true' : undefined,
           onClick: () => { if (!current) openCard(node.id) },
         }, node.title)),
-      (!canvas || (card.status === 'active' && !card.pendingAction)) && h(DragHandle, {
+      (!canvas || canMove) && h(DragHandle, {
         canvas, label: tr(canvas ? 'canvasMove' : 'moveCard').replace('{title}', () => card.title),
       })),
     !compact && (card.body || card.blocks?.length) ? h(NotePreview, { body: card.body, blocks: card.blocks, preview: true, localeKey }) : null,
     !compact && h(NoteStatusError, { card, error }),
-    compact && card.pendingAction ? h('span', { className: 'cb-note-error' }, tr('syncPending')) : null,
+    h(CardOperationStatus, { card, compact: true }),
     h('div', { className: 'cb-note-foot' },
       h('span', { className: 'cb-kind' }, groupName),
       h('time', { dateTime: card.updatedAt }, timeLabel),
@@ -112,5 +115,5 @@ export function createNoteViews({ React, controller, tr, format, CardBody, DragH
         h(RestoreNoteButton, { card, className: 'cb-icon-btn cb-note-restore', busy }),
     ))
   }
-  return { Composer, NoteCard: React.memo(NoteCard), RestoreNoteButton, NoteStatusError, GroupPicker }
+  return { Composer, NoteCard: React.memo(NoteCard), RestoreNoteButton, NoteStatusError, CardOperationStatus, GroupPicker }
 }

@@ -1,0 +1,153 @@
+import assert from 'node:assert/strict'
+import { setImmediate as tick } from 'node:timers/promises'
+import { createBoardController } from '../src/client/controller.js'
+
+const card = id => ({ id, title: id, rev: 1, status: 'active', kind: 'idea' })
+const a = card('a'), b = card('b'), c = card('c')
+const child = { id: 'child', cardId: 'a', title: 'Child', rev: 1, kind: 'idea', sessionId: null }
+const sibling = { ...child, id: 'sibling' }
+const source = { cards: [a, b, c], threads: [child, sibling] }
+const calls = []
+const previousFetch = globalThis.fetch
+globalThis.fetch = (url, options) => {
+  const wait = Promise.withResolvers()
+  calls.push({ url, options, fail: () => wait.reject(Error('Disconnected')), reply: data => wait.resolve(Response.json(data)) })
+  return wait.promise
+}
+async function nextCall() {
+  for (let i = 0; !calls.length && i < 20; i++) await tick()
+  assert(calls.length, 'expected an HTTP operation')
+  return calls.shift()
+}
+function open() {
+  const ui = createBoardController(null, key => key, {})
+  ui.set(source)
+  return ui
+}
+try {
+  const ui = open()
+  const old = ui.getSnapshot().operations
+  const write = ui.changeNoteStatus(a, 'archive'), request = await nextCall()
+  assert.equal(ui.cardOperation('a').verb, 'archive')
+  assert.equal(ui.isCardBusy('b'), false)
+  assert.equal(Object.keys(old).length, 0)
+  await ui.archiveThread(child)
+  await assert.rejects(ui.createIdeaNode('a', 'a', 'Other', 'other'))
+  assert.equal(calls.length, 0)
+  const ends = [b, c].map(row => ({ cardId: row.id, nodeId: row.id }))
+  const edge = ui.changeEdge('addEdge', ...ends), wire = await nextCall()
+  assert.equal(ui.cardOperation('b'), ui.cardOperation('c'))
+  await ui.changeEdge('addEdge', ends[0], { cardId: 'a', nodeId: 'a' })
+  assert.equal(calls.length, 0)
+  const group = ui.writeGroup('createGroup', { name: 'Group' }), catalog = await nextCall()
+  ui.set({ composer: 'Other note' })
+  const note = ui.createNote(), create = await nextCall()
+  assert(ui.isGroupBusy() && ui.isComposerBusy())
+  catalog.reply({ ok: true, group: { id: 'group', name: 'Group', rev: 1 } })
+  create.reply({ ok: true, card: card('new') })
+  wire.reply({ ok: true, changed: true, edge: { id: 'edge', a: ends[0], b: ends[1], rev: 1 } })
+  await Promise.all([group, note, edge])
+  assert(!ui.isGroupBusy() && !ui.isComposerBusy() && !ui.isCardBusy('b'))
+  request.fail()
+  const verify = await nextCall()
+  assert.equal(ui.cardOperation('a').phase, 'confirming')
+  verify.reply(source)
+  await write
+  assert.equal(ui.getSnapshot().archiveChecks.a.outcome, 'unchanged')
+  await ui.archiveThread(sibling)
+  assert.equal(calls.length, 0, 'another target cannot erase the original unresolved action')
+  const remote = ui.load(), read = await nextCall()
+  read.reply({ ...source, archiveOperations: [{ verb: 'archive', cardId: 'a' }] })
+  await remote
+  assert(ui.isCardBusy('a'))
+  await ui.retryArchive('a')
+  assert.equal(calls.length, 0)
+  const check = ui.checkArchive('a'), checkRead = await nextCall()
+  const finished = { ...a, status: 'archived', rev: 2 }
+  checkRead.reply({ ...source, cards: [finished, b, c], archiveOperations: [] })
+  await check
+  assert.equal(ui.getSnapshot().archiveChecks.a, undefined)
+  assert(!ui.isCardBusy('a'))
+  ui.set({ cards: [a, { ...b, pendingAction: 'archive' }, c] })
+  await assert.rejects(ui.moveToGroup(b, null))
+  ui.set({ deletions: [{ cardId: 'c', token: 'confirmed' }] })
+  await ui.moveCard('c', 20, 30, 0)
+  assert.equal(calls.length, 0)
+  ui.disposeOperations()
+
+  // A newer successful poll wins, while an unsuccessful poll cannot displace a
+  // completed authority check. Neither order can acknowledge an invisible archive.
+  for (const newerSucceeds of [true, false]) {
+    const panel = open()
+    const action = panel.changeNoteStatus(a, 'archive')
+    const dropped = await nextCall()
+    dropped.fail()
+    const checking = await nextCall()
+    const poll = panel.load({ background: true }), polling = await nextCall()
+    if (newerSucceeds) {
+      polling.reply({ ...source, cards: [finished, b, c] })
+      await poll
+      checking.reply(source)
+    } else {
+      polling.fail()
+      await poll
+      checking.reply({ ...source, cards: [finished, b, c] })
+    }
+    await action
+    assert.equal(panel.findCard('a').status, 'archived')
+    assert.equal(panel.getSnapshot().archiveChecks.a, undefined)
+    panel.disposeOperations()
+  }
+
+  const recovery = open()
+  const bound = { ...child, sessionId: 'session' }
+  recovery.set({ threads: [bound, sibling], archivedSessionIds: new Set(['session']) })
+  const interrupted = recovery.archiveThread(bound)
+  const lost = await nextCall()
+  lost.fail()
+  const inflight = { ...bound, rev: 2, pendingAction: 'archive' }
+  const rows = threads => ({ ...source, threads: [threads, sibling], archiveOperations: [] })
+  const checkRow = await nextCall()
+  checkRow.reply(rows(inflight))
+  await interrupted
+  assert.equal(recovery.getSnapshot().archiveChecks.a.outcome, 'pending')
+  assert(!recovery.mayWriteCard('a', 'archiveThread', undefined, sibling.id))
+  assert(recovery.mayWriteCard('a', 'restoreThread', undefined, bound.id))
+  const reversed = recovery.restoreThread(inflight), retract = await nextCall()
+  assert.equal(JSON.parse(retract.options.body).ifRev, 2)
+  retract.reply({ ok: true, thread: { ...bound, rev: 3 } })
+  await reversed
+  const restore = recovery.restoreNativeSession({ ...bound, rev: 3 }), nativeWrite = await nextCall()
+  nativeWrite.fail()
+  const nativeCheck = await nextCall()
+  const nativeSnapshot = { ...rows({ ...bound, rev: 3 }), nativeArchiveStatus: {
+    nodeId: bound.id, sessionId: bound.sessionId, archived: true,
+  } }
+  nativeCheck.reply(nativeSnapshot)
+  await restore
+  recovery.set({ archivedSessionIds: new Set() })
+  const retry = recovery.retryArchive('a'), recheck = await nextCall()
+  assert.match(recheck.url, /nativeStatusFor=child/)
+  recheck.reply(nativeSnapshot)
+  const nativeRetry = await nextCall()
+  assert.equal(JSON.parse(nativeRetry.options.body).verb, 'restoreNativeSession')
+  nativeRetry.reply({ ok: true })
+  const afterRetry = await nextCall()
+  afterRetry.reply({ ...nativeSnapshot, nativeArchiveStatus: { ...nativeSnapshot.nativeArchiveStatus, archived: false } })
+  await retry
+  assert.equal(recovery.getSnapshot().archiveChecks.a, undefined)
+  recovery.disposeOperations()
+
+  const left = open()
+  const pending = left.archiveThread(child), late = await nextCall()
+  left.disposeOperations()
+  assert(late.options.signal.aborted)
+  late.reply({ ok: true, thread: { ...child, archivedAt: 'later', rev: 2 } })
+  await pending
+  assert.equal(left.getSnapshot().toast, null)
+  assert.equal(left.getSnapshot().threads[0].rev, 1)
+  assert.deepEqual(Object.keys(left.getSnapshot().operations), [])
+} finally {
+  globalThis.fetch = previousFetch
+}
+console.log('OK: per-card writes, independent composer and catalog, two-card edges, durable recovery, authority ordering and disposal')

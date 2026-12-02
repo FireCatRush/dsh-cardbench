@@ -39,7 +39,7 @@ export function buildNetwork(cards, threads, edges, folded) {
     byCard.get(thread.cardId).push(thread)
   }
   const nodes = new Map()
-  const cardsInOrder = cards.filter(card => card.status === 'active' && !card.pendingAction)
+  const cardsInOrder = cards.filter(card => card.status === 'active' || card.pendingAction)
     .sort((a, b) => (a.createdAt || '').localeCompare(b.createdAt || '') || a.id.localeCompare(b.id))
   const labels = new Map()
   markSameNames(cardsInOrder, labels)
@@ -50,14 +50,15 @@ export function buildNetwork(cards, threads, edges, folded) {
     while (stack.length) {
       const { node, parent, visibleParent } = stack.pop()
       const pending = pendingThreadAction(node.thread)
-      const archived = node !== root && Boolean(node.thread?.archivedAt) && !pending
+      const archived = Boolean(node.thread?.archivedAt) && !pending
       const endpoint = { cardId: card.id, nodeId: node.id }
       const key = endpointKey(endpoint)
       const title = labels.get(node === root ? card : node) ?? node.title
-      const row = { key, endpoint, node, parent, title, depth: node.depth, index: rows.length, writable: !node.thread?.archivedAt && !pending,
+      const row = { key, endpoint, node, parent, title, depth: node.depth, index: rows.length, archived,
+        writable: card.status === 'active' && !card.pendingAction && !archived && !pending,
         representative: visibleParent || key, hiddenIn: 0, hiddenOut: 0, hiddenInside: 0, connections: [], hasChildren: false }
       let nextVisibleParent = visibleParent
-      if (!archived) {
+      if (node === root || !archived) {
         nodes.set(key, row)
         if (parent?.endpoint) {
           let ancestor = parent
@@ -79,7 +80,7 @@ export function buildNetwork(cards, threads, edges, folded) {
   for (const edge of edges || []) {
     if (edge.deleted) continue
     const a = nodes.get(endpointKey(edge.a)), b = nodes.get(endpointKey(edge.b))
-    if (!a?.writable || !b?.writable) continue
+    if (!a || !b || a.archived || b.archived) continue
     const left = nodes.get(a.representative), right = nodes.get(b.representative)
     const link = { edge, a, b, start: left, end: right, lane: 0 }
     links.push(link)

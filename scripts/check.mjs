@@ -27,6 +27,7 @@ import { watchExternalSessionArchives } from '../src/client/archive-navigation.j
 import { checkGroups } from './check-groups.mjs'
 import { checkCanvas } from './check-canvas.mjs'
 import { checkArchiveOwnership } from './check-archive-ownership.mjs'
+import { checkArchiveActivity } from './check-archive-activity.mjs'
 import { checkNodeDeletion } from './check-node-delete.mjs'
 import { checkSessionDeletion } from './check-session-delete.mjs'
 
@@ -155,6 +156,9 @@ function memoryDomain() {
 }
 
 // These contracts also run from a fresh checkout without a DSH profile.
+await checkArchiveActivity(memoryDomain())
+await import('./check-archive-requests.mjs')
+await import('./check-client-operations.mjs')
 for (const check of [checkGroups, checkCanvas]) {
   const domain = memoryDomain()
   await check(createBoard({}, domain), domain)

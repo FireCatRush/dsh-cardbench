@@ -22,41 +22,42 @@ window.__ModuleLoader__.load({
     const React = require('react')
     const NS = 'cardbench'
     const PANEL_ID = 'cardbench'
-    const clientServices = { uiWorkspace: null, workspaces: null }
-    /** Set by `apply`; falls back to the key so a missing dictionary never throws. */
-    let translate = (key) => key
-    function tr(key) {
-      try {
-        const value = translate(key)
-        return typeof value === 'string' ? value : key
-      } catch {
-        return key
-      }
-    }
-
-    const controller = createBoardController(React, tr, clientServices)
-    const format = createFormatters(tr)
-    const GroupPicker = createGroupPicker({ React, controller, tr, format })
-    const { DragHandle, useArrangement } = createBoardArrangement({ React, storageKey: 'dsh-cardbench.order.v1' })
-    const renderers = new BlockRenderers()
-    const CardBody = createContentView(React, { registry: renderers })
-    const notes = createNoteViews({
-      React, controller, tr, format, CardBody, DragHandle, GroupPicker,
-    })
-    const Drawer = createDetailView({
-      React, controller, tr, format, CardBody, notes,
-    })
-    const SplitResizer = createSplitResizer(React)
-    const IdeaTree = createIdeaTreeView({ React, tr, controller, CardBody })
-    const stylesheet = [boardStyles, resizerStyles, treeStyles, canvasStyles, groupStyles].join('\n')
-    const { WhiteboardPage, SidebarIcon } = createBoardViews({
-      React, controller, tr, format, notes, Drawer, IdeaTree, useArrangement, stylesheet, SplitResizer,
-    })
-
     return {
       inject: ['slots', 'locale'],
       apply(ctx) {
+        const clientServices = { uiWorkspace: null, workspaces: null }
+        /** Set by `apply`; falls back to the key so a missing dictionary never throws. */
+        let translate = (key) => key
+        function tr(key) {
+          try {
+            const value = translate(key)
+            return typeof value === 'string' ? value : key
+          } catch {
+            return key
+          }
+        }
+
+        const controller = createBoardController(React, tr, clientServices)
+        const format = createFormatters(tr)
+        const GroupPicker = createGroupPicker({ React, controller, tr, format })
+        const { DragHandle, useArrangement } = createBoardArrangement({ React, storageKey: 'dsh-cardbench.order.v1' })
+        const renderers = new BlockRenderers()
+        const CardBody = createContentView(React, { registry: renderers })
+        const notes = createNoteViews({
+          React, controller, tr, format, CardBody, DragHandle, GroupPicker,
+        })
+        const Drawer = createDetailView({
+          React, controller, tr, format, CardBody, notes,
+        })
+        const SplitResizer = createSplitResizer(React)
+        const IdeaTree = createIdeaTreeView({ React, tr, controller, CardBody })
+        const stylesheet = [boardStyles, resizerStyles, treeStyles, canvasStyles, groupStyles].join('\n')
+        const { WhiteboardPage, SidebarIcon } = createBoardViews({
+          React, controller, tr, format, notes, Drawer, IdeaTree, useArrangement, stylesheet, SplitResizer,
+        })
+
         globalThis.__CARD_BENCH__ = { phase: 'apply', at: new Date().toISOString(), seats: {} }
+        ctx.effect(() => () => controller.disposeOperations(), 'cardbench: pending operations')
 
         function noteSeat(seat, ok, detail) {
           globalThis.__CARD_BENCH__.seats[seat] = ok ? 'ok' : String(detail ?? 'failed')

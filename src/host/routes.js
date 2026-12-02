@@ -84,8 +84,13 @@ export function registerRoutes(ctx, withBoard) {
   const instanceId = randomUUID()
   let revision = 0
   ctx.on?.('domain/changed', change => { if (change.domain === DOMAIN.name) revision++ })
-  function readCards(board, request) {
-    const etag = '"' + instanceId + '.' + revision + '"'
+  async function readCards(board, request) {
+    const nodeId = new URL(request.url).searchParams.get('nativeStatusFor')
+    if (nodeId !== null) {
+      const nativeArchiveStatus = await board.nativeArchiveStatus(nodeId)
+      return json(200, { ok: true, ...board.snapshot(), nativeArchiveStatus })
+    }
+    const etag = '"' + instanceId + '.' + revision + '.' + (board.archiveRevision ?? 0) + '"'
     if (ctx.on && request.headers.get('if-none-match') === etag) {
       return new Response(null, { status: 304, headers: { etag, 'cache-control': 'no-store' } })
     }

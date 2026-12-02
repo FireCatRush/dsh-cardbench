@@ -21,7 +21,7 @@ export function createBoardViews({ React, controller, tr, format, notes, Drawer,
   // The editor, composer and toast subscribe independently. Typing in any of
   // them should not invalidate the board's card collection.
   const boardFields = ['cards', 'threads', 'section', 'view', 'phase', 'error', 'boardStatus',
-    'query', 'openCardId', 'treeCardId', 'busy', 'discussBusy', 'noteErrors', 'groups', 'groupFilter']
+    'query', 'openCardId', 'treeCardId', 'operations', 'archiveOperations', 'archiveChecks', 'deletions', 'noteErrors', 'groups', 'groupFilter']
   let boardSnapshot
   function selectBoard(state) {
     if (!boardSnapshot || boardFields.some(key => state[key] !== boardSnapshot[key])) {
@@ -67,7 +67,7 @@ export function createBoardViews({ React, controller, tr, format, notes, Drawer,
         ? h('button', {
           type: 'button',
           className: 'cb-toast-action',
-          disabled: s.busy || s.discussBusy,
+          disabled: Boolean(toast.cardId && controller.isCardBusy(toast.cardId)),
           onClick: () => {
             const action = toast.action
             set({ toast: null })
@@ -153,6 +153,7 @@ export function createBoardViews({ React, controller, tr, format, notes, Drawer,
     const selected = visible.find((card) => card.id === s.openCardId) || visible[0]
     const selectedId = selected?.id ?? null
     const root = listed.find((card) => card.id === s.treeCardId) ?? listed[0]
+    const networkRoot = root ?? s.cards.find(card => card.pendingAction)
     React.useEffect(() => {
       if (tree && root && root.id !== s.treeCardId) controller.openIdeaTree(root.id)
     }, [tree, root?.id, s.treeCardId])
@@ -168,7 +169,10 @@ export function createBoardViews({ React, controller, tr, format, notes, Drawer,
         groupId, groupName: groupLabel(groupId, s.groups),
         key: card.id, card, compact: split, canvas, current: split && card.id === selectedId,
         threads: controller.getNodesFor(card.id), error: s.noteErrors[card.id],
-        busy: s.busy || s.discussBusy, timeLabel: relTime(card.updatedAt), localeKey,
+        busy: controller.isCardBusy(card.id),
+        // Keep the focused grip mounted while its keyboard move is being saved.
+        canMove: controller.mayWriteCard(card.id, 'moveCard') || controller.cardOperation(card.id)?.verb === 'moveCard',
+        timeLabel: relTime(card.updatedAt), localeKey,
       })
     }
 
@@ -177,8 +181,10 @@ export function createBoardViews({ React, controller, tr, format, notes, Drawer,
       body = null // The alert below already describes the failure and offers a retry.
     } else if ((s.phase === 'loading' || s.phase === 'idle') && s.cards.length === 0) {
       body = h('div', { className: 'cb-empty' }, tr('loading'))
-    } else if (graph && root) {
-      body = h(Network, { initialCardId: root.id, onOpen(node, addChild) {
+    } else if (graph && networkRoot) {
+      body = h(Network, { initialCardId: networkRoot.id, onOpen(node, addChild) {
+        const status = findCard(node.cardId)?.status
+        if (status && status !== s.boardStatus) controller.changeBoardStatus(status)
         setOutlineTarget({ ...node, addChild })
         controller.openIdeaTree(node.cardId)
         setNodeMode('outline')
@@ -242,7 +248,7 @@ export function createBoardViews({ React, controller, tr, format, notes, Drawer,
           h('h1', { className: 'cb-title' }, tr(inArchive ? 'archiveBox' : graph ? 'treeNetwork' : tree ? 'treeView' : 'title')),
           !tree && listed.length > 0 && h('span', { className: 'cb-count' },
             query || s.groupFilter !== ALL_GROUPS ? tr('matchedCount').replace('{n}', String(matches.length)).replace('{total}', String(listed.length)) : listed.length)),
-        tree && !inArchive && root && h('div', { className: 'cb-views', role: 'group', 'aria-label': tr('ideaTreeTab') },
+        tree && !inArchive && networkRoot && h('div', { className: 'cb-views', role: 'group', 'aria-label': tr('ideaTreeTab') },
           ['outline', 'network'].map(mode => h('button', { key: mode, type: 'button', className: 'cb-view-btn',
             'aria-pressed': mode === nodeMode, onClick: () => setNodeMode(mode) }, tr(mode === 'outline' ? 'treeOutline' : 'treeNetwork')))),
         tree && !graph && root && h('label', { className: 'cb-root-picker' },

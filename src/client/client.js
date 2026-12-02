@@ -337,12 +337,13 @@
     async function api(path, options) {
       return decode(await request(path, options), options?.signal);
     }
-    async function readBoard(etag, signal) {
+    async function readBoard(etag, signal, nativeStatusFor) {
       const deadline = globalThis.AbortSignal?.timeout(12e3);
       const readSignal = signal && deadline ? AbortSignal.any([signal, deadline]) : signal || deadline;
-      const response = await request(ROUTES.cards, {
+      const path = nativeStatusFor ? ROUTES.cards + "?" + new URLSearchParams({ nativeStatusFor }) : ROUTES.cards;
+      const response = await request(path, {
         cache: "no-store",
-        headers: etag ? { "if-none-match": etag } : {},
+        headers: etag && !nativeStatusFor ? { "if-none-match": etag } : {},
         signal: readSignal
       });
       if (response.status === 304) return { unchanged: true };
@@ -444,7 +445,7 @@
 
   // src/client/archive-navigation.js
   function archiveClearedPanel(layout2, workspaces, sessionId) {
-    return layout2.panelInfo.getSnapshot().activePanelId === null && workspaces.getSnapshot().archivedSessionIds.includes(sessionId);
+    return layout2.panelInfo.getSnapshot().activePanelId === null && workspaces.getSnapshot()?.archivedSessionIds?.includes(sessionId) === true;
   }
   function watchExternalSessionArchives(layout2, workspaces, sessions, host = globalThis.window) {
     if (!host || !layout2?.panelInfo || !workspaces?.subscribe || !sessions?.subscribe) return;
@@ -462,7 +463,7 @@
       if (panel === "cardbench") {
         if (byId[boardSession]?.retainedBy?.mainView > 0) return;
         const selected = Object.values(byId).find((row) => row.retainedBy?.mainView > 0);
-        boardSession = selected && !workspaces.getSnapshot().archivedSessionIds.includes(selected.id) ? selected.id : void 0;
+        boardSession = selected && workspaces.getSnapshot()?.archivedSessionIds?.includes(selected.id) === false ? selected.id : void 0;
         return;
       }
       const previous = boardSession;
@@ -515,18 +516,28 @@
       host.removeEventListener("focus", resume);
     };
   }
+  var archiveNavigation = /* @__PURE__ */ new WeakMap();
+  function stopArchiveNavigation(services) {
+    for (const stop of archiveNavigation.get(services) ?? []) stop();
+  }
   function keepBoardOnArchive(services, sessionIds, host = globalThis.window) {
     const layout2 = services.layout;
     const workspaces = services.workspaces?.list;
-    if (!sessionIds.length || layout2?.panelInfo?.getSnapshot().activePanelId !== "cardbench" || !workspaces) return;
-    const byId = services.sessions?.list.getSnapshot().byId;
+    if (!host || !sessionIds.length || layout2?.panelInfo?.getSnapshot().activePanelId !== "cardbench" || !workspaces) return;
+    const byId = services.sessions?.list?.getSnapshot()?.byId;
     const current = sessionIds.find((id) => byId?.[id]?.retainedBy?.mainView > 0);
-    if (!current || workspaces.getSnapshot().archivedSessionIds.includes(current)) return;
+    if (!current || workspaces.getSnapshot()?.archivedSessionIds?.includes(current) !== false) return;
     let watching = true;
+    const active = archiveNavigation.get(services) ?? /* @__PURE__ */ new Set();
+    archiveNavigation.set(services, active);
+    active.add(stop);
     const inputs = ["pointerdown", "keydown", "pagehide"];
     const disposers = [];
     function stop() {
+      if (!watching) return;
       watching = false;
+      active.delete(stop);
+      if (!active.size) archiveNavigation.delete(services);
       for (const dispose of disposers.splice(0)) dispose();
       for (const input of inputs) host.removeEventListener(input, stop, true);
       host.removeEventListener("blur", stop);
@@ -552,11 +563,150 @@
     disposers.push(layout2.panelInfo.subscribe(inspect), workspaces.subscribe(inspect));
     for (const input of inputs) host.addEventListener(input, stop, true);
     host.addEventListener("blur", stop);
-    return () => {
+    return (immediate = false) => {
       if (!watching) return;
+      if (immediate) {
+        stop();
+        return;
+      }
       const timer = setTimeout(stop, 2e3);
       disposers.push(() => clearTimeout(timer));
     };
+  }
+
+  // src/client/archive-request.js
+  async function bounded(request, signal, timeout) {
+    signal?.throwIfAborted();
+    const controller = new AbortController();
+    let interrupt;
+    const interrupted = new Promise((_, reject) => {
+      interrupt = reject;
+    });
+    function stop(reason) {
+      controller.abort(reason);
+      interrupt(reason);
+    }
+    const cancel = () => stop(signal.reason);
+    signal?.addEventListener("abort", cancel, { once: true });
+    const timer = setTimeout(() => stop(new DOMException("Timed out waiting for DSH", "TimeoutError")), timeout);
+    try {
+      const response = Promise.resolve().then(() => {
+        controller.signal.throwIfAborted();
+        return request(controller.signal);
+      });
+      return await Promise.race([interrupted, response]);
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", cancel);
+    }
+  }
+  function sameBinding(target, row) {
+    return row?.id === target.record.id && Number.isSafeInteger(row.rev) && (target.kind === "card" || row.cardId === target.record.cardId && row.sessionId === target.record.sessionId);
+  }
+  function stateOf(target, row) {
+    if (target.kind === "card") return { status: row.status, pending: row.pendingAction };
+    return { status: row.archivedAt ? "archived" : "active", pending: pendingThreadAction(row) };
+  }
+  function archiveOutcomeFor(target, row, snapshot) {
+    const { kind, record, action } = target;
+    const cardId = kind === "card" ? record.id : record.cardId;
+    if (snapshot.archiveOperations?.some((op) => op.cardId === cardId)) return "running";
+    if (!row) return "missing";
+    if (!sameBinding(target, row)) return "changed";
+    if (row.rev < record.rev) return "unknown";
+    const { status, pending } = stateOf(target, row);
+    if (pending) return pending === action ? "pending" : "changed";
+    if (kind === "native") {
+      const native = snapshot.nativeArchiveStatus;
+      if (native?.nodeId !== record.id || native.sessionId !== record.sessionId || typeof native.archived !== "boolean") return "unknown";
+      if (!native.archived) return "confirmed";
+    } else if (status === (action === "archive" ? "archived" : "active")) return "confirmed";
+    return row.rev === record.rev ? "unchanged" : "changed";
+  }
+  function createArchiveRequests({ api, readBoard, writeTimeout = 15e3, readTimeout = 6500 }) {
+    async function check(target, { signal } = {}) {
+      try {
+        const nativeId = target.kind === "native" ? target.record.id : void 0;
+        const { data: snapshot } = await bounded((s) => readBoard(void 0, s, nativeId), signal, readTimeout);
+        if (signal?.aborted) return { outcome: "cancelled", verified: false };
+        const rows = target.kind === "card" ? snapshot?.cards : snapshot?.threads;
+        if (!Array.isArray(snapshot?.cards) || !Array.isArray(rows) || snapshot.archiveOperations !== void 0 && !Array.isArray(snapshot.archiveOperations)) {
+          return { outcome: "unknown", verified: false };
+        }
+        const row = rows.find((candidate) => candidate.id === target.record.id);
+        return { outcome: archiveOutcomeFor(target, row, snapshot), row, snapshot, verified: true };
+      } catch (error) {
+        return { outcome: signal?.aborted ? "cancelled" : "unknown", error, verified: false };
+      }
+    }
+    async function run(target, { signal, onChecking, onWriteEnd } = {}) {
+      const { kind, record, action } = target;
+      const verb = kind === "native" ? "restoreNativeSession" : kind === "thread" ? action + "Thread" : action;
+      let confirmed = false;
+      try {
+        const data = await bounded((s) => api(ROUTES.dispatch, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          signal: s,
+          body: JSON.stringify({ verb, payload: { id: record.id }, ifRev: record.rev })
+        }), signal, writeTimeout);
+        if (signal?.aborted) return { outcome: "cancelled", verified: false };
+        const row = kind === "card" ? data?.card : data?.thread;
+        if (kind !== "native" && data?.ok && sameBinding(target, row) && row.rev >= record.rev) {
+          const { status, pending } = stateOf(target, row);
+          confirmed = !pending && status === (action === "archive" ? "archived" : "active");
+        }
+        if (confirmed) return { outcome: "confirmed", row, verified: false };
+      } catch (error) {
+        if (signal?.aborted) return { outcome: "cancelled", verified: false };
+        if (error?.status === 401 || error?.status === 403 || error?.status >= 400 && error.status < 500 && error.data?.ok === false && error.code) throw error;
+      } finally {
+        onWriteEnd?.(confirmed);
+      }
+      if (signal?.aborted) return { outcome: "cancelled", verified: false };
+      onChecking?.();
+      return check(target, { signal });
+    }
+    return { run, check };
+  }
+
+  // src/client/operations.js
+  function createOperations(publish) {
+    let snapshot = Object.freeze({});
+    const lifetime = new AbortController();
+    function update(resources, record) {
+      const next = { ...snapshot };
+      for (const key of resources) {
+        if (record) next[key] = record;
+        else delete next[key];
+      }
+      snapshot = Object.freeze(next);
+      publish(snapshot);
+    }
+    async function run(resources, details, task) {
+      if (lifetime.signal.aborted || resources.some((key) => snapshot[key])) return;
+      let record = Object.freeze({ ...details, phase: details.phase || "requesting" });
+      update(resources, record);
+      try {
+        lifetime.signal.throwIfAborted();
+        return await task({
+          signal: lifetime.signal,
+          setPhase(phase) {
+            if (lifetime.signal.aborted || record.phase === phase) return;
+            record = Object.freeze({ ...record, phase });
+            update(resources, record);
+          }
+        });
+      } finally {
+        if (!lifetime.signal.aborted) update(resources);
+      }
+    }
+    function dispose() {
+      lifetime.abort();
+      snapshot = Object.freeze({});
+      publish(snapshot);
+    }
+    return { run, signal: lifetime.signal, dispose };
   }
 
   // src/client/controller.js
@@ -575,6 +725,7 @@
   }
   function createBoardController(React, tr, clientServices) {
     const { api, messageOf, readBoard, readLatestTurn } = createTransport(tr);
+    const archiveRequests = createArchiveRequests({ api, readBoard });
     const viewKey = "dsh-cardbench.view.v1";
     function readView() {
       try {
@@ -624,7 +775,9 @@
       openCardId: null,
       drawerEdit: null,
       discussDraft: "",
-      discussBusy: false,
+      operations: Object.freeze({}),
+      archiveOperations: [],
+      archiveChecks: /* @__PURE__ */ Object.create(null),
       discussMode: "new",
       forkThreadId: null,
       renamingThread: null,
@@ -632,8 +785,7 @@
       drawerError: null,
       showArchivedThreads: false,
       error: null,
-      toast: null,
-      busy: false
+      toast: null
     };
     function getSnapshot() {
       return state;
@@ -642,8 +794,9 @@
       listeners.add(listener);
       return () => listeners.delete(listener);
     }
-    let composerAttempt;
+    let composerAttempt, disposed = false;
     function set(patch) {
+      if (disposed) return;
       if (patch.composer === "" && state.composer !== "") composerAttempt = void 0;
       if (boardETag && boardTables.some((key) => Object.hasOwn(patch, key) && patch[key] !== state[key])) boardETag = void 0;
       state = { ...state, ...patch };
@@ -652,6 +805,40 @@
     function useStore(select = getSnapshot) {
       const read2 = () => select(state);
       return React.useSyncExternalStore(subscribe, read2, read2);
+    }
+    const operations = createOperations((snapshot) => set({ operations: snapshot }));
+    const cardKey = (id) => "card:" + id;
+    const remoteOperation = (id) => state.archiveOperations.find((operation) => operation.cardId === id);
+    const cardOperation = (id) => state.operations[cardKey(id)] ?? remoteOperation(id) ?? (Object.hasOwn(state.archiveChecks, id) ? state.archiveChecks[id] : void 0);
+    const isCardBusy = (id) => Boolean(state.operations[cardKey(id)] || remoteOperation(id));
+    const isComposerBusy = () => Boolean(state.operations.composer);
+    const isGroupBusy = () => Boolean(state.operations.groups);
+    function mayWriteCard(id, verb, token, nodeId, retryingArchive = false) {
+      if (isCardBusy(id)) return false;
+      const checkpoint = state.archiveChecks[id];
+      if (!retryingArchive && checkpoint && !["changed", "missing"].includes(checkpoint.outcome) && ["archive", "restore", "archiveThread", "restoreThread", "restoreNativeSession"].includes(verb)) {
+        const target = archiveTargets.get(id);
+        const row = target && archiveRow(target);
+        if (checkpoint.outcome !== "pending" || target?.kind !== "thread" || !nodeId || nodeId !== row?.id || target.record.sessionId !== row.sessionId || pendingThreadAction(row) !== target.action) return false;
+      }
+      const deletion = state.deletions.find((plan) => plan.cardId === id);
+      if (deletion) return verb === "deleteNode" && deletion.token === token;
+      const card = findCard(id);
+      if (!card) return verb === "deleteNode" && Boolean(token);
+      if (card.pendingAction && card.pendingAction !== verb) return false;
+      if (card.status === "archived" && verb !== "restore" && verb !== "deleteNode") return false;
+      return !card.pendingDiscussion || !["archive", "restore", "deleteNode", "discuss"].includes(verb);
+    }
+    async function cardWrite(ids, verb, task, { required = false, nodeId, token } = {}) {
+      if (ids.some((id) => !mayWriteCard(id, verb, token))) {
+        if (required) throw new Error(tr("operationUnavailable"));
+        return;
+      }
+      return operations.run(ids.map(cardKey), { verb, ...nodeId ? { nodeId } : {} }, task);
+    }
+    function activeNode(cardId, nodeId) {
+      const row = getNodesFor(cardId).find((node) => node.id === nodeId);
+      return row ? !row.archivedAt && !pendingThreadAction(row) : nodeId === cardId;
     }
     function followSessionArchives(list) {
       let active = true;
@@ -687,6 +874,7 @@
     let navigationVersion = 0;
     function leavePage() {
       navigationVersion++;
+      stopArchiveNavigation(clientServices);
       if (state.deleteTarget) set({ deleteTarget: null });
     }
     function isCurrentDetail(version, cardId) {
@@ -717,9 +905,10 @@
       navigate({ section: "board" });
     }
     let toastTimer = null;
-    function showToast(message, actionLabel, action) {
+    function showToast(message, actionLabel, action, cardId) {
+      if (disposed) return;
       if (toastTimer !== null) clearTimeout(toastTimer);
-      set({ toast: { message, actionLabel, action } });
+      set({ toast: { message, actionLabel, action, ...cardId ? { cardId } : {} } });
       toastTimer = setTimeout(() => {
         toastTimer = null;
         set({ toast: null });
@@ -773,64 +962,77 @@
         throw error;
       }
     }
+    function hostArchives(data) {
+      const next = (data.archiveOperations ?? []).map((row) => {
+        const previous = state.archiveOperations.find((op) => op.cardId === row.cardId && op.nodeId === row.nodeId && op.verb === row.verb);
+        return previous ?? Object.freeze({ ...row, phase: "requesting" });
+      });
+      return next.length === state.archiveOperations.length && next.every((row, i) => row === state.archiveOperations[i]) ? state.archiveOperations : next;
+    }
+    let readOrder = 0, lastAcceptedRead = 0, archiveFacts = {};
+    function acceptBoard(data, initial, etag, order) {
+      if (!Array.isArray(data?.cards) || ["threads", "groups", "positions", "edges", "deletions", "archiveOperations"].some(
+        (field) => data[field] !== void 0 && !Array.isArray(data[field])
+      )) {
+        throw new Error(tr("errBoardFormat"));
+      }
+      if (order < lastAcceptedRead) return;
+      lastAcceptedRead = order;
+      archiveFacts = { archiveOperations: data.archiveOperations, nativeArchiveStatus: data.nativeArchiveStatus };
+      const cards = sortCards(reconcileRead(data.cards, initial.cards, state.cards));
+      const canCacheSnapshot = boardTables.every((key) => initial[key] === state[key]);
+      const lostOpenCard = state.openCardId && !cards.some((card) => card.id === state.openCardId);
+      if (lostOpenCard) navigationVersion++;
+      set({
+        phase: "ready",
+        ...state.phase === "error" ? { error: null } : {},
+        ...lostOpenCard ? { openCardId: null, drawerEdit: null, drawerError: null } : {},
+        cards,
+        threads: reconcileRead(data.threads ?? [], initial.threads, state.threads),
+        positions: reconcileRead(data.positions ?? [], initial.positions, state.positions),
+        edges: reconcileRead(data.edges ?? [], initial.edges, state.edges),
+        deletions: data.deletions ?? [],
+        archiveOperations: hostArchives(data),
+        kinds: Array.isArray(data?.kinds) && data.kinds.length > 0 ? data.kinds : KINDS.slice(),
+        ...groupState(reconcileRead(data.groups ?? DEFAULT_GROUPS, initial.groups, state.groups))
+      });
+      boardETag = canCacheSnapshot ? etag : void 0;
+      for (const [id, target] of archiveTargets) {
+        const outcome = archiveOutcomeFor(target, archiveRow(target), data);
+        if (outcome === "confirmed" || outcome === "missing") rememberArchive(id, target);
+        else if (outcome !== "unknown" && outcome !== state.archiveChecks[id]?.outcome) rememberArchive(id, target, outcome);
+      }
+    }
     let latestRead = 0;
     async function load({ background = false, signal } = {}) {
       if (background && state.phase === "loading") return;
       const request = ++latestRead;
+      const order = ++readOrder;
       const initial = state;
       if (!background) set({ phase: "loading", error: null });
       try {
         const result = await readBoard(boardETag, signal);
-        if (request !== latestRead || signal?.aborted) return;
+        if (request !== latestRead || order < lastAcceptedRead || signal?.aborted) return;
         if (result.unchanged) {
           if (state.phase !== "ready") set({ phase: "ready", error: null });
           return;
         }
-        const { data } = result;
-        if (!Array.isArray(data?.cards) || ["threads", "groups", "positions", "edges", "deletions"].some(
-          (field) => data[field] !== void 0 && !Array.isArray(data[field])
-        )) {
-          throw new Error(tr("errBoardFormat"));
-        }
-        const cards = sortCards(reconcileRead(data.cards, initial.cards, state.cards));
-        const canCacheSnapshot = boardTables.every((key) => initial[key] === state[key]);
-        const lostOpenCard = state.openCardId && !cards.some((card) => card.id === state.openCardId);
-        if (lostOpenCard) navigationVersion++;
-        set({
-          phase: "ready",
-          ...state.phase === "error" ? { error: null } : {},
-          ...lostOpenCard ? { openCardId: null, drawerEdit: null, drawerError: null } : {},
-          cards,
-          threads: reconcileRead(data.threads ?? [], initial.threads, state.threads),
-          positions: reconcileRead(data.positions ?? [], initial.positions, state.positions),
-          edges: reconcileRead(data.edges ?? [], initial.edges, state.edges),
-          deletions: data.deletions ?? [],
-          kinds: Array.isArray(data?.kinds) && data.kinds.length > 0 ? data.kinds : KINDS.slice(),
-          ...groupState(reconcileRead(data.groups ?? DEFAULT_GROUPS, initial.groups, state.groups))
-        });
-        boardETag = canCacheSnapshot ? result.etag : void 0;
+        acceptBoard(result.data, initial, result.etag, order);
       } catch (error) {
-        if (request === latestRead && !signal?.aborted && (!background || !state.cards.length)) {
+        if (request === latestRead && order >= lastAcceptedRead && !signal?.aborted && (!background || !state.cards.length)) {
           set({ phase: "error", error: messageOf(error) });
         }
       }
     }
-    let pendingWrites = 0;
-    async function send(verb, payload, ifRev) {
-      pendingWrites++;
-      if (pendingWrites === 1) set({ busy: true });
-      try {
-        const body = { verb, payload };
-        if (ifRev !== void 0) body.ifRev = ifRev;
-        return await api(ROUTES.dispatch, {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify(body)
-        });
-      } finally {
-        pendingWrites--;
-        if (pendingWrites === 0) set({ busy: false });
-      }
+    function send(verb, payload, ifRev) {
+      const body = { verb, payload, ifRev };
+      return post(ROUTES.dispatch, body);
+    }
+    async function post(path, body) {
+      const signal = operations.signal;
+      const result = await api(path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body), signal });
+      signal.throwIfAborted();
+      return result;
     }
     function rememberDeletion(plan) {
       set({ deletions: [...state.deletions.filter((row) => row.cardId !== plan.cardId), plan] });
@@ -866,6 +1068,7 @@
       const ids = new Set(data.deletedNodeIds);
       const removed = (end) => end.cardId === cardId && (data.deletedCard || ids.has(end.nodeId));
       latestRead++;
+      lastAcceptedRead = ++readOrder;
       boardETag = void 0;
       set({
         cards: data.deletedCard ? state.cards.filter((card) => card.id !== cardId) : state.cards,
@@ -876,7 +1079,7 @@
       });
       if (data.deletedCard && state.openCardId === cardId) closeDrawer();
       showToast(tr("nodeDeleted").replace("{title}", () => plan.title), null, null);
-      await load();
+      await load({ background: true });
       return data;
     }
     function mergePosition(position) {
@@ -885,11 +1088,10 @@
         set({ positions: [...state.positions.filter((record) => record.id !== position.id), position] });
       }
     }
-    const movingCards = /* @__PURE__ */ new Set();
-    async function moveCard(id, x, y, ifRev) {
-      const card = findCard(id);
-      if (card?.status !== "active" || card.pendingAction || movingCards.has(id)) return;
-      movingCards.add(id);
+    function moveCard(id, x, y, ifRev) {
+      return cardWrite([id], "moveCard", () => placeCard(id, x, y, ifRev));
+    }
+    async function placeCard(id, x, y, ifRev) {
       try {
         const result = await send("moveCard", { id, x, y }, ifRev);
         if (result?.position?.id !== id || !Number.isInteger(result.position.rev)) throw new Error(tr("errIncompleteResponse"));
@@ -898,8 +1100,6 @@
         if (error.data?.position?.id === id) mergePosition(error.data.position);
         else void load({ background: true });
         showToast(error.code === "stale_revision" ? tr("canvasConflict") : messageOf(error), null, null);
-      } finally {
-        movingCards.delete(id);
       }
     }
     async function changeEdge(verb, a, b, expectedRev) {
@@ -942,7 +1142,7 @@
       const version = navigationVersion;
       const focus = globalThis.document?.activeElement;
       const { title, body, sizeError } = splitNote(draft);
-      if (!title || sizeError || state.busy) return;
+      if (!title || sizeError) return;
       const placement = state.view === "canvas" && elements.canvasPlacement?.();
       const resetGroup = (id) => id != null && state.composerKind === null && state.groups.some((group) => group.id === id && group.deleted);
       if (!composerAttempt || composerAttempt.title !== title || composerAttempt.body !== body || composerAttempt.groupId !== kind && !resetGroup(composerAttempt.groupId)) {
@@ -1035,7 +1235,7 @@
     }
     async function saveDrawerEdit() {
       const edit = state.drawerEdit;
-      if (!edit || state.busy) return;
+      if (!edit) return;
       const { card, field, value, kind } = edit;
       const changes = {};
       if (field === "title") {
@@ -1083,11 +1283,7 @@
     async function chatWithNode(cardId, nodeId, message, isCurrent = () => true) {
       let data;
       try {
-        data = await api(ROUTES.discuss, {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ cardId, nodeId, message })
-        });
+        data = await post(ROUTES.discuss, { cardId, nodeId, message });
       } catch (error) {
         applyBinding(error.data);
         throw error;
@@ -1108,48 +1304,141 @@
       if (isCurrentDetail(version, thread.cardId)) set({ drawerError: message });
       else showToast(message, null, null);
     }
-    async function changeThreadStatus(thread, verb) {
-      const version = navigationVersion;
-      if (isCurrentDetail(version, thread.cardId) && state.drawerError) set({ drawerError: null });
-      const finishNavigation = verb === "archiveThread" && thread.sessionId ? keepBoardOnArchive(clientServices, [thread.sessionId]) : void 0;
-      try {
-        const data = await send(verb, { id: thread.id }, thread.rev);
-        if (data?.thread?.id !== thread.id) throw new Error(tr("errIncompleteResponse"));
-        setThread(data.thread);
-        if (verb === "archiveThread") {
-          showToast(tr(thread.sessionId ? "toastThreadArchived" : "toastDraftArchived"), tr("undo"), () => changeThreadStatus(data.thread, "restoreThread"));
-        }
-      } catch (error) {
-        reportThreadError(error, thread, version);
-        if (!error.data?.thread) void load({ background: true });
-      } finally {
-        finishNavigation?.();
+    const archiveTargets = /* @__PURE__ */ new Map();
+    function rememberArchive(id, target, outcome) {
+      const archiveChecks = Object.assign(/* @__PURE__ */ Object.create(null), state.archiveChecks);
+      if (outcome) {
+        archiveTargets.set(id, target);
+        archiveChecks[id] = Object.freeze({ ...archiveDetails(target), cardId: id, phase: "unknown", outcome });
+      } else {
+        archiveTargets.delete(id);
+        delete archiveChecks[id];
       }
+      set({ archiveChecks });
     }
-    const nativeRestores = /* @__PURE__ */ new Map();
-    async function restoreNativeSession(thread) {
-      const card = findCard(thread.cardId);
-      const binding = getNodesFor(thread.cardId).find((node) => node.id === thread.id);
-      if (card?.status !== "active" || card.pendingAction || !binding?.sessionId || binding.sessionId !== thread.sessionId || binding.archivedAt) {
-        throw new Error(tr("nativeRestoreUnavailable"));
+    function archiveDetails({ kind, record, action }) {
+      if (kind === "card") return { verb: action };
+      return { verb: kind === "native" ? "restoreNativeSession" : action + "Thread", nodeId: record.id };
+    }
+    function archiveRow(target) {
+      return target.kind === "card" ? findCard(target.record.id) : getNodesFor(target.record.cardId).find((thread) => thread.id === target.record.id);
+    }
+    function reportArchiveError(error, target, version) {
+      const { kind, record } = target;
+      if (kind === "thread") {
+        if (version === navigationVersion && archiveRow(target)) return reportThreadError(error, record, version);
+        if (error.data?.thread?.id === record.id) setThread(error.data.thread);
+        if (error.data?.card?.id === record.cardId) upsert(error.data.card);
+        return;
       }
-      const { sessionId } = binding;
-      if (nativeRestores.has(sessionId)) return nativeRestores.get(sessionId);
-      if (!isSessionArchived(sessionId)) return;
-      const request = send("restoreNativeSession", { id: thread.id }, thread.rev).then(applyBinding).catch((error) => {
-        applyBinding(error.data);
+      if (kind === "native") {
+        if (error.data?.thread?.id === record.id) setThread(error.data.thread);
         if (error.code === "session_missing") throw new Error(tr("turnSessionMissing"));
         if (error.code === "session_sync_failed") throw new Error(tr("nativeRestoreFailed"));
         if (error.code === "stale_revision") throw new Error(tr("nodeChanged"));
-        throw new Error(messageOf(error));
-      });
-      nativeRestores.set(sessionId, request);
+        throw error;
+      }
+      if (error.data?.card) upsert(error.data.card);
+      if (!findCard(record.id)) return;
+      const failures = error.data?.failedThreads || [];
+      const detail = failures.map((row) => row.title + " — " + (row.code === "workspace/session-active" ? tr("sessionRunning") : row.message || tr("errGeneric"))).join("\n");
+      const message = error.code === "session_sync_failed" ? [tr("syncFailed"), detail || messageOf(error)].join("\n") : messageOf(error);
+      set({ noteErrors: { ...state.noteErrors, [record.id]: message } });
+    }
+    async function observeArchive(target, handle, checking) {
+      const { kind, record, action } = target;
+      const cardId = kind === "card" ? record.id : record.cardId;
+      const version = navigationVersion;
+      let initial = state, order = checking ? ++readOrder : 0;
+      function beginCheck() {
+        initial = state;
+        order = ++readOrder;
+        handle.setPhase("confirming");
+      }
+      const ids = kind === "card" ? getThreadsFor(cardId).map((row) => row.sessionId) : [record.sessionId].filter(Boolean);
+      const stopNavigation = !checking && action === "archive" ? keepBoardOnArchive(clientServices, ids) : void 0;
       try {
-        await request;
-      } finally {
-        nativeRestores.delete(sessionId);
+        const result = checking ? await archiveRequests.check(target, handle) : await archiveRequests.run(target, {
+          ...handle,
+          onChecking: beginCheck,
+          onWriteEnd: (confirmed) => stopNavigation?.(!confirmed)
+        });
+        if (handle.signal.aborted || result.outcome === "cancelled") return;
+        const superseded = result.snapshot && order < lastAcceptedRead;
+        if (result.snapshot && !superseded) acceptBoard(result.snapshot, initial, void 0, order);
+        const current = archiveRow(target);
+        if (!current || current.cardId !== record.cardId || kind !== "card" && current.sessionId !== record.sessionId) {
+          rememberArchive(cardId, target);
+          return;
+        }
+        if (superseded || result.row && current.rev > result.row.rev) {
+          const observed = archiveOutcomeFor(target, current, archiveFacts);
+          rememberArchive(cardId, target, observed === "confirmed" ? void 0 : observed);
+          return;
+        }
+        if (result.row && !result.snapshot) {
+          if (kind === "card") upsert(result.row);
+          else setThread(result.row);
+        }
+        if (result.outcome !== "confirmed") {
+          rememberArchive(cardId, target, result.outcome);
+          return;
+        }
+        rememberArchive(cardId, target);
+        if (version !== navigationVersion) return;
+        if (kind === "card") {
+          if (state.openCardId === cardId && state.boardStatus !== result.row.status) closeDrawer();
+          if (action === "archive") showToast(tr("toastArchived"), tr("undo"), () => changeNoteStatus(result.row, "restore"), cardId);
+          else showToast(tr("toastRestored"), null, null);
+        } else if (kind === "thread" && action === "archive") {
+          showToast(tr(record.sessionId ? "toastThreadArchived" : "toastDraftArchived"), tr("undo"), () => changeThreadStatus(result.row, "restoreThread"), cardId);
+        }
+      } catch (error) {
+        if (!handle.signal.aborted) reportArchiveError(error, target, version);
       }
     }
+    async function startArchive(target, retrying = false) {
+      const { kind, record, action } = target;
+      const id = kind === "card" ? record.id : record.cardId;
+      const details = archiveDetails(target);
+      const current = archiveRow(target);
+      if (!current || !mayWriteCard(id, details.verb, void 0, details.nodeId, retrying)) return;
+      if (kind !== "card" && current.sessionId !== record.sessionId) return;
+      if (kind === "thread" && action === "archive" && findCard(id).pendingDiscussion?.nodeId === record.id) return;
+      if (kind === "native") {
+        if (!current.sessionId || current.archivedAt && !pendingThreadAction(current)) throw new Error(tr("nativeRestoreUnavailable"));
+        if (!retrying && !isSessionArchived(current.sessionId)) return;
+      }
+      return operations.run([cardKey(id)], details, (handle) => {
+        if (state.noteErrors[id]) {
+          const noteErrors = { ...state.noteErrors };
+          delete noteErrors[id];
+          set({ noteErrors });
+        }
+        if (state.drawerError && state.openCardId === id) set({ drawerError: null });
+        if (archiveTargets.has(id)) rememberArchive(id, target);
+        return observeArchive(target, handle, false);
+      });
+    }
+    function checkArchive(id) {
+      const target = archiveTargets.get(id);
+      if (!target || state.operations[cardKey(id)]) return;
+      return operations.run([cardKey(id)], { ...archiveDetails(target), phase: "confirming" }, (handle) => observeArchive(target, handle, true));
+    }
+    async function retryArchive(id) {
+      const target = archiveTargets.get(id);
+      if (!target || !["unchanged", "pending", "unknown"].includes(state.archiveChecks[id]?.outcome)) return;
+      if (isCardBusy(id)) return;
+      if (target.kind === "native" && !isSessionArchived(target.record.sessionId)) {
+        await checkArchive(id);
+        if (archiveTargets.get(id) !== target || state.archiveChecks[id]?.outcome !== "unchanged") return;
+      }
+      const record = archiveRow(target);
+      if (record && record.sessionId === target.record.sessionId) return startArchive({ ...target, record }, true);
+    }
+    const changeNoteStatus = (card, action) => startArchive({ kind: "card", record: card, action });
+    const changeThreadStatus = (thread, verb) => startArchive({ kind: "thread", record: thread, action: verb === "archiveThread" ? "archive" : "restore" });
+    const restoreNativeSession = (thread) => startArchive({ kind: "native", record: thread, action: "restore" });
     function startFork(thread) {
       const blocked = forkBlockReason(thread, isSessionArchived(thread.sessionId));
       if (blocked) {
@@ -1172,7 +1461,7 @@
       const draft = state.renameDraft;
       const title = draft.trim();
       const version = navigationVersion;
-      if (!thread || !title || state.busy) return;
+      if (!thread || !title) return;
       const sameEditor = () => isCurrentDetail(version, thread.cardId) && state.renamingThread === thread;
       try {
         const data = await send("renameThread", { id: thread.id, title }, thread.rev);
@@ -1246,7 +1535,7 @@
       const message = draft.trim();
       const version = navigationVersion;
       const sourceThreadId = state.forkThreadId;
-      if (!card || card.status !== "active" || card.pendingAction || card.pendingDiscussion || message.length === 0 || state.discussBusy) return;
+      if (!card || !message) return;
       const forking = state.discussMode === "fork" && sourceThreadId !== null;
       if (forking) {
         const source = getThreadsFor(card.id).find((thread) => thread.id === sourceThreadId);
@@ -1256,16 +1545,12 @@
           return;
         }
       }
-      set({ discussBusy: true, drawerError: null });
+      set({ drawerError: null });
       try {
         const operationId = drawerRequestId(card.id, message, sourceThreadId);
         const payload = { cardId: card.id, message, operationId };
         if (forking) payload.sourceThreadId = sourceThreadId;
-        const data = await api(ROUTES.discuss, {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify(payload)
-        });
+        const data = await post(ROUTES.discuss, payload);
         if (!data?.sessionId || typeof data.sessionId !== "string") throw new Error(tr("errIncompleteResponse"));
         applyBinding(data);
         forgetAttempt(operationId);
@@ -1285,20 +1570,14 @@
             openSession(sessionId);
           });
         }
-      } finally {
-        set({ discussBusy: false });
       }
     }
     async function recoverDiscussion(card, recovery) {
       const pending = card.pendingDiscussion;
-      if (!pending || state.discussBusy) return;
-      set({ discussBusy: true, drawerError: null });
+      if (!pending || findCard(card.id)?.pendingDiscussion?.operationId !== pending.operationId) return;
+      set({ drawerError: null });
       try {
-        const data = await api(ROUTES.discuss, {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ cardId: card.id, operationId: pending.operationId, recovery })
-        });
+        const data = await post(ROUTES.discuss, { cardId: card.id, operationId: pending.operationId, recovery });
         if (data?.card?.id !== card.id || recovery === "resume" && typeof data.sessionId !== "string") {
           throw new Error(tr("errIncompleteResponse"));
         }
@@ -1308,92 +1587,110 @@
       } catch (error) {
         applyBinding(error.data);
         showToast(messageOf(error), null, null);
-      } finally {
-        set({ discussBusy: false });
       }
     }
-    async function changeNoteStatus(card, action) {
-      if (state.busy || state.discussBusy) return;
-      const version = navigationVersion;
-      const noteErrors = { ...state.noteErrors };
-      delete noteErrors[card.id];
-      set({ noteErrors });
-      const finishNavigation = action === "archive" ? keepBoardOnArchive(clientServices, getThreadsFor(card.id).map((thread) => thread.sessionId)) : void 0;
-      try {
-        const data = await send(action, { id: card.id }, card.rev);
-        upsert(data.card);
-        const current = findCard(card.id);
-        if (!current) return;
-        if (state.openCardId === card.id && state.boardStatus !== current.status) closeDrawer();
-        if (action === "archive") {
-          showToast(tr("toastArchived"), tr("undo"), () => changeNoteStatus(data.card, "restore"));
-        } else {
-          showToast(tr("toastRestored"), null, null);
-        }
-      } catch (error) {
-        const current = error?.data?.card || card;
-        if (error?.data?.card) upsert(current);
-        const failures = error?.data?.failedThreads || [];
-        const detail = failures.map((thread) => {
-          const reason = thread.code === "workspace/session-active" ? tr("sessionRunning") : thread.message || thread.code || tr("errGeneric");
-          return `${thread.title || thread.sessionId} — ${reason}`;
-        }).join("\n");
-        const message = error?.code === "session_sync_failed" ? [tr("syncFailed"), detail || messageOf(error)].join("\n") : messageOf(error);
-        if (version === navigationVersion && state.boardStatus !== current.status) changeBoardStatus(current.status);
-        set({ noteErrors: { ...state.noteErrors, [card.id]: message } });
-      } finally {
-        finishNavigation?.();
-      }
+    function disposeOperations() {
+      if (disposed) return;
+      archiveTargets.clear();
+      set({ archiveChecks: /* @__PURE__ */ Object.create(null), archiveOperations: [] });
+      operations.dispose();
+      disposed = true;
+      clearTimeout(toastTimer);
+      stopArchiveNavigation(clientServices);
     }
     return {
+      getSnapshot,
+      useStore,
+      set,
+      load,
+      getNodesFor,
+      getThreadsFor,
+      findCard,
+      readLatestTurn,
       changeView,
       changeBoardStatus,
       showBoard,
       openIdeaTree,
       leavePage,
-      changeEdge,
-      createIdeaNode,
-      chatWithNode,
-      readLatestTurn,
-      getNodesFor,
-      getSnapshot,
-      set,
-      useStore,
-      load,
-      planNodeDeletion,
-      deleteNode,
+      openCard,
+      closeDrawer,
+      openSession,
+      openProject,
+      followSessionArchives,
+      isSessionArchived,
+      filterGroup,
+      elements,
+      KIND_ORDER: KINDS,
       splitNote,
       focusComposer,
-      createNote,
-      findCard,
-      openCard,
-      moveCard,
-      closeDrawer,
       beginDrawerEdit,
       changeDrawerEdit,
       cancelDrawerEdit,
-      saveDrawerEdit,
-      archiveThread: (thread) => changeThreadStatus(thread, "archiveThread"),
-      restoreThread: (thread) => changeThreadStatus(thread, "restoreThread"),
-      followSessionArchives,
-      isSessionArchived,
-      restoreNativeSession,
       startFork,
       cancelFork,
       startRename,
       cancelRename,
-      saveRename,
-      openSession,
-      openProject,
-      submitDiscussion,
-      recoverDiscussion,
+      planNodeDeletion,
+      cardOperation,
+      isCardBusy,
+      isComposerBusy,
+      isGroupBusy,
+      mayWriteCard,
+      disposeOperations,
       changeNoteStatus,
-      elements,
-      KIND_ORDER: KINDS,
-      getThreadsFor,
-      filterGroup,
-      writeGroup,
-      moveToGroup
+      checkArchive,
+      retryArchive,
+      restoreNativeSession,
+      moveCard,
+      archiveThread: (thread) => changeThreadStatus(thread, "archiveThread"),
+      restoreThread: (thread) => changeThreadStatus(thread, "restoreThread"),
+      createNote() {
+        return operations.run(["composer"], { verb: "create" }, createNote);
+      },
+      async writeGroup(verb, payload, ifRev) {
+        if (isGroupBusy()) throw new Error(tr("operationUnavailable"));
+        return operations.run(["groups"], { verb }, () => writeGroup(verb, payload, ifRev));
+      },
+      moveToGroup(card, groupId) {
+        return cardWrite([card.id], "update", () => moveToGroup(card, groupId), { required: true });
+      },
+      saveDrawerEdit() {
+        return cardWrite([state.drawerEdit?.card.id], "update", saveDrawerEdit);
+      },
+      saveRename() {
+        const thread = state.renamingThread;
+        if (!thread || !activeNode(thread.cardId, thread.id)) return;
+        return cardWrite([thread.cardId], "renameThread", saveRename, { nodeId: thread.id });
+      },
+      async createIdeaNode(cardId, parent, title, nodeId) {
+        const parentId = parent ?? cardId;
+        if (!activeNode(cardId, parentId)) throw new Error(tr("operationUnavailable"));
+        return cardWrite([cardId], "createNode", () => createIdeaNode(cardId, parentId, title, nodeId), {
+          required: true,
+          nodeId: parentId
+        });
+      },
+      async chatWithNode(cardId, nodeId, message, isCurrent) {
+        if (!activeNode(cardId, nodeId)) throw new Error(tr("operationUnavailable"));
+        return cardWrite([cardId], "discuss", () => chatWithNode(cardId, nodeId, message, isCurrent), { required: true, nodeId });
+      },
+      submitDiscussion() {
+        return cardWrite([state.openCardId], "discuss", submitDiscussion);
+      },
+      recoverDiscussion(card, recovery) {
+        return cardWrite([card.id], "recoverDiscussion", () => recoverDiscussion(card, recovery));
+      },
+      deleteNode(plan) {
+        return cardWrite([plan.cardId], "deleteNode", () => deleteNode(plan), {
+          required: true,
+          nodeId: plan.nodeId,
+          token: plan.token
+        });
+      },
+      async changeEdge(verb, a, b, expectedRev) {
+        if (!activeNode(a.cardId, a.nodeId) || !activeNode(b.cardId, b.nodeId)) return null;
+        return cardWrite([a.cardId, b.cardId], verb, () => changeEdge(verb, a, b, expectedRev));
+      }
     };
   }
 
@@ -1608,6 +1905,80 @@
     }
   }
 
+  // src/client/views/operation-status.js
+  var actions = {
+    archive: "cardArchiving",
+    restore: "cardRestoring",
+    archiveThread: "nodeArchiving",
+    restoreThread: "nodeRestoring",
+    restoreNativeSession: "restoringNativeSession"
+  };
+  var outcomes = {
+    running: "checkRunning",
+    pending: "checkPending",
+    unchanged: "checkUnchanged",
+    changed: "checkChanged",
+    missing: "checkMissing",
+    unknown: "checkUnknown"
+  };
+  var verbs = {
+    archive: "archive",
+    restore: "restore",
+    archiveThread: "treeArchiveNode",
+    restoreThread: "treeRestoreNode",
+    restoreNativeSession: "restoreNativeSession"
+  };
+  function createCardOperationStatus({ React, controller, tr }) {
+    const h = React.createElement;
+    return function CardOperationStatus({ card, compact = false }) {
+      const [failure, setFailure] = React.useState(null);
+      const operation = controller.useStore(() => controller.cardOperation(card.id));
+      const check = controller.useStore((s) => s.archiveChecks?.[card.id]);
+      const nodeTitle = controller.useStore((s) => check?.nodeId && s.threads.find((row) => row.id === check.nodeId)?.title);
+      const checking = operation?.phase === "confirming";
+      const writing = controller.isCardBusy(card.id);
+      const canCheck = !writing || controller.getSnapshot().archiveOperations.includes(operation);
+      let label;
+      if (checking) label = "checkingArchive";
+      else if (check && !writing) label = outcomes[check.outcome] || "checkUnknown";
+      else if (operation) label = actions[operation.verb] || "cardWriting";
+      else if (card.pendingAction) label = "syncPending";
+      const error = failure?.id === card.id && failure.message;
+      if (!label && !error) return null;
+      async function act(callback) {
+        setFailure(null);
+        try {
+          await callback(card.id);
+        } catch (reason) {
+          setFailure({ id: card.id, message: reason?.message || tr("errGeneric") });
+        }
+      }
+      const target = check?.nodeId && check.nodeId !== card.id ? nodeTitle ?? check.nodeId : card.title;
+      return h(
+        "div",
+        { className: "cb-operation-status" },
+        label && h("span", { role: "status" }, !compact && check && verbs[check.verb] ? tr(verbs[check.verb]) + " · " + target + " — " : "", tr(label)),
+        error && h("p", { className: "cb-note-error", role: "alert" }, error),
+        !compact && check && h(
+          "div",
+          { className: "cb-operation-actions" },
+          h("button", {
+            type: "button",
+            className: "cb-link",
+            disabled: !canCheck,
+            onClick: () => void act(controller.checkArchive)
+          }, tr("checkArchiveAgain")),
+          ["pending", "unchanged", "unknown"].includes(check.outcome) && h("button", {
+            type: "button",
+            className: "cb-link",
+            disabled: writing,
+            onClick: () => void act(controller.retryArchive)
+          }, tr("retryArchiveRequest"))
+        )
+      );
+    };
+  }
+
   // src/client/views/notes.js
   function createNoteViews({ React, controller, tr, format, CardBody, DragHandle, GroupPicker }) {
     const h = React.createElement;
@@ -1622,12 +1993,14 @@
     } = controller;
     const { kindColor } = format;
     const NotePreview = React.memo(CardBody);
+    const CardOperationStatus = createCardOperationStatus({ React, controller, tr });
     function Composer() {
       const s = useStore();
       const { title, sizeError } = splitNote(s.composer);
       const ready = Boolean(title) && !sizeError;
+      const posting = controller.isComposerBusy();
       function submit() {
-        if (s.busy || !ready) return;
+        if (posting || !ready) return;
         void createNote();
       }
       return h(
@@ -1663,7 +2036,7 @@
           h("button", {
             type: "button",
             className: "cb-btn cb-btn-primary",
-            disabled: s.busy || !ready,
+            disabled: posting || !ready,
             title: tr("stick"),
             onClick: submit
           }, tr("stick"))
@@ -1674,16 +2047,16 @@
       return h("button", {
         type: "button",
         className,
-        disabled: busy || Boolean(card.pendingDiscussion),
+        disabled: busy || !controller.mayWriteCard(card.id, "restore"),
         title: card.pendingDiscussion ? tr("pendingDiscussion") : void 0,
         onClick: () => void changeNoteStatus(card, "restore")
       }, tr(card.pendingAction === "restore" ? "retryRestore" : "restore"));
     }
     function NoteStatusError({ card, error }) {
-      const message = error || (card.pendingAction ? tr("syncPending") : "");
+      const message = error;
       return message ? h("p", { className: "cb-note-error", role: "alert" }, message) : null;
     }
-    function NoteCard({ card, threads, busy, error, timeLabel, localeKey, groupId, groupName, compact = false, canvas = false, current = false }) {
+    function NoteCard({ card, threads, busy, canMove, error, timeLabel, localeKey, groupId, groupName, compact = false, canvas = false, current = false }) {
       const node = cardRoot(card, threads.find((thread) => thread.id === card.id));
       const activeThreads = threads.filter((thread) => thread.sessionId && !thread.archivedAt).length;
       return h(
@@ -1715,14 +2088,14 @@
               }
             }, node.title)
           ),
-          (!canvas || card.status === "active" && !card.pendingAction) && h(DragHandle, {
+          (!canvas || canMove) && h(DragHandle, {
             canvas,
             label: tr(canvas ? "canvasMove" : "moveCard").replace("{title}", () => card.title)
           })
         ),
         !compact && (card.body || card.blocks?.length) ? h(NotePreview, { body: card.body, blocks: card.blocks, preview: true, localeKey }) : null,
         !compact && h(NoteStatusError, { card, error }),
-        compact && card.pendingAction ? h("span", { className: "cb-note-error" }, tr("syncPending")) : null,
+        h(CardOperationStatus, { card, compact: true }),
         h(
           "div",
           { className: "cb-note-foot" },
@@ -1733,7 +2106,7 @@
         )
       );
     }
-    return { Composer, NoteCard: React.memo(NoteCard), RestoreNoteButton, NoteStatusError, GroupPicker };
+    return { Composer, NoteCard: React.memo(NoteCard), RestoreNoteButton, NoteStatusError, CardOperationStatus, GroupPicker };
   }
 
   // src/client/views/discussion-recovery.js
@@ -1742,7 +2115,8 @@
     return function DiscussionRecovery({ card }) {
       const pending = card.pendingDiscussion;
       const [confirm, setConfirm] = React.useState(false);
-      const { discussBusy } = controller.useStore();
+      controller.useStore((s) => s.operations);
+      const busy = controller.isCardBusy(card.id);
       const uncertainFork = pending.mode === "fork" && pending.phase === "allocating";
       return h(
         "section",
@@ -1755,10 +2129,10 @@
           !uncertainFork && h("button", {
             type: "button",
             className: "cb-btn cb-btn-primary",
-            disabled: discussBusy,
+            disabled: busy,
             onClick: () => void controller.recoverDiscussion(card, "resume")
           }, tr("resumeAttempt")),
-          h("button", { type: "button", className: "cb-btn", disabled: discussBusy, onClick: () => {
+          h("button", { type: "button", className: "cb-btn", disabled: busy, onClick: () => {
             if (confirm) {
               setConfirm(false);
               void controller.recoverDiscussion(card, "dismiss");
@@ -1857,13 +2231,13 @@
       getNodesFor
     } = controller;
     const { groupLabel, kindColor, relTime } = format;
-    const { RestoreNoteButton, NoteStatusError, GroupPicker } = notes;
+    const { RestoreNoteButton, NoteStatusError, CardOperationStatus, GroupPicker } = notes;
     const Icon = createBoardIcon(React);
     const Recovery = createDiscussionRecovery({ React, controller, tr });
     const ThreadRecovery = createThreadRecovery({ React, tr });
     function ArchiveNoteButton({ card, busy, hasSessions }) {
       const dialog = React.useRef(null);
-      const disabled = busy || Boolean(card.pendingDiscussion);
+      const disabled = busy || !controller.mayWriteCard(card.id, "archive");
       const title = tr("archiveNoteQuestion").replace("{title}", () => card.title);
       const descriptionId = "cb-archive-description-" + card.id;
       function confirmArchive() {
@@ -1927,7 +2301,7 @@
         }
         function cancelOutside(event) {
           if (event.composedPath().includes(area) || event.detail > 0 && pressedInside) return;
-          if (getSnapshot().busy) return;
+          if (controller.isCardBusy(card.id)) return;
           returnFocus.current = false;
           cancelDrawerEdit();
         }
@@ -1946,6 +2320,7 @@
             ref: trigger,
             type: "button",
             className: "cb-title-trigger",
+            disabled: busy,
             title: tr("editTitle"),
             "aria-label": card.title + " · " + tr("editTitle"),
             onClick: () => beginDrawerEdit(card, "title")
@@ -1983,6 +2358,7 @@
     }
     function DrawerEditor() {
       const s = useStore();
+      const busy = !controller.mayWriteCard(s.drawerEdit.card.id, "update");
       const ref = React.useRef(null);
       React.useEffect(() => {
         const element = ref.current;
@@ -2008,7 +2384,7 @@
             if (event.nativeEvent?.isComposing) return;
             if (event.key === "Escape") {
               event.preventDefault();
-              if (!s.busy) cancelDrawerEdit();
+              if (!busy) cancelDrawerEdit();
             } else if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
               event.preventDefault();
               void saveDrawerEdit();
@@ -2022,19 +2398,21 @@
           h(
             "div",
             { className: "cb-actions-edit" },
-            h("button", { type: "button", className: "cb-btn", disabled: s.busy, onClick: cancelDrawerEdit }, tr("cancel")),
+            h("button", { type: "button", className: "cb-btn", disabled: busy, onClick: cancelDrawerEdit }, tr("cancel")),
             h("button", {
               type: "button",
               className: "cb-btn cb-btn-primary",
-              disabled: s.busy,
+              disabled: busy,
               onClick: saveDrawerEdit
             }, tr("save"))
           )
         )
       );
     }
-    function ThreadRow({ thread, archived, readOnly }) {
+    function ThreadRow({ thread, archived, readOnly, allowOpen }) {
       const s = useStore();
+      const busy = !controller.mayWriteCard(thread.cardId, "renameThread");
+      const nodeBusy = (verb) => !controller.mayWriteCard(thread.cardId, verb, void 0, thread.id);
       const sessionArchived = s.archivedSessionIds?.has(thread.sessionId);
       const [restoring, setRestoring] = React.useState(false);
       const [restoreError, setRestoreError] = React.useState("");
@@ -2053,7 +2431,11 @@
         return h(
           "div",
           { className: "cb-thread" },
-          h("span", { className: "cb-thread-title" }, thread.title),
+          allowOpen && !archived && !sessionArchived && thread.sessionId ? h("button", {
+            type: "button",
+            className: "cb-link",
+            onClick: () => openSession(thread.sessionId)
+          }, thread.title) : h("span", { className: "cb-thread-title" }, thread.title),
           h("span", { className: "cb-thread-time" }, relTime(thread.createdAt))
         );
       }
@@ -2062,7 +2444,7 @@
         return h(ThreadRecovery, {
           action: pending,
           title: thread.title,
-          busy: s.busy,
+          busy: nodeBusy("archiveThread"),
           onArchive: () => void archiveThread(thread),
           onRestore: () => void restoreThread(thread)
         });
@@ -2088,7 +2470,7 @@
               }
             }
           }),
-          h("button", { type: "button", className: "cb-icon-btn", disabled: s.busy, onClick: () => void saveRename() }, tr("save")),
+          h("button", { type: "button", className: "cb-icon-btn", disabled: busy, onClick: () => void saveRename() }, tr("save")),
           h("button", { type: "button", className: "cb-icon-btn", onClick: cancelRename }, tr("cancel"))
         );
       }
@@ -2113,13 +2495,13 @@
           ),
           !sessionArchived && h("span", { className: "cb-thread-time" }, relTime(thread.createdAt))
         ),
-        archived ? h("button", { type: "button", className: "cb-icon-btn", disabled: s.busy, onClick: () => void restoreThread(thread) }, tr("restore")) : h(
+        archived ? h("button", { type: "button", className: "cb-icon-btn", disabled: nodeBusy("restoreThread"), onClick: () => void restoreThread(thread) }, tr("restore")) : h(
           React.Fragment,
           null,
           sessionArchived || restoring ? h("button", {
             type: "button",
             className: "cb-icon-btn",
-            disabled: restoring,
+            disabled: nodeBusy("restoreNativeSession") || restoring,
             "aria-busy": restoring || void 0,
             onClick: restoreSession
           }, tr(restoring ? "restoringNativeSession" : "restoreNativeSession")) : h("button", {
@@ -2127,6 +2509,7 @@
             className: "cb-icon-btn",
             title: tr("forkThread"),
             "aria-label": tr("forkThread"),
+            disabled: busy,
             onClick: () => startFork(thread)
           }, tr("forkThread")),
           h("button", {
@@ -2134,7 +2517,7 @@
             className: "cb-icon-btn",
             title: tr("renameThread"),
             "aria-label": tr("renameThread"),
-            disabled: restoring,
+            disabled: busy || restoring,
             onClick: () => startRename(thread)
           }, tr("renameThread")),
           h("button", {
@@ -2142,7 +2525,7 @@
             className: "cb-icon-btn",
             title: tr("archiveThread"),
             "aria-label": tr("archiveThread"),
-            disabled: s.busy || restoring,
+            disabled: nodeBusy("archiveThread") || restoring,
             onClick: () => void archiveThread(thread)
           }, tr("archive"))
         )
@@ -2188,7 +2571,11 @@
         }
       }
       if (!card) return null;
+      const busy = controller.isCardBusy(card.id);
+      const check = s.archiveChecks?.[card.id];
+      const retryInStatus = check && !check.nodeId && check.outcome !== "changed" && check.outcome !== "missing";
       const readOnly = card.status !== "active" || Boolean(card.pendingAction);
+      const busyEdit = !controller.mayWriteCard(card.id, "update");
       const edit = s.drawerEdit?.card.id === card.id && !readOnly ? s.drawerEdit : null;
       const noteAction = card.pendingAction || (card.status === "active" ? "archive" : "restore");
       const threads = getNodesFor(card.id).filter((thread) => thread.sessionId || pendingThreadAction(thread));
@@ -2218,7 +2605,7 @@
             h(
               "div",
               { className: "cb-drawer-titles" },
-              h(DetailTitle, { key: card.id, card, edit, readOnly, busy: s.busy }),
+              h(DetailTitle, { key: card.id, card, edit, readOnly, busy: busyEdit }),
               edit?.field === "title" && s.drawerError && h("div", { className: "cb-drawer-error", role: "alert" }, s.drawerError),
               h(
                 "div",
@@ -2247,14 +2634,14 @@
                 "div",
                 { className: "cb-drawer-actions cb-note-tools" },
                 h("button", { type: "button", className: "cb-btn", onClick: () => controller.openIdeaTree(card.id) }, tr("treeOpen")),
-                !readOnly && h("button", { type: "button", className: "cb-btn", disabled: s.busy, onClick: () => beginDrawerEdit(card, "body") }, tr("edit")),
-                noteAction === "archive" ? h(ArchiveNoteButton, { key: card.id, card, busy: s.busy || s.discussBusy, hasSessions: threads.some((thread) => thread.sessionId) }) : h(RestoreNoteButton, { card, className: "cb-btn", busy: s.busy || s.discussBusy }),
+                !readOnly && h("button", { type: "button", className: "cb-btn", disabled: busyEdit, onClick: () => beginDrawerEdit(card, "body") }, tr("edit")),
+                !retryInStatus && (noteAction === "archive" ? h(ArchiveNoteButton, { key: card.id, card, busy, hasSessions: threads.some((thread) => thread.sessionId) }) : h(RestoreNoteButton, { card, className: "cb-btn", busy })),
                 h(
                   "button",
                   {
                     type: "button",
                     className: "cb-btn cb-delete-trigger",
-                    disabled: s.busy || s.discussBusy,
+                    disabled: !controller.mayWriteCard(card.id, "deleteNode"),
                     "aria-haspopup": "dialog",
                     onClick: () => set({ deleteTarget: { cardId: card.id, nodeId: card.id, title: card.title } })
                   },
@@ -2263,12 +2650,13 @@
               )
             ),
             h(NoteStatusError, { card, error: s.noteErrors[card.id] }),
+            h(CardOperationStatus, { card }),
             card.pendingDiscussion && h(Recovery, { key: card.pendingDiscussion.operationId, card }),
             threads.length > 0 && h(
               "section",
               { className: "cb-detail-threads" },
               h("h3", { className: "cb-section-title" }, tr("discussions")),
-              activeThreads.map((thread) => h(ThreadRow, { key: thread.id, thread, readOnly })),
+              activeThreads.map((thread) => h(ThreadRow, { key: thread.id, thread, readOnly, allowOpen: card.status === "active" })),
               archivedThreads.length > 0 ? h("button", {
                 type: "button",
                 className: "cb-link",
@@ -2333,9 +2721,9 @@
               h("button", {
                 type: "button",
                 className: "cb-btn cb-btn-primary",
-                disabled: s.discussBusy || Boolean(forkBlocked) || s.discussDraft.trim().length === 0,
+                disabled: !controller.mayWriteCard(card.id, "discuss") || Boolean(forkBlocked) || s.discussDraft.trim().length === 0,
                 onClick: () => void submitDiscussion()
-              }, s.discussBusy ? tr("starting") : s.discussMode === "fork" ? tr("startFork") : tr("startDiscussion"))
+              }, controller.cardOperation(card.id)?.verb === "discuss" ? tr("starting") : s.discussMode === "fork" ? tr("startFork") : tr("startDiscussion"))
             )
           )
         )
@@ -2361,6 +2749,8 @@
       const available = s.groups.filter((group) => !group.deleted);
       const label = (id) => format.groupLabel(id, s.groups);
       const isFilter = mode === "filter";
+      const cardBusy = card && !controller.mayWriteCard(card.id, "update");
+      const groupBusy = controller.isGroupBusy();
       const heading = tr(isFilter ? "filterGroups" : "chooseGroup");
       const counts = React.useMemo(() => {
         const byGroup = /* @__PURE__ */ new Map();
@@ -2387,7 +2777,7 @@
         const version = latest.current;
         if (mode === "card") {
           try {
-            if (s.busy) return;
+            if (!controller.mayWriteCard(originalCard.current.id, "update")) return;
             if (id !== value) await controller.moveToGroup(originalCard.current, id);
           } catch (reason) {
             if (version !== latest.current) return;
@@ -2457,7 +2847,7 @@
       }, [page]);
       const requestId = React.useRef(null);
       async function submit() {
-        if (s.busy) return;
+        if (controller.isGroupBusy()) return;
         const version = latest.current;
         try {
           let group;
@@ -2499,7 +2889,7 @@
             h("span", { "aria-hidden": true }, value === id ? "✓" : "")
           ),
           () => choose(id),
-          { key: id ?? "ungrouped", role: "option", "aria-selected": value === id, className: "cb-group-option" }
+          { key: id ?? "ungrouped", role: "option", "aria-selected": value === id, disabled: Boolean(cardBusy), className: "cb-group-option" }
         );
       }
       function keys(event) {
@@ -2551,7 +2941,7 @@
             "div",
             { className: "cb-group-footer" },
             button(tr("cancel"), back, { "data-initial": "" }),
-            button(tr("confirmDeleteGroup"), submit, { disabled: s.busy })
+            button(tr("confirmDeleteGroup"), submit, { disabled: groupBusy })
           )
         );
       } else if (page) {
@@ -2561,7 +2951,7 @@
           h("label", { className: "cb-group-field" }, tr("groupName"), h("input", {
             value: name,
             maxLength: MAX_GROUP_NAME,
-            readOnly: s.busy,
+            readOnly: groupBusy,
             onChange: (event) => setName(event.target.value),
             onKeyDown: (event) => {
               if (event.key === "Enter" && name.trim() && !event.nativeEvent?.isComposing) {
@@ -2578,7 +2968,7 @@
             button(
               tr(page === "create" ? "createGroup" : "save"),
               submit,
-              { className: "cb-btn cb-btn-primary", disabled: s.busy || !name.trim() }
+              { className: "cb-btn cb-btn-primary", disabled: groupBusy || !name.trim() }
             )
           )
         );
@@ -2597,7 +2987,8 @@
           "aria-haspopup": "dialog",
           "aria-expanded": Boolean(page),
           ref: trigger,
-          className: "cb-btn cb-group-trigger"
+          className: "cb-btn cb-group-trigger",
+          disabled: Boolean(cardBusy)
         }),
         page && h(
           "section",
@@ -3034,7 +3425,7 @@
       byCard.get(thread.cardId).push(thread);
     }
     const nodes = /* @__PURE__ */ new Map();
-    const cardsInOrder = cards.filter((card) => card.status === "active" && !card.pendingAction).sort((a, b) => (a.createdAt || "").localeCompare(b.createdAt || "") || a.id.localeCompare(b.id));
+    const cardsInOrder = cards.filter((card) => card.status === "active" || card.pendingAction).sort((a, b) => (a.createdAt || "").localeCompare(b.createdAt || "") || a.id.localeCompare(b.id));
     const labels2 = /* @__PURE__ */ new Map();
     markSameNames(cardsInOrder, labels2);
     const boxes = cardsInOrder.map((card) => {
@@ -3044,7 +3435,7 @@
       while (stack.length) {
         const { node, parent, visibleParent } = stack.pop();
         const pending = pendingThreadAction(node.thread);
-        const archived = node !== root && Boolean(node.thread?.archivedAt) && !pending;
+        const archived = Boolean(node.thread?.archivedAt) && !pending;
         const endpoint = { cardId: card.id, nodeId: node.id };
         const key = endpointKey(endpoint);
         const title = labels2.get(node === root ? card : node) ?? node.title;
@@ -3056,7 +3447,8 @@
           title,
           depth: node.depth,
           index: rows.length,
-          writable: !node.thread?.archivedAt && !pending,
+          archived,
+          writable: card.status === "active" && !card.pendingAction && !archived && !pending,
           representative: visibleParent || key,
           hiddenIn: 0,
           hiddenOut: 0,
@@ -3065,7 +3457,7 @@
           hasChildren: false
         };
         let nextVisibleParent = visibleParent;
-        if (!archived) {
+        if (node === root || !archived) {
           nodes.set(key, row);
           if (parent?.endpoint) {
             let ancestor = parent;
@@ -3087,7 +3479,7 @@
     for (const edge of edges || []) {
       if (edge.deleted) continue;
       const a = nodes.get(endpointKey(edge.a)), b = nodes.get(endpointKey(edge.b));
-      if (!a?.writable || !b?.writable) continue;
+      if (!a || !b || a.archived || b.archived) continue;
       const left = nodes.get(a.representative), right = nodes.get(b.representative);
       const link = { edge, a, b, start: left, end: right, lane: 0 };
       links.push(link);
@@ -3344,6 +3736,7 @@
   function createNetworkView({ React, controller, tr, format }) {
     const h = React.createElement;
     const { useState, useMemo, useRef, useLayoutEffect, useEffect } = React;
+    const CardOperationStatus = createCardOperationStatus({ React, controller, tr });
     const action = (text, fn, props) => h("button", { type: "button", className: "cb-btn", onClick: fn, ...props }, text);
     const direction = (a, b) => tr("netDirection").replace(/\{(from|to)\}/g, (_, role) => nodePath2(role === "from" ? a : b));
     return function Network({ initialCardId, onOpen }) {
@@ -3351,6 +3744,9 @@
       const threads = controller.useStore((s) => s.threads);
       const edges = controller.useStore((s) => s.edges);
       const groups = controller.useStore((s) => s.groups);
+      const operations = controller.useStore((s) => s.operations);
+      const archiveOperations = controller.useStore((s) => s.archiveOperations);
+      const deletions = controller.useStore((s) => s.deletions);
       const [folded, setFolded] = useState(() => new Set(read(foldKey)));
       const [positions, setPositions] = useState(readPositions);
       const [motion, setMotion] = useState(null);
@@ -3363,12 +3759,12 @@
       const [showList, setShowList] = useState(false);
       const [notice, setNotice] = useState("");
       const [undo, setUndo] = useState(null);
-      const [busy, setBusy] = useState(false);
+      const [restoreControl, setRestoreControl] = useState(null);
       const markerId = "cb-net-arrow-" + React.useId();
       const markerEnd = "url(#" + markerId + ")";
       const map = useRef(null), menu = useRef(null), handlers = useRef(null);
-      const linksButton = useRef(null), undoButton = useRef(null), restoreControl = useRef(null);
-      const live = useRef(false), lock = useRef(false), focusAfter = useRef(null);
+      const linksButton = useRef(null), undoButton = useRef(null), lastKeyboardAction = useRef(null);
+      const live = useRef(false), focusAfter = useRef(null);
       const graph = useMemo(() => buildNetwork(cards, threads, edges, folded), [cards, threads, edges, folded]);
       const layout2 = useMemo(() => layoutNetwork(graph.boxes, width, positions), [graph.boxes, width, positions]);
       const scene = useMemo(() => {
@@ -3379,6 +3775,8 @@
       }, [layout2, motion]);
       const selected = graph.nodes.get(picked);
       const source = graph.nodes.get(pending);
+      const unavailable = (row) => !row?.writable || !controller.mayWriteCard(row.endpoint.cardId, "addEdge");
+      const linkBusy = (link) => unavailable(link.a) || unavailable(link.b);
       const activeLink = graph.links.find((link) => link.edge.id === selectedEdge);
       const undoCurrent = undo && edges.find((edge) => edge.id === undo.id);
       const canUndo = undoCurrent?.deleted && undoCurrent.rev === undo?.rev;
@@ -3427,26 +3825,26 @@
         };
       }, [choices]);
       useEffect(() => {
-        if (pending && !source?.writable) {
+        if (pending && unavailable(source)) {
           setPending(null);
           setCursor(null);
+          setNotice(tr("networkWriteBlocked"));
         }
-      }, [pending, source]);
+      }, [pending, source, operations, archiveOperations, deletions]);
       useEffect(() => {
-        if (!busy && undo && undoCurrent && !canUndo) {
+        if (undo && undoCurrent && !canUndo && !controller.isCardBusy(undo.a.cardId) && !controller.isCardBusy(undo.b.cardId)) {
           setUndo(null);
           setNotice(tr("netUndoExpired"));
         }
-      }, [busy, undo, undoCurrent, canUndo]);
+      }, [operations, undo, undoCurrent, canUndo]);
       useLayoutEffect(() => {
-        const request = restoreControl.current;
-        if (busy || !request) return;
-        restoreControl.current = null;
+        const request = restoreControl;
+        if (!request) return;
         const doc = map.current.ownerDocument;
         if (doc.activeElement !== doc.body && doc.activeElement !== request.origin) return;
         const next = request.undo && undoButton.current || request.origin.isConnected && request.origin || linksButton.current;
         next?.focus();
-      }, [busy]);
+      }, [restoreControl]);
       function cancel() {
         setPending(null);
         setCursor(null);
@@ -3455,11 +3853,13 @@
         setChoices(null);
       }
       async function write(verb, a, b, expectedRev, event) {
-        if (lock.current) return;
+        if (unavailable(a) || unavailable(b)) {
+          setNotice(tr("networkWriteBlocked"));
+          return;
+        }
         const keyboardOrigin = event?.detail === 0 ? event.currentTarget : null;
+        lastKeyboardAction.current = keyboardOrigin;
         let focusUndo = false;
-        lock.current = true;
-        setBusy(true);
         cancel();
         setSelectedEdge(null);
         try {
@@ -3475,17 +3875,19 @@
         } catch (error) {
           if (live.current) setNotice(error?.message || tr("errGeneric"));
         } finally {
-          lock.current = false;
-          if (live.current) {
-            if (keyboardOrigin) restoreControl.current = { origin: keyboardOrigin, undo: focusUndo };
-            setBusy(false);
+          if (live.current && keyboardOrigin && keyboardOrigin === lastKeyboardAction.current) {
+            setRestoreControl({ origin: keyboardOrigin, undo: focusUndo });
           }
         }
       }
       function connect(from, to) {
         const a = graph.nodes.get(from), b = graph.nodes.get(to);
         cancel();
-        if (!a?.writable || !b?.writable || from === to) {
+        if (unavailable(a) || unavailable(b)) {
+          setNotice(tr("networkWriteBlocked"));
+          return;
+        }
+        if (from === to) {
           setNotice(tr("netChooseDifferent"));
           return;
         }
@@ -3498,7 +3900,10 @@
         void write("addEdge", a, b);
       }
       function start(key) {
-        if (lock.current) return;
+        if (unavailable(graph.nodes.get(key))) {
+          setNotice(tr("networkWriteBlocked"));
+          return;
+        }
         if (source) {
           connect(source.key, key);
           return;
@@ -3543,7 +3948,6 @@
         save(positionKey, readPositions().set(key, point));
       }
       function context(e) {
-        if (lock.current) return;
         const key = e.target.closest("[data-network-row]")?.dataset.networkRow;
         const row = graph.nodes.get(key);
         let matches = row?.connections || [];
@@ -3577,7 +3981,7 @@
         move,
         context,
         preview(key, point) {
-          if (lock.current) return;
+          if (key && unavailable(graph.nodes.get(key))) return;
           if (key) {
             setPending(key);
             setNotice("");
@@ -3645,7 +4049,12 @@
             const linkedTarget = source && row.connections.some((link) => link.a === source && link.b === row);
             const hidden = row.hiddenIn || row.hiddenOut || row.hiddenInside;
             const counts = hidden ? [[row.hiddenIn, "netHiddenIn"], [row.hiddenOut, "netHiddenOut"], [row.hiddenInside, "netHiddenInside"]].filter(([n]) => n).map(([n, label]) => tr(label).replace("{n}", String(n))) : [];
-            const groupTag = root && h("small", { className: "cb-net-group", title: group }, group);
+            const readOnly = unavailable(row);
+            const groupTag = root && h(
+              "small",
+              { className: "cb-net-group", title: readOnly ? tr("networkWriteBlocked") : group },
+              readOnly ? tr("networkReadOnly") : group
+            );
             const toggleText = tr(folded.has(row.key) ? "treeExpand" : "treeCollapse").replace("{title}", () => row.title);
             const choose = () => source ? connect(source.key, row.key) : focus(row);
             return h(
@@ -3689,7 +4098,8 @@
                 className: "cb-net-port",
                 "data-port": row.key,
                 disabled: !row.writable,
-                "aria-disabled": busy || !row.writable || void 0,
+                "aria-disabled": readOnly || void 0,
+                title: readOnly ? tr("networkWriteBlocked") : void 0,
                 "aria-label": tr(!source ? "netStartPort" : source === row ? "netSourcePort" : "netEndPort") + " · " + nodePath2(row) + (linkedTarget ? " · " + tr("netExists") : ""),
                 "aria-pressed": row.key === pending,
                 "data-existing": linkedTarget || void 0,
@@ -3724,7 +4134,7 @@
             h("span", { "aria-hidden": true }, "→"),
             action(nodePath2(link.b), () => focus(link.b), { className: "cb-link", "aria-label": tr("netTarget") + " · " + nodePath2(link.b) }),
             action(tr("netRemove"), (e) => write("removeEdge", link.a, link.b, void 0, e), {
-              disabled: busy,
+              disabled: linkBusy(link),
               "aria-label": tr("netRemove") + " · " + direction(link.a, link.b)
             })
           ))
@@ -3762,18 +4172,19 @@
           "div",
           { className: "cb-network-actions" },
           h("p", { role: "status" }, notice || (source ? tr("netLinking").replace("{title}", () => nodePath2(source)) : activeLink ? direction(activeLink.a, activeLink.b) : selected ? nodePath2(selected) : "")),
-          source ? action(tr("cancel"), cancel) : activeLink ? action(tr("netRemove"), (e) => write("removeEdge", activeLink.a, activeLink.b, void 0, e), { disabled: busy }) : selected && h(
+          source ? action(tr("cancel"), cancel) : activeLink ? action(tr("netRemove"), (e) => write("removeEdge", activeLink.a, activeLink.b, void 0, e), { disabled: linkBusy(activeLink) }) : selected && h(
             React.Fragment,
             null,
             action(tr("netOpen"), () => onOpen(selected.endpoint, false)),
-            selected.writable && action(tr("treeAddChild"), () => onOpen(selected.endpoint, true))
+            selected.writable && action(tr("treeAddChild"), () => onOpen(selected.endpoint, true), { disabled: unavailable(selected) })
           ),
           undoA?.writable && undoB?.writable && canUndo && action(
             tr("undo"),
             (e) => write("addEdge", undoA, undoB, undo.rev, e),
-            { ref: undoButton, disabled: busy, title: direction(undoA, undoB) }
+            { ref: undoButton, disabled: unavailable(undoA) || unavailable(undoB), title: direction(undoA, undoB) }
           )
         ),
+        selected && h(CardOperationStatus, { card: cards.find((card) => card.id === selected.endpoint.cardId) }),
         chooseLinks?.length > 0 && h(
           "section",
           {
@@ -3787,7 +4198,7 @@
           chooseLinks.map((link) => action(
             edgeName(link),
             (e) => write("removeEdge", link.a, link.b, void 0, e),
-            { key: link.edge.id, disabled: busy, "aria-label": direction(link.a, link.b) }
+            { key: link.edge.id, disabled: linkBusy(link), "aria-label": direction(link.a, link.b) }
           )),
           action(tr("cancel"), () => {
             setChoices(null);
@@ -3818,6 +4229,9 @@
       const [hasChildren, setHasChildren] = React.useState(false);
       const plan = journal || unconfirmed || preview?.mode === mode && preview;
       const root = target.nodeId === target.cardId;
+      controller.useStore((s) => s.operations);
+      controller.useStore((s) => s.archiveOperations);
+      const blocked = !controller.mayWriteCard(target.cardId, "deleteNode", plan?.token);
       const active = () => controller.getSnapshot().deleteTarget === target;
       const close = () => controller.set({ deleteTarget: null });
       React.useLayoutEffect(() => {
@@ -3878,7 +4292,7 @@
         setRevision((value) => value + 1);
       }
       async function confirm() {
-        if (!plan || gone || executing.current) return;
+        if (!plan || gone || blocked || executing.current) return;
         executing.current = true;
         setWorking(true);
         setError("");
@@ -3996,7 +4410,12 @@
           plan && !gone && button(
             tr(working ? "deletingNode" : journal || unconfirmed ? "resumeDeletion" : "confirmPermanentDelete"),
             confirm,
-            { className: "cb-btn cb-delete-confirm", disabled: working, "aria-busy": working || void 0 }
+            {
+              className: "cb-btn cb-delete-confirm",
+              disabled: working || blocked,
+              "aria-busy": working || void 0,
+              title: blocked && !working ? tr("operationUnavailable") : void 0
+            }
           )
         )
       );
@@ -4058,8 +4477,10 @@
       "query",
       "openCardId",
       "treeCardId",
-      "busy",
-      "discussBusy",
+      "operations",
+      "archiveOperations",
+      "archiveChecks",
+      "deletions",
       "noteErrors",
       "groups",
       "groupFilter"
@@ -4119,7 +4540,7 @@
         toast.actionLabel ? h("button", {
           type: "button",
           className: "cb-toast-action",
-          disabled: s.busy || s.discussBusy,
+          disabled: Boolean(toast.cardId && controller.isCardBusy(toast.cardId)),
           onClick: () => {
             const action = toast.action;
             set({ toast: null });
@@ -4202,6 +4623,7 @@
       const selected = visible.find((card) => card.id === s.openCardId) || visible[0];
       const selectedId = selected?.id ?? null;
       const root = listed.find((card) => card.id === s.treeCardId) ?? listed[0];
+      const networkRoot = root ?? s.cards.find((card) => card.pendingAction);
       React.useEffect(() => {
         if (tree && root && root.id !== s.treeCardId) controller.openIdeaTree(root.id);
       }, [tree, root?.id, s.treeCardId]);
@@ -4222,7 +4644,9 @@
           current: split && card.id === selectedId,
           threads: controller.getNodesFor(card.id),
           error: s.noteErrors[card.id],
-          busy: s.busy || s.discussBusy,
+          busy: controller.isCardBusy(card.id),
+          // Keep the focused grip mounted while its keyboard move is being saved.
+          canMove: controller.mayWriteCard(card.id, "moveCard") || controller.cardOperation(card.id)?.verb === "moveCard",
           timeLabel: relTime(card.updatedAt),
           localeKey
         });
@@ -4232,8 +4656,10 @@
         body = null;
       } else if ((s.phase === "loading" || s.phase === "idle") && s.cards.length === 0) {
         body = h("div", { className: "cb-empty" }, tr("loading"));
-      } else if (graph && root) {
-        body = h(Network, { initialCardId: root.id, onOpen(node, addChild) {
+      } else if (graph && networkRoot) {
+        body = h(Network, { initialCardId: networkRoot.id, onOpen(node, addChild) {
+          const status = findCard(node.cardId)?.status;
+          if (status && status !== s.boardStatus) controller.changeBoardStatus(status);
           setOutlineTarget({ ...node, addChild });
           controller.openIdeaTree(node.cardId);
           setNodeMode("outline");
@@ -4340,7 +4766,7 @@
               query || s.groupFilter !== ALL_GROUPS ? tr("matchedCount").replace("{n}", String(matches.length)).replace("{total}", String(listed.length)) : listed.length
             )
           ),
-          tree && !inArchive && root && h(
+          tree && !inArchive && networkRoot && h(
             "div",
             { className: "cb-views", role: "group", "aria-label": tr("ideaTreeTab") },
             ["outline", "network"].map((mode) => h("button", {
@@ -4574,6 +5000,7 @@
     const h = React.createElement;
     const { useState, useMemo, useRef } = React;
     const TurnHistory = createTurnHistoryView({ React, tr, controller });
+    const CardOperationStatus = createCardOperationStatus({ React, tr, controller });
     function NodeForm({ chat, sourceTitle, sourceBlocked, busy, onSave, onCancel }) {
       const [text, setText] = useState("");
       function submit(event) {
@@ -4620,7 +5047,7 @@
       );
     }
     function Tree({ card, threads, initialTarget, onTargetRead }) {
-      const { drawerError, archivedSessionIds, busy: writing } = controller.useStore();
+      const { drawerError, archivedSessionIds } = controller.useStore();
       const { root, nodes } = useMemo(() => buildNodeTree(card, threads), [card, threads]);
       const [selectedId, setSelected] = useState(() => {
         if (initialTarget && nodes.has(initialTarget.nodeId)) return initialTarget.nodeId;
@@ -4634,7 +5061,7 @@
       const [form, setForm] = useState(initialTarget?.addChild ? "child" : null);
       const [error, setError] = useState("");
       const [operation, setOperation] = useState(null);
-      const busy = operation !== null;
+      const busy = operation !== null || !controller.mayWriteCard(card.id, "createNode");
       const lock = useRef(false);
       const attempt = useRef(null);
       const navigation = useRef(null);
@@ -4681,7 +5108,6 @@
         if (controller.getSnapshot().drawerError) controller.set({ drawerError: null });
       }
       function select(node, focus = false) {
-        if (lock.current) return;
         keyboardTarget.current = focus ? node.id : null;
         setSelected(node.id);
         try {
@@ -4699,7 +5125,6 @@
         clearError();
       }
       function toggle(node) {
-        if (lock.current) return;
         if (!collapsed.has(node.id) && selected !== node && trail.includes(node)) select(node);
         setCollapsed((previous) => {
           const next = new Set(previous);
@@ -4740,7 +5165,7 @@
         if (target && target !== selected) select(target, true);
       }
       function editForm(next, trigger) {
-        if (form === next || lock.current) return;
+        if (form === next || next && busy) return;
         if (trigger) formTrigger.current = trigger;
         else formTrigger.current?.focus();
         setForm(next);
@@ -4748,14 +5173,14 @@
         clearError();
       }
       async function run(action, name = "edit") {
-        if (lock.current) return;
+        if (lock.current || controller.isCardBusy(card.id)) return;
         lock.current = true;
-        setOperation(name);
+        setOperation({ name, nodeId: selected.id });
         clearError();
         try {
           return await action();
         } catch (failure) {
-          if (mounted.current) setError(failure?.message || tr("errGeneric"));
+          if (mounted.current && currentNodeId.current === selected.id) setError(failure?.message || tr("errGeneric"));
         } finally {
           lock.current = false;
           if (mounted.current) setOperation(null);
@@ -4771,7 +5196,7 @@
             }
             return controller.createIdeaNode(card.id, selected.id, value, attempt.current.id);
           });
-          if (created && mounted.current) select({ id: created.id, parent: selected }, true);
+          if (created && mounted.current && currentNodeId.current === selected.id) select({ id: created.id, parent: selected }, true);
         } else if (form === "chat" && !hasSession) {
           const sourceSession = source?.thread?.sessionId;
           if (sourceSession && controller.isSessionArchived(sourceSession)) return;
@@ -4804,9 +5229,8 @@
               type: "button",
               className: "cb-tree-toggle",
               tabIndex: -1,
-              disabled: busy,
               onClick: () => toggle(node),
-              "aria-label": tr(expanded ? "treeCollapse" : "treeExpand").replace("{title}", node.title)
+              "aria-label": tr(expanded ? "treeCollapse" : "treeExpand").replace("{title}", () => node.title)
             },
             h("span", { className: "cb-tree-chevron", "data-expanded": expanded || void 0, "aria-hidden": true })
           ) : h("span", { className: "cb-tree-leaf", "aria-hidden": true }),
@@ -4837,6 +5261,9 @@
       const showForm = !readOnly && (form === "child" || inputIsChat && !hasSession && !card.pendingDiscussion);
       const chatLabel = hasSession ? "treeResumeChat" : "treeStartChat";
       const sessionAction = sessionArchived ? "restoreNativeSession" : chatLabel;
+      const opening = hasSession && !sessionArchived && !archived && !pending && card.status === "active";
+      const restoring = operation?.name === "restore" && operation.nodeId === selected.id;
+      const nodeBusy = (verb) => operation !== null || !controller.mayWriteCard(card.id, verb, void 0, selected.id);
       return h(
         "div",
         { className: "cb-idea-tree" },
@@ -4856,7 +5283,7 @@
               React.Fragment,
               { key: node.id },
               index > 0 && h("span", { "aria-hidden": true }, "›"),
-              node === selected ? h("span", { "aria-current": "page" }, node.title) : h("button", { type: "button", disabled: busy, onClick: () => select(node) }, node.title)
+              node === selected ? h("span", { "aria-current": "page" }, node.title) : h("button", { type: "button", onClick: () => select(node) }, node.title)
             ))
           ),
           h(
@@ -4867,10 +5294,10 @@
               "span",
               { className: "cb-tree-tag", role: "status" },
               tr(archived || card.status === "archived" ? "treeArchived" : "nativeSessionArchived")
-            ),
-            card.pendingAction ? h("span", null, tr("syncPending")) : null
+            )
           ),
           h("h2", { className: "cb-tree-node-title" }, selected.title),
+          h(CardOperationStatus, { card }),
           card.pendingDiscussion && h(Recovery, { key: card.pendingDiscussion.operationId, card }),
           selected.card && (selected.card.body || selected.card.blocks?.length) ? h(
             "div",
@@ -4879,18 +5306,18 @@
           ) : null,
           !cardLocked && pending && h(ThreadRecovery, {
             action: pending,
-            busy: busy || writing,
+            busy: nodeBusy("archiveThread"),
             onArchive: () => run(() => controller.archiveThread(selected.thread)),
             onRestore: () => run(() => controller.restoreThread(selected.thread))
           }),
           h(
             "div",
             { className: "cb-tree-actions" },
-            !readOnly && h("button", {
+            (!readOnly || opening) && h("button", {
               type: "button",
               className: "cb-btn cb-btn-primary",
-              disabled: busy || Boolean(card.pendingDiscussion && !hasSession),
-              "aria-busy": operation === "restore" || void 0,
+              disabled: !opening && (sessionArchived ? nodeBusy("restoreNativeSession") : busy || Boolean(card.pendingDiscussion)),
+              "aria-busy": restoring || void 0,
               onClick: (event) => {
                 if (sessionArchived) void run(() => controller.restoreNativeSession(selected.thread), "restore");
                 else if (hasSession) {
@@ -4898,14 +5325,14 @@
                   controller.openSession(selected.thread.sessionId);
                 } else editForm("chat", event.currentTarget);
               }
-            }, tr(operation === "restore" ? "restoringNativeSession" : sessionAction)),
+            }, tr(restoring ? "restoringNativeSession" : sessionAction)),
             !readOnly && h("button", { type: "button", className: "cb-btn", disabled: busy, onClick: (event) => editForm("child", event.currentTarget) }, tr("treeAddChild")),
             !cardLocked && !pending && selected.thread && h(
               "button",
               {
                 type: "button",
                 className: "cb-link",
-                disabled: busy,
+                disabled: nodeBusy(archived ? "restoreThread" : "archiveThread"),
                 onClick: () => run(() => archived ? controller.restoreThread(selected.thread) : controller.archiveThread(selected.thread))
               },
               tr(archived ? "treeRestoreNode" : hasSession ? "archiveNodeSession" : "treeArchiveNode")
@@ -4913,7 +5340,7 @@
             h("button", {
               type: "button",
               className: "cb-link cb-delete-trigger",
-              disabled: busy || writing,
+              disabled: !controller.mayWriteCard(card.id, "deleteNode") || Boolean(pending),
               "aria-haspopup": "dialog",
               onClick: () => controller.set({ deleteTarget: {
                 cardId: card.id,
@@ -5277,6 +5704,23 @@
       retryArchive: "重试归档",
       retryRestore: "重试恢复",
       syncPending: "会话同步尚未完成。",
+      operationUnavailable: "此操作目前不可用，请核对这张卡的状态。",
+      cardWriting: "正在保存这张卡的更改…",
+      cardArchiving: "正在归档这张卡…",
+      cardRestoring: "正在恢复这张卡…",
+      nodeArchiving: "正在归档这张卡上的节点…",
+      nodeRestoring: "正在恢复这张卡上的节点…",
+      checkingArchive: "正在核对操作结果…",
+      checkArchiveAgain: "再次核对",
+      retryArchiveRequest: "重试此操作",
+      checkRunning: "宿主仍在处理此操作。",
+      checkPending: "操作尚未完成，可以继续。",
+      checkUnchanged: "尚未看到状态变化。",
+      checkChanged: "状态已有其他变更，请核对后再操作。",
+      checkMissing: "目标记录已移除。",
+      checkUnknown: "暂时无法确认操作结果。",
+      networkWriteBlocked: "此端点暂不可连接或解除。可以继续查看节点。",
+      networkReadOnly: "只读",
       syncFailed: "部分会话未能同步，可重试。",
       sessionRunning: "会话还有工作在运行。等工作结束后重试。",
       placeholder: "写一张便签…",
@@ -5531,6 +5975,23 @@
       retryArchive: "Retry archive",
       retryRestore: "Retry restore",
       syncPending: "Session sync is incomplete.",
+      operationUnavailable: "This action is unavailable. Check the note’s current status.",
+      cardWriting: "Saving changes to this card…",
+      cardArchiving: "Archiving this card…",
+      cardRestoring: "Restoring this card…",
+      nodeArchiving: "Archiving a node on this card…",
+      nodeRestoring: "Restoring a node on this card…",
+      checkingArchive: "Checking the result…",
+      checkArchiveAgain: "Check again",
+      retryArchiveRequest: "Retry this operation",
+      checkRunning: "The host is still processing this operation.",
+      checkPending: "The operation is unfinished and can resume.",
+      checkUnchanged: "The status has not changed yet.",
+      checkChanged: "The status changed elsewhere. Check it before proceeding.",
+      checkMissing: "The target was removed.",
+      checkUnknown: "The result could not be confirmed.",
+      networkWriteBlocked: "This endpoint is unavailable for connection changes. You can still view the node.",
+      networkReadOnly: "Read only",
       syncFailed: "Some sessions could not be synced. You can retry.",
       sessionRunning: "This session still has work running. Retry when it finishes.",
       placeholder: "Write a note…",
@@ -5861,6 +6322,8 @@
 .cb-recovery { padding: 10px 12px; border: 1px solid var(--dsw-alias-border-l1); border-radius: 6px; }
 .cb-recovery p { margin-block: 6px; }
 .cb-note-error { white-space: pre-line; overflow-wrap: anywhere; margin: 5px 0; color: var(--dsw-alias-state-error-primary); }
+.cb-operation-status { margin: 4px 0; color: var(--dsw-alias-label-secondary); font-size: 13px; }
+.cb-operation-actions { display: flex; gap: 8px; flex-wrap: wrap; }
 .cb-note-body {
   margin: 0;
   color: var(--dsw-alias-label-secondary);
@@ -6326,58 +6789,59 @@
       const React = require2("react");
       const NS = "cardbench";
       const PANEL_ID = "cardbench";
-      const clientServices = { uiWorkspace: null, workspaces: null };
-      let translate = (key) => key;
-      function tr(key) {
-        try {
-          const value = translate(key);
-          return typeof value === "string" ? value : key;
-        } catch {
-          return key;
-        }
-      }
-      const controller = createBoardController(React, tr, clientServices);
-      const format = createFormatters(tr);
-      const GroupPicker = createGroupPicker({ React, controller, tr, format });
-      const { DragHandle, useArrangement } = createBoardArrangement({ React, storageKey: "dsh-cardbench.order.v1" });
-      const renderers = new BlockRenderers();
-      const CardBody = createContentView(React, { registry: renderers });
-      const notes = createNoteViews({
-        React,
-        controller,
-        tr,
-        format,
-        CardBody,
-        DragHandle,
-        GroupPicker
-      });
-      const Drawer = createDetailView({
-        React,
-        controller,
-        tr,
-        format,
-        CardBody,
-        notes
-      });
-      const SplitResizer = createSplitResizer(React);
-      const IdeaTree = createIdeaTreeView({ React, tr, controller, CardBody });
-      const stylesheet = [board_default, split_resizer_default, idea_tree_default, free_canvas_default, groups_default].join("\n");
-      const { WhiteboardPage, SidebarIcon } = createBoardViews({
-        React,
-        controller,
-        tr,
-        format,
-        notes,
-        Drawer,
-        IdeaTree,
-        useArrangement,
-        stylesheet,
-        SplitResizer
-      });
       return {
         inject: ["slots", "locale"],
         apply(ctx) {
+          const clientServices = { uiWorkspace: null, workspaces: null };
+          let translate = (key) => key;
+          function tr(key) {
+            try {
+              const value = translate(key);
+              return typeof value === "string" ? value : key;
+            } catch {
+              return key;
+            }
+          }
+          const controller = createBoardController(React, tr, clientServices);
+          const format = createFormatters(tr);
+          const GroupPicker = createGroupPicker({ React, controller, tr, format });
+          const { DragHandle, useArrangement } = createBoardArrangement({ React, storageKey: "dsh-cardbench.order.v1" });
+          const renderers = new BlockRenderers();
+          const CardBody = createContentView(React, { registry: renderers });
+          const notes = createNoteViews({
+            React,
+            controller,
+            tr,
+            format,
+            CardBody,
+            DragHandle,
+            GroupPicker
+          });
+          const Drawer = createDetailView({
+            React,
+            controller,
+            tr,
+            format,
+            CardBody,
+            notes
+          });
+          const SplitResizer = createSplitResizer(React);
+          const IdeaTree = createIdeaTreeView({ React, tr, controller, CardBody });
+          const stylesheet = [board_default, split_resizer_default, idea_tree_default, free_canvas_default, groups_default].join("\n");
+          const { WhiteboardPage, SidebarIcon } = createBoardViews({
+            React,
+            controller,
+            tr,
+            format,
+            notes,
+            Drawer,
+            IdeaTree,
+            useArrangement,
+            stylesheet,
+            SplitResizer
+          });
           globalThis.__CARD_BENCH__ = { phase: "apply", at: (/* @__PURE__ */ new Date()).toISOString(), seats: {} };
+          ctx.effect(() => () => controller.disposeOperations(), "cardbench: pending operations");
           function noteSeat(seat, ok, detail) {
             globalThis.__CARD_BENCH__.seats[seat] = ok ? "ok" : String(detail ?? "failed");
             if (!ok) console.error(`[cardbench] seat failed: ${seat}`, detail);

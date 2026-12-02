@@ -54,6 +54,10 @@ ctx.effect(() =>
 
 `GET /api/cardbench/cards` 在原有 `cards`、`threads` 和 `kinds` 外返回 `groups`、`positions`、`edges`。各操作均通过上面的 dispatch 路径提交，`ifRev` 位于请求体顶层。
 
+归档请求的当前活动随快照的 `archiveOperations` 返回。每项含 `verb`、`cardId`，节点操作另含 `nodeId`。排队和执行的请求都在此列，结束时移除；进入和离开均会改变 ETag。在旧 Host 上此字段可能缺失。磁盘上的 `pendingAction` 表示仍有归档步骤要完成，Host 重启后仍可用。写回执丢失时，先读完整快照，对照目标、修订号、活动和待办决定下一步。
+
+单独恢复原生会话时，使用 `GET /api/cardbench/cards?nativeStatusFor=<nodeId>`。该读取总是重新求值，随快照返回 `nativeArchiveStatus`。Host 在活动会话或持久化记录中核实绑定身份后返回 `{ nodeId, sessionId, archived }`。缺少绑定、原生会话已移除或无法核实登记时返回 `null`。底层读取报错时整次查询可失败，调用方应保留待核对状态。普通快照的 ETag 不适用于该查询。[动作与故障恢复](resource-operations.md)
+
 | 操作 | payload | 写入与重试 |
 | --- | --- | --- |
 | `createGroup` | `{ name, id? }` | 可选 ID 为 `g-` 加 32 个小写十六进制字符。用相同 ID 和名称重试可取得已创建的组，响应字段为 `group`。 |
