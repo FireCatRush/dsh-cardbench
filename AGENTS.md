@@ -1,17 +1,17 @@
 # 在 Cardbench 仓库工作
 
-先读 [README](README.md) 了解用户怎样在 DSH 里贴卡、拆分想法和继续讨论，然后运行 `git status` 看当前分支及已有改动。
+先读 [README](README.md) 了解用户怎样在 DSH 里贴卡、添加子节点和继续讨论，然后运行 `git status` 看当前分支及已有改动。
 
 ## 按改动范围阅读
 
-本文件适用于整个仓库。进入子目录后，沿目标文件的路径逐层阅读 `AGENTS.md`。例如，改想法树界面要读源码规则、客户端规则，再读视图规则。
+本文件适用于整个仓库。进入子目录后，沿目标文件的路径逐层阅读 `AGENTS.md`。例如，改节点树界面要读源码规则、客户端规则，再读视图规则。
 
 | 位置 | 何时读 |
 | --- | --- |
 | [src](src/AGENTS.md) | 改产品源码、共享协议、翻译、图标或插件清单 |
 | [src/host](src/host/AGENTS.md) | 改卡片存储、数据接入、会话绑定、归档或卸载逻辑 |
 | [src/client](src/client/AGENTS.md) | 改客户端装配、状态、刷新、拖动或渲染性能 |
-| [src/client/views](src/client/views/AGENTS.md) | 改页面、卡片、想法树、表单或键盘交互 |
+| [src/client/views](src/client/views/AGENTS.md) | 改页面、卡片、节点树、表单或键盘交互 |
 
 仓库根目录可以直接安装为 DSH 插件。产品代码放在 `src/`，仓库自检放在 `scripts/`。README 面向用户，接口细节随对应的集成文档维护。文本文件统一使用 UTF-8 无 BOM。
 

@@ -68,9 +68,9 @@ function renderToolResult(_args, value) {
     lines.push(`${value.cards.length} card(s)`)
     for (const card of value.cards) {
       const discussions = card.discussions > 0 ? `  ${card.discussions} discussion(s)` : ''
-      const ideas = card.ideaNodes > 0 ? `  ${card.ideaNodes} idea node(s)` : ''
+      const children = card.ideaNodes > 0 ? `  ${card.ideaNodes} child node(s)` : ''
       const pending = card.pendingAction ? `  pending ${card.pendingAction}` : ''
-      lines.push(`- ${card.id}  [${card.kind}/${card.status}] ${card.title}  rev ${card.rev}${discussions}${ideas}${pending}`)
+      lines.push(`- ${card.id}  [${card.kind}/${card.status}] ${card.title}  rev ${card.rev}${discussions}${children}${pending}`)
     }
   } else if (value?.card) {
     const card = value.card
@@ -88,7 +88,8 @@ function renderToolResult(_args, value) {
     if (Array.isArray(value.threads)) {
       for (const thread of value.threads) {
         const parent = thread.kind === 'root' ? '' : `  parent ${thread.parentThreadId ?? card.id}`
-        lines.push(`- [${thread.kind}] ${thread.archivedAt ? '(archived) ' : ''}${thread.title}  id ${thread.id}${parent}  ${thread.sessionId ?? '(no session yet)'}`)
+        const label = thread.kind === 'idea' ? 'child node' : thread.kind
+        lines.push(`- [${label}] ${thread.archivedAt ? '(archived) ' : ''}${thread.title}  id ${thread.id}${parent}  ${thread.sessionId ?? '(no session yet)'}`)
       }
     }
   } else if (value?.ok !== false && value?.message) {

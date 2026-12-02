@@ -91,7 +91,7 @@ function buildDiscussionPrompt(card, message, pathTitles) {
     '【白板卡片】',
     `标题：${card.title}`,
     `类型：${card.kind}`,
-    ...(pathTitles ? [`想法路径：${formatIdeaPath(pathTitles)}`] : []),
+    ...(pathTitles ? [`节点路径：${formatIdeaPath(pathTitles)}`] : []),
     body.length > 0 ? '正文：' : '正文：（空）',
     body,
     '',
@@ -153,7 +153,7 @@ export async function startDiscussion(ctx, cards, threads, cardId, input) {
     if (input.sourceThreadId !== undefined) invalid('nodeId and sourceThreadId are mutually exclusive')
     const id = requireId(input.nodeId, 'nodeId is malformed')
     const saved = threads.get(id)
-    if (saved && saved.cardId !== cardId) invalid('idea node belongs to another card')
+    if (saved && saved.cardId !== cardId) invalid('node belongs to another card')
     if (saved?.archivedAt) invalid('restore the archived node before starting a discussion')
     // An existing binding can be opened even if a legacy parent record was lost.
     if (saved?.sessionId) return { sessionId: saved.sessionId, thread: saved, card }

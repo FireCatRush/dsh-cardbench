@@ -28,7 +28,7 @@ async function bindThread(threads, card, start) {
     ...(start.parentSessionId ? { parentSessionId: start.parentSessionId } : {}),
   }
   if (start.kind === 'idea') {
-    if (!existing) throw recoveryRequired(card, 'The original idea node could not be found.')
+    if (!existing) throw recoveryRequired(card, 'The original node could not be found.')
     return threads.update(existing.id, current => ({ ...current, ...binding, rev: current.rev + 1 }))
   }
   const thread = {

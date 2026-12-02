@@ -12,7 +12,7 @@
 
 ```mermaid
 flowchart LR
-    Views["白板、详情、想法树"] --> UI["Client 控制器"]
+    Views["白板、详情、节点树"] --> UI["Client 控制器"]
     UI -->|HTTP| Routes["Fetch 路由"]
     Agent["Agent 工具"] --> Board["Host 的 board"]
     Producer["其他 DSH 插件"] -->|cardbenchBlocks| Board
@@ -26,18 +26,18 @@ flowchart LR
 | --- | --- | --- |
 | DSH 怎样装配白板？ | [客户端装配](../src/client/entry.js) · [Host 装配](../src/host/index.js) | DSH 为客户端提供 React、侧栏和面板。Host 打开一次存储域，让 HTTP、Agent 工具和其他插件共用一个 board 实例。 |
 | 卡片怎样读写？ | [客户端控制器](../src/client/controller.js) · [传输层](../src/client/transport.js) · [路由](../src/host/routes.js) · [board](../src/host/board.js) | 视图提交意图，Host 校验修订号。会话启动、节点和整卡归档等操作按卡排队。 |
-| 想法怎样成为会话？ | [树关系](../src/host/tree.js) · [会话编排](../src/host/discussions.js) · [分配和投递](../src/host/session-start.js) | 子想法可先作为草稿。首次开聊使用本卡工作区，在最近有会话的祖先处分叉；没有这样的祖先时创建会话。 |
+| 节点怎样关联会话？ | [树关系](../src/host/tree.js) · [会话编排](../src/host/discussions.js) · [分配和投递](../src/host/session-start.js) | 新增子节点时先保存草稿。首次开聊使用本卡工作区，从最近的已绑定祖先节点分叉。没有已绑定的祖先时创建新会话。 |
 | 外部数据怎样出现在白板？ | [Host 数据块](../src/host/blocks.js) · [客户端渲染器](../src/client/content.js) · [接入指南](integrations.md) | 生产者按固定块 ID 插入或替换快照。详情按类型与版本选渲染器，未知类型可查看原始数据。 |
 | 会话归档后谁负责恢复？ | [归档归属](../src/host/archive.js) · [原生归档订阅](../src/client/entry.js) | DSH 保存原生会话的归档状态。Cardbench 记录哪些归档由整卡或节点触发，以便恢复时保留先前单独归档的会话。 |
 
-## 从想法节点进入讨论
+## 从节点进入讨论
 
 下面是从代码追踪的正常交互路径。为便于看清归属，图中省略了故障恢复分支。分配原生 ID、保存绑定和首句入队跨越两个存储系统，Host 会把中间进度写入卡片，重试时沿用已知 ID。[恢复日志](../src/host/discussion-journal.js)
 
 ```mermaid
 sequenceDiagram
     actor U as 用户
-    participant V as 想法树与控制器
+    participant V as 节点树与控制器
     participant H as Cardbench Host
     participant B as cards 与 threads
     participant D as DSH 工作区与会话
@@ -64,7 +64,7 @@ sequenceDiagram
 | 数据 | 归属与位置 |
 | --- | --- |
 | 卡片正文、附加数据块、归档归属、开聊恢复进度 | Cardbench 的 `cards` 表，位于 `$DSH_HOME/storages/cardbench/`。 |
-| 想法之间的父子关系、草稿、原生会话绑定 | 同一存储域的 `threads` 表。子节点通过 `parentThreadId` 连到逻辑父节点，通过 `sessionId` 指向自己的原生会话。 |
+| 节点之间的父子关系、草稿、原生会话绑定 | 同一存储域的 `threads` 表。子节点通过 `parentThreadId` 连到逻辑父节点，通过 `sessionId` 指向自己的原生会话。 |
 | 项目文件 | 默认在首次开聊时创建 `$DSH_HOME/cardbench/projects/<卡片ID>/`。同卡的多个分支共享该目录。DSH 负责工作区登记。 |
 | 消息和原生会话事件 | DSH 管理 `$DSH_HOME/sessions/`。白板通过宿主读取最近一轮问答。[历史读取](../src/host/turn-history.js) |
 | 网格或并排、卡片顺序、分隔条宽度 | 当前浏览器的 `localStorage`。标签页内的导航、节点选择及详情开聊重试信息使用 `sessionStorage`。 |

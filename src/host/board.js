@@ -107,7 +107,7 @@ export function createBoard(ctx, domain) {
       const thread = threads.get(nodeId)
       const belongsToCard = thread ? thread.cardId === cardId : nodeId === cardId
       if (!cards.get(cardId) || !belongsToCard) {
-        throw new BoardError(404, ERRORS.notFound, { message: 'idea node not found on this card' })
+        throw new BoardError(404, ERRORS.notFound, { message: 'node not found on this card' })
       }
       if (!thread?.sessionId) return { state: 'unbound', cursor: null, sessionId: null }
       const deadline = AbortSignal.timeout(20000)

@@ -136,7 +136,7 @@ function validateThread(value) {
   }
   if (thread.kind === 'idea' && (thread.id === thread.cardId || thread.parentThreadId === undefined ||
     thread.parentThreadId === thread.id)) {
-    throw new TypeError('invalid idea parent')
+    throw new TypeError('invalid child node parent')
   }
   if (thread.kind === 'idea' && thread.createdTitle !== undefined &&
     (typeof thread.createdTitle !== 'string' || !thread.createdTitle.trim())) {

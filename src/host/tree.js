@@ -21,11 +21,11 @@ export function nodeLineage(threads, card, id) {
   const visited = new Set()
   let legacyParents
   while (id !== card.id) {
-    if (visited.has(id)) invalid('idea tree contains a cycle')
+    if (visited.has(id)) invalid('node tree contains a cycle')
     visited.add(id)
     const node = threads.get(id)
-    if (!node) throw new BoardError(404, ERRORS.notFound, { message: 'idea node or parent was not found' })
-    if (node.cardId !== card.id) invalid('idea node belongs to another card')
+    if (!node) throw new BoardError(404, ERRORS.notFound, { message: 'node or parent was not found' })
+    if (node.cardId !== card.id) invalid('node belongs to another card')
     chain.push(node)
     let parentId = node.parentThreadId
     if (node.kind === 'discussion' && parentId === undefined && node.parentSessionId) {
@@ -45,7 +45,7 @@ export function nodeLineage(threads, card, id) {
   return chain
 }
 
-/** Save one lightweight idea with a client-issued id; a retry returns its existing binding. */
+/** Save one child node with a client-issued id; a retry returns its existing binding. */
 export async function addIdea(cards, threads, cardId, nodeId, input) {
   const card = writableCard(cards, cardId)
   const title = normalizeThreadTitle(input.title)
@@ -56,7 +56,7 @@ export async function addIdea(cards, threads, cardId, nodeId, input) {
   if (existing) {
     if (existing.kind === 'idea' && existing.cardId === cardId && existing.parentThreadId === parentId &&
       (existing.createdTitle ?? existing.title) === title) return existing
-    invalid('node ID already used for another idea')
+    invalid('node ID already in use')
   }
   requireNewId(nodeId, 'nodeId')
   const parents = nodeLineage(threads, card, parentId)
