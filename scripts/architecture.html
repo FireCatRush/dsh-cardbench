@@ -1,0 +1,218 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>模块依赖图 · Cardbench</title>
+<style>
+  * { box-sizing: border-box; }
+  :root { color-scheme: light; --ink: #17282c; --muted: #51666b; --line: #d7e2e0; --green: #126454; }
+  body { margin: 0; color: var(--ink); background: #f4f7f6; font: 15px/1.5 "Inter","Microsoft YaHei",sans-serif; }
+  button, input, select { font: inherit; color: inherit; }
+  button, select { cursor: pointer; }
+  button { background: white; }
+  :focus-visible { outline: 3px solid #3284af; outline-offset: 2px; }
+  header,main { max-width: 1480px; margin: auto; padding-inline: clamp(16px,3.5vw,56px); }
+  header { height: 60px; display: flex; align-items: center; gap: 12px; border-bottom: 1px solid var(--line); }
+  .logo { display: grid; place-items: center; color: white; background: #145849; border-radius: 8px; width: 30px; height: 30px; font-weight: 800; }
+  .brand { font-weight: 700; letter-spacing: -.03em; font-size: 18px; }
+  .context { border-left: 1px solid #afc1be; padding-left: 12px; color: var(--muted); font-size: 13px; }
+  main { padding-bottom: 32px; }
+  .overview { padding: 32px 0 24px; display: flex; justify-content: space-between; align-items: center; gap: 18px; flex-wrap: wrap; }
+  h1,h2,h3,p { margin: 0; }
+  h1 { font-size: clamp(28px,3.2vw,44px); font-weight: 650; letter-spacing: -.045em; }
+  .hint { margin-top: 5px; color: var(--muted); font-size: 14px; }
+  .metrics { display: flex; padding: 0; margin: 0; }
+  .metrics div { padding: 0 clamp(14px,2vw,32px); border-left: 1px solid var(--line); }
+  .metrics dt { color: var(--muted); font-size: 12px; }
+  .metrics dd { margin: 0; font: 600 30px/1.2 "Inter",sans-serif; font-variant-numeric: tabular-nums; }
+  .workspace { display: grid; grid-template-columns: minmax(215px,23%) minmax(0,1fr); align-items: start; gap: 16px; }
+  .panel { border: 1px solid var(--line); border-radius: 13px; background: white; overflow: hidden; }
+  .pad { padding: 17px; }
+  h2 { font-size: 17px; }
+  #search,select { width: 100%; padding: 8px 10px; border: 1px solid #b8c9c6; border-radius: 6px; background: white; }
+  #search { margin: 12px 0 8px; }
+  #directory { max-height: 470px; overflow-y: auto; border-top: 1px solid var(--line); }
+  .module-group { padding: 9px 10px; }
+  .module-group + .module-group { border-top: 1px solid var(--line); }
+  .module-group h3 { font-size: 12px; font-weight: 600; color: var(--muted); margin: 2px 8px 5px; }
+  .file { width: 100%; text-align: left; padding: 5px 8px; border: 0; border-radius: 5px; font: 12px/1.5 "IBM Plex Mono",Consolas,monospace; overflow-wrap: anywhere; }
+  .file:hover,.adjacent:hover { background: #eef5f3; }
+  .file[aria-current=true] { background: #deefe9; color: #124c41; font-weight: 700; }
+  .graph-head,.graph-footer { padding: 16px 20px; }
+  .graph-head { display: flex; gap: 12px; justify-content: space-between; align-items: center; }
+  #path { font: 600 clamp(14px,1.6vw,21px)/1.45 "IBM Plex Mono",Consolas,monospace; overflow-wrap: anywhere; }
+  #source { white-space: nowrap; font-size: 13px; color: var(--green); text-underline-offset: 3px; }
+  .canvas { position: relative; display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: clamp(18px,3vw,52px); padding: 18px clamp(12px,1.8vw,32px) 26px;
+    border-block: 1px solid var(--line); background-color: #f7faf9; background-image: radial-gradient(#ccdbd7 .9px, transparent 1px); background-size: 14px 14px; }
+  .column { display: grid; grid-template-rows: auto 1fr; min-width: 0; position: relative; }
+  .column h3 { font-size: 12px; color: var(--muted); font-weight: 600; margin-bottom: 16px; }
+  .stack { display: flex; flex-direction: column; justify-content: center; gap: 8px; min-height: 215px; }
+  .node { display: block; text-align: left; width: 100%; line-height: 1.35; padding: 10px 11px; border-radius: 7px; border: 1px solid #a6bbb6; overflow-wrap: anywhere; }
+  .node span,.node small { display: block; }
+  .node span { font: 600 clamp(11px,1vw,14px)/1.4 "IBM Plex Mono",Consolas,monospace; }
+  .node small { margin-top: 2px; font: 11px/1.4 "IBM Plex Mono",Consolas,monospace; color: var(--muted); }
+  .focus { background: #145849; color: white; border-color: #145849; }
+  .focus small { color: #c6e5db; }
+  #connectors { width: 100%; height: 100%; position: absolute; inset: 0; pointer-events: none; }
+  #edges path { fill: none; stroke: #638b81; stroke-width: 1.4; }
+  .empty,.graph-footer,details { color: var(--muted); font-size: 13px; }
+  .graph-footer code { overflow-wrap: anywhere; }
+  details { border-top: 1px solid var(--line); padding: 12px 20px; }
+  details p { margin-top: 6px; }
+  summary { cursor: pointer; }
+  @media(max-width:820px) {
+    .workspace { grid-template-columns: 1fr; }
+    #directory { max-height: 145px; }
+  }
+  @media(max-width:550px) {
+    header { height: 48px; }
+    .overview { padding: 18px 0; }
+    .metrics div:first-child { border: 0; padding-left: 0; }
+    .canvas { grid-template-columns: 1fr; gap: 22px; }
+    .column h3 { margin-bottom: 5px; }
+    .stack { min-height: auto; }
+    #connectors { display: none; }
+    .column + .column:before { content: "↓"; color: #526e64; position: absolute; top: -22px; left: 50%; }
+  }
+</style>
+<header><span class="logo" aria-hidden="true">C</span><span class="brand">Cardbench</span><span class="context">架构评审</span></header>
+<main>
+  <div class="overview">
+    <div><h1>模块依赖图</h1><p class="hint">从两个插件入口追踪源码。箭头由导入方指向依赖方。</p></div>
+    <dl class="metrics"><div><dt>可达模块</dt><dd id="module-count"></dd></div><div><dt>内部依赖</dt><dd id="edge-count"></dd></div><div><dt>循环组</dt><dd id="cycle-count"></dd></div></dl>
+  </div>
+  <div class="workspace">
+    <aside class="panel" aria-label="模块目录">
+      <div class="pad"><h2>模块目录</h2>
+        <input id="search" type="search" aria-label="搜索模块路径" placeholder="搜索模块路径">
+        <select id="layer" aria-label="按目录层筛选"><option value="">所有目录层</option></select>
+      </div>
+      <nav id="directory" aria-label="选择模块"></nav>
+    </aside>
+    <article class="panel" aria-label="依赖关系">
+      <div class="graph-head"><h2 id="path" aria-live="polite" tabindex="-1"></h2><a id="source" target="_blank" rel="noopener">打开源码 ↗</a></div>
+      <section class="canvas" id="canvas" aria-label="一层依赖关系">
+        <svg id="connectors" aria-hidden="true"><defs><marker id="arrow" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0 0 L7 3.5 L0 7 Z" fill="#638b81"/></marker></defs><g id="edges"></g></svg>
+        <div class="column"><h3 id="from-label"></h3><div class="stack" id="from"></div></div>
+        <div class="column"><h3>当前模块</h3><div class="stack" id="center"></div></div>
+        <div class="column"><h3 id="to-label"></h3><div class="stack" id="to"></div></div>
+      </section>
+      <div class="graph-footer"><span id="externals"></span></div>
+      <details><summary>分析范围与循环组</summary>
+        <p id="entry-points"></p>
+        <p>esbuild 读取两个入口可达的源码和样式。每对源文件间的有向导入计为一条边。DSH 注入服务、React 上下文、HTTP 和函数调用需要沿运行时流程核对。</p>
+        <p id="cycles"></p>
+      </details>
+    </article>
+  </div>
+</main>
+<script type="application/json" id="graph"><!-- GRAPH_DATA --></script>
+<script>
+  const { modules, cycles, entries } = JSON.parse(document.querySelector('#graph').textContent)
+  const byPath = new Map(modules.map(module => [module.path, module]))
+  const get = id => document.getElementById(id)
+  const text = (id, value) => { get(id).textContent = value }
+  const layers = [...new Set(modules.map(module => module.layer))].sort()
+  for (const layer of layers) {
+    const count = modules.filter(module => module.layer === layer).length
+    get('layer').add(new Option(layer + ' · ' + count, layer))
+  }
+  text('module-count', modules.length)
+  text('edge-count', modules.reduce((n, module) => n + module.dependencies.length, 0))
+  text('cycle-count', cycles.length)
+  text('entry-points', '输入入口为 ' + entries.join(' 和 ') + '。')
+  text('cycles', cycles.length ? '循环组成员：' + cycles.map(group => group.join('，')).join(' / ') : '本次未检测到互相可达的循环模块。')
+  const fallback = byPath.has('src/host/session-start.js') ? 'src/host/session-start.js' : entries[0]
+  let selected
+  function select(path) {
+    location.hash = path
+  }
+  function element(tag, className, content) {
+    const node = document.createElement(tag)
+    node.className = className
+    node.textContent = content
+    return node
+  }
+  function renderDirectory() {
+    const query = get('search').value.trim().toLowerCase()
+    const layer = get('layer').value
+    const visible = modules.filter(module => (!layer || module.layer === layer) && module.path.toLowerCase().includes(query))
+    const directory = get('directory')
+    directory.replaceChildren()
+    for (const dir of new Set(visible.map(module => module.path.slice(0, module.path.lastIndexOf('/'))))) {
+      const group = element('div', 'module-group', '')
+      group.append(element('h3', '', dir))
+      for (const module of visible.filter(module => module.path.slice(0, module.path.lastIndexOf('/')) === dir)) {
+        const button = element('button', 'file', module.path.slice(dir.length + 1))
+        button.setAttribute('aria-current', String(module.path === selected))
+        button.title = module.path
+        button.onclick = () => select(module.path)
+        group.append(button)
+      }
+      directory.append(group)
+    }
+    if (!visible.length) directory.append(element('p', 'empty pad', '没有匹配的模块。'))
+  }
+  function nodeBox(path, current) {
+    const lastSlash = path.lastIndexOf('/')
+    const box = element(current ? 'div' : 'button', 'node ' + (current ? 'focus' : 'adjacent'), '')
+    box.title = path
+    box.append(element('span', '', path.slice(lastSlash + 1)), element('small', '', path.slice(0, lastSlash)))
+    if (!current) box.onclick = () => select(path)
+    return box
+  }
+  function drawEdges() {
+    const frame = get('canvas').getBoundingClientRect()
+    const edges = get('edges')
+    edges.replaceChildren()
+    function connect(left, right) {
+      const a = left.getBoundingClientRect(), b = right.getBoundingClientRect()
+      const x1 = a.right - frame.left, y1 = a.top + a.height / 2 - frame.top
+      const x2 = b.left - frame.left - 3, y2 = b.top + b.height / 2 - frame.top
+      const mid = (x1 + x2) / 2
+      const path = document.createElementNS('http://www.w3.org/2000/svg', 'path')
+      path.setAttribute('d', 'M' + x1 + ',' + y1 + ' C' + mid + ',' + y1 + ' ' + mid + ',' + y2 + ' ' + x2 + ',' + y2)
+      path.setAttribute('marker-end', 'url(#arrow)')
+      edges.append(path)
+    }
+    const focus = get('center').firstElementChild
+    for (const box of get('from').querySelectorAll('.node')) connect(box, focus)
+    for (const box of get('to').querySelectorAll('.node')) connect(focus, box)
+  }
+  function render() {
+    const fromDirectory = get('directory').contains(document.activeElement)
+    const fromGraph = get('canvas').contains(document.activeElement)
+    const path = location.hash.slice(1)
+    selected = byPath.has(path) ? path : fallback
+    const module = byPath.get(selected)
+    const incoming = modules.filter(other => other.dependencies.includes(selected)).map(other => other.path)
+    text('path', selected)
+    get('source').href = '../../' + selected
+    get('center').replaceChildren(nodeBox(selected, true))
+    for (const [id, label, paths] of [['from', '导入此模块', incoming], ['to', '此模块导入', module.dependencies]]) {
+      text(id + '-label', label + ' · ' + paths.length)
+      get(id).replaceChildren(...paths.map(path => nodeBox(path, false)))
+      if (!paths.length) get(id).append(element('p', 'empty', '无内部模块'))
+    }
+    text('externals', '静态外部导入 · ' + (module.external.join('，') || '无'))
+    renderDirectory()
+    const current = get('directory').querySelector('[aria-current=true]')
+    if (current) {
+      const list = get('directory')
+      const bounds = list.getBoundingClientRect()
+      const item = current.getBoundingClientRect()
+      if (item.top < bounds.top || item.bottom > bounds.bottom) {
+        list.scrollTop += item.top - bounds.top - list.clientHeight / 2
+      }
+      if (fromDirectory) current.focus({ preventScroll: true })
+    }
+    if (fromGraph) get('path').focus({ preventScroll: true })
+    drawEdges()
+  }
+  get('search').addEventListener('input', renderDirectory)
+  get('layer').addEventListener('change', renderDirectory)
+  window.addEventListener('hashchange', render)
+  render()
+  new ResizeObserver(drawEdges).observe(get('canvas'))
+</script>
+</html>

@@ -15,6 +15,8 @@
 
 仓库根目录可以直接安装为 DSH 插件。产品代码放在 `src/`，仓库自检放在 `scripts/`。README 面向用户，接口细节随对应的集成文档维护。文本文件统一使用 UTF-8 无 BOM。
 
+跨层评审先看[架构地图](docs/architecture.md)。运行 `npm run architecture` 可以浏览当前源码的模块依赖，再沿文档中的开聊和存储路径核对宿主行为。
+
 ## 开发和验证
 
 1. 从最新的 `main` 建主题分支，如 `feat/idea-tree` 或 `fix/session-archive`。一次完成一个能单独验证的改动。

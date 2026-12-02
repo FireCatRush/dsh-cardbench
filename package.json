@@ -27,6 +27,7 @@
   "scripts": {
     "build": "esbuild src/client/entry.js --bundle --format=iife --target=es2022 --charset=utf8 --loader:.css=text --outfile=src/client/client.js",
     "check": "node scripts/check.mjs",
+    "architecture": "node scripts/architecture.mjs",
     "pack:beta": "node scripts/pack-beta.mjs"
   },
   "dsh": {
