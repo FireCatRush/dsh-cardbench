@@ -44,6 +44,7 @@ export function createBoardController(React, tr, clientServices) {
   }
 
   const listeners = new Set()
+  const pendingPlacements = new Map()
   const navigationKey = 'dsh-cardbench.navigation.v1'
   let navigation
   try {
@@ -258,9 +259,9 @@ export function createBoardController(React, tr, clientServices) {
     void load({ background: true, force: true })
     return false
   }
-  function upsert(card, allowInsert = false, write) {
+  function upsert(card, allowInsert = false) {
     const existing = findCard(card.id)
-    if ((!existing && (!allowInsert || !canInsertAfter(write))) || existing?.rev > card.rev) return
+    if ((!existing && !allowInsert) || existing?.rev > card.rev) return
     set({ cards: sortCards([card, ...state.cards.filter((item) => item.id !== card.id)]) })
   }
 
@@ -321,7 +322,7 @@ export function createBoardController(React, tr, clientServices) {
   }
 
   let archiveFacts = {}
-  function acceptBoard(data, initial) {
+  function acceptBoard(data, initial, readOrder) {
     if (!Array.isArray(data?.cards) || ['threads', 'groups', 'positions', 'edges', 'deletions', 'archiveOperations'].some(
       field => data[field] !== undefined && !Array.isArray(data[field]))) {
       throw new Error(tr('errBoardFormat'))
@@ -352,6 +353,11 @@ export function createBoardController(React, tr, clientServices) {
       const outcome = archiveOutcomeFor(target, archiveRow(target), data)
       if (outcome === 'confirmed' || outcome === 'missing') rememberArchive(id, target)
       else if (outcome !== 'unknown' && outcome !== state.archiveChecks[id]?.outcome) rememberArchive(id, target, outcome)
+    }
+    for (const [id, intent] of pendingPlacements) {
+      if (readOrder <= intent.after) continue
+      pendingPlacements.delete(id)
+      queueMicrotask(() => placeCreatedCard(id, intent.placement))
     }
     return canCacheSnapshot
   }
@@ -420,6 +426,12 @@ export function createBoardController(React, tr, clientServices) {
 
   function moveCard(id, x, y, ifRev) {
     return cardWrite([id], 'moveCard', () => placeCard(id, x, y, ifRev))
+  }
+  function placeCreatedCard(id, placement) {
+    const card = findCard(id)
+    if (!disposed && card?.status === 'active' && !card.pendingAction && !state.positions.some(row => row.id === id)) {
+      void moveCard(id, placement.x, placement.y, 0)
+    }
   }
   async function placeCard(id, x, y, ifRev) {
     const write = replica.beginWrite()
@@ -512,9 +524,14 @@ export function createBoardController(React, tr, clientServices) {
       if (!data?.ok || !data.card?.id) throw new Error(tr('errIncompleteResponse'))
       const sameAttempt = composerAttempt === attempt
       if (sameAttempt) composerAttempt = undefined
-      upsert(data.card, true, write)
-      if (placement && findCard(data.card.id)?.status === 'active' && !data.card.pendingAction && !state.positions.some(p => p.id === data.card.id)) {
-        void moveCard(data.card.id, placement.x, placement.y, 0)
+      if (replica.sameGeneration(write)) upsert(data.card, true)
+      if (findCard(data.card.id)) {
+        if (placement) placeCreatedCard(data.card.id, placement)
+      } else {
+        // A full read during the POST may precede the commit or follow a deletion.
+        // Keep only the placement until a read started after this receipt succeeds.
+        if (placement) pendingPlacements.set(data.card.id, { after: replica.ticket().order, placement })
+        void load({ background: true, force: true })
       }
       if (!sameAttempt || state.composer !== draft || (state.composerKind !== kind && !resetGroup(kind))) return
       set({ composer: '', error: null })
@@ -976,6 +993,7 @@ export function createBoardController(React, tr, clientServices) {
 
   function disposeOperations() {
     if (disposed) return
+    pendingPlacements.clear()
     archiveTargets.clear()
     set({ archiveChecks: Object.create(null), archiveOperations: [] })
     operations.dispose()

@@ -1,23 +1,22 @@
 import { ROUTES } from '../shared/protocol.js'
-import { compareReleaseToInstalled, isReleaseVersion } from '../shared/release-version.js'
+import { compareReleaseToInstalled, installedRelease, isLocalDirectory, isReleaseVersion, RELEASE_PACKAGE } from '../shared/release-version.js'
 import { newRequestId } from './request-id.js'
 import { createTransport } from './transport.js'
 
-const packageName = 'dsh-cardbench'
 const releaseErrors = {
   release_catalog_unavailable: 'versionCatalogOffline',
   release_package_unavailable: 'versionPackageMissing',
   release_integrity_failed: 'versionIntegrity',
   release_cache_unavailable: 'versionCache',
-}
-
-function isLocalDirectory(bundle) {
-  return /^(file|link):/i.test(bundle.source) && !/\.(tgz|tar\.gz)$/i.test(bundle.source)
+  release_manager_unavailable: 'versionManagerUnavailable',
+  release_install_busy: 'versionBusy',
+  release_install_changed: 'versionChanged',
+  release_install_review: 'versionReview',
+  release_receipt_unknown: 'versionReceiptUnknown',
 }
 
 export function createVersionActions(tr, getManager) {
   const { api } = createTransport(tr)
-  let installing = false
 
   function manager() {
     const service = getManager()
@@ -28,11 +27,8 @@ export function createVersionActions(tr, getManager) {
   async function readInstalled(service) {
     const result = await service.listBundles()
     if (!result.ok) throw new Error(result.error?.message || tr('versionManagerUnavailable'))
-    const row = result.value.find(item => item.name === packageName)
-    if (!row?.installed || row.availability !== 'profile' ||
-        typeof row.version !== 'string' || !isReleaseVersion(row.version.split(/[+-]/, 1)[0])) {
-      throw new Error(tr('versionManagerUnavailable'))
-    }
+    const row = installedRelease(result.value)
+    if (!row) throw new Error(tr('versionManagerUnavailable'))
     return row
   }
 
@@ -63,75 +59,63 @@ export function createVersionActions(tr, getManager) {
     }
   }
 
-  async function replace(version, options) {
-    const { expectedInstalledVersion, confirmDowngrade, signal } = options
-    const service = manager()
-    const installed = await readInstalled(service)
-    if (installed.version !== expectedInstalledVersion ||
-        (Object.hasOwn(options, 'expectedSource') && options.expectedSource !== installed.source)) {
-      throw new Error(tr('versionChanged'))
-    }
-    const direction = compareReleaseToInstalled(version, installed.version)
-    if (!isLocalDirectory(installed) && (!direction || (direction < 0 && !confirmDowngrade))) {
-      throw new Error(tr('versionReview'))
-    }
-    const prepared = await releaseRequest(ROUTES.releasePackage, {
-      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ version }), signal,
+  function post(path, body, signal) {
+    return releaseRequest(path, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal,
     })
-    if (prepared?.version !== version || typeof prepared.spec !== 'string' || !prepared.spec) {
-      throw new Error(tr('errIncompleteResponse'))
-    }
-    const current = await readInstalled(service)
-    if (current.version !== installed.version || current.source !== installed.source) throw new Error(tr('versionChanged'))
-    signal?.throwIfAborted()
-    // DSH cannot replace a development link in one transaction. Give its owner the verified
-    // package before they release the link in Plugins, which also unloads this board.
-    if (isLocalDirectory(current)) return { version, application: 'manual', spec: prepared.spec }
-    const requestId = newRequestId()
-    // After submission only the native manager can tell whether the package transaction completed.
-    let reply
-    try {
-      reply = await service.installBundle(prepared.spec, {
-        enabled: current.enabled, expected: { name: packageName, version }, requestId,
-      })
-    } catch { /* Recover the same request after a lost response. */ }
-    if (!reply?.ok) {
-      const diagnostic = reply?.error?.message
-      try { reply = await service.waitForInstall(requestId) } catch { /* no receipt */ }
-      if (!reply?.ok || !reply.value) {
-        throw new Error([tr('versionReceiptUnknown'), diagnostic].filter(Boolean).join(' '))
-      }
-    }
-    const result = reply.value
-    if (result?.application !== 'applied' && result?.application !== 'restart-required') {
-      const detail = result?.error?.code || result?.packageResult?.kind || result?.application
-      throw new Error([tr('versionNativeFailure'), detail].filter(Boolean).join(' '))
-    }
-    if (result.bundle !== packageName || result.version !== version) throw new Error(tr('versionReceiptUnknown'))
-    // HMR can replace the client connection immediately after the native transaction commits.
-    let observed
-    try { observed = await readInstalled(service) } catch { /* The native receipt still identifies the installed version. */ }
-    if (observed && observed.version !== version &&
-        !(result.application === 'restart-required' && observed.version === current.version)) {
-      throw new Error(tr('versionChanged'))
-    }
-    return { version, application: result.application, installedSource: observed?.version === version ? observed.source : undefined }
   }
 
   async function installVersion(version, options = {}) {
     if (!isReleaseVersion(version)) throw new Error(tr('versionPackageMissing'))
-    if (installing) throw new Error(tr('versionBusy'))
-    installing = true
-    try {
-      const locks = globalThis.navigator?.locks
-      if (!locks) return await replace(version, options)
-      return await locks.request('cardbench:install-version', { ifAvailable: true }, lock => {
-        if (!lock) throw new Error(tr('versionBusy'))
-        return replace(version, options)
-      })
-    } finally {
-      installing = false
+    const { expectedInstalledVersion, confirmDowngrade = false, signal } = options
+    const service = manager()
+    const installed = await readInstalled(service)
+    signal?.throwIfAborted()
+    if (installed.version !== expectedInstalledVersion ||
+        (Object.hasOwn(options, 'expectedSource') && installed.source !== options.expectedSource)) {
+      throw new Error(tr('versionChanged'))
     }
+    if (isLocalDirectory(installed)) {
+      const prepared = await post(ROUTES.releasePackage, { version }, signal)
+      if (prepared?.version !== version || typeof prepared.spec !== 'string' || !prepared.spec) {
+        throw new Error(tr('errIncompleteResponse'))
+      }
+      const current = await readInstalled(service)
+      if (current.version !== installed.version || current.source !== installed.source) throw new Error(tr('versionChanged'))
+      signal?.throwIfAborted()
+      return { version, application: 'manual', spec: prepared.spec }
+    }
+    const direction = compareReleaseToInstalled(version, installed.version)
+    if (!direction || (direction < 0 && !confirmDowngrade)) throw new Error(tr('versionReview'))
+    const requestId = newRequestId()
+    let result
+    try {
+      result = await post(ROUTES.releaseInstall, {
+        version, expectedInstalledVersion, expectedSource: installed.source, confirmDowngrade, requestId,
+      }, signal)
+    } catch (error) {
+      if ((error.code && error.code !== 'release_receipt_unknown') || (error.status && error.status < 500)) throw error
+      // The response may have been lost after dispatch. Recover only this request,
+      // never submit the install twice. DSH forgets receipts once a request settles.
+      try {
+        const reply = await service.waitForInstall(requestId)
+        if (reply?.ok) result = reply.value
+      } catch { /* HMR can replace the connection. */ }
+      if (!result) throw new Error(tr('versionReceiptUnknown'))
+    }
+    if (!result?.application) throw new Error(tr('versionReceiptUnknown'))
+    if (result.application !== 'applied' && result.application !== 'restart-required') {
+      const detail = result?.reason || result?.error?.code || result?.packageResult?.kind || result?.application
+      throw new Error([tr('versionNativeFailure'), detail].filter(Boolean).join(' '))
+    }
+    if (result.bundle !== RELEASE_PACKAGE || result.version !== version) throw new Error(tr('versionReceiptUnknown'))
+    let observed
+    try { observed = await readInstalled(service) } catch { /* Native receipt remains valid during HMR. */ }
+    if (observed && observed.version !== version &&
+        !(result.application === 'restart-required' && observed.version === installed.version)) {
+      throw new Error(tr('versionChanged'))
+    }
+    return { version, application: result.application, installedSource: observed?.version === version ? observed.source : undefined }
   }
 
   return { readVersions, installVersion }

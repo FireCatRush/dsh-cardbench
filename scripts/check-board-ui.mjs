@@ -29,15 +29,7 @@ window.__ModuleLoader__ = {load({factory}) {
   let labels
   const bundle = {name:'dsh-cardbench', version:'0.0.4', installed:true, enabled:true, availability:'profile', source:'file:/fixture/board.tgz'}
   window.versionFixture = { bundle, installs: [] }
-  const pluginManager = {
-    listBundles: async () => ({ok:true, value:[{...bundle}]}),
-    installBundle: async (spec, {expected}) => {
-      window.versionFixture.installs.push(expected.version)
-      bundle.version = expected.version
-      bundle.source = 'file:' + spec
-      return {ok:true, value:{bundle:bundle.name, version:bundle.version, application:'restart-required'}}
-    }
-  }
+  const pluginManager = {listBundles: async () => ({ok:true, value:[{...bundle}]})}
   factory(() => React).apply({
     effect: fn => fn(), inject: (keys, fn) => {
       if (keys.includes('remote.pluginManager')) fn({remote:{pluginManager}, effect:effect => effect()})
@@ -97,11 +89,23 @@ try {
       return offline ? route.fulfill({ status:503, json:{error:'release_catalog_unavailable'} })
         : route.fulfill({json:{latestVersion:releases[0].version, releases}})
     }
-    if (path === ROUTES.releasePackage) {
+    if (path === ROUTES.releasePackage || path === ROUTES.releaseInstall) {
       const {version} = request.postDataJSON()
       prepared.push(version)
       const spec = '/fixture/DSH profile with spaces/verified releases/dsh-cardbench-' + version + '.tgz'
-      return Promise.resolve(preparationGate).then(() => route.fulfill({json:{version, spec}}))
+      await preparationGate
+      if (path === ROUTES.releasePackage) return route.fulfill({json:{version, spec}})
+      const command = request.postDataJSON()
+      const receipt = await request.frame().evaluate(({command, spec}) => {
+        const {bundle, installs} = window.versionFixture
+        if (bundle.version !== command.expectedInstalledVersion || bundle.source !== command.expectedSource ||
+            command.confirmDowngrade !== true) throw new Error('Expected an explicitly confirmed downgrade of the displayed package')
+        installs.push(command.version)
+        bundle.version = command.version
+        bundle.source = 'file:' + spec
+        return {bundle:bundle.name, version:bundle.version, application:'restart-required'}
+      }, {command, spec})
+      return route.fulfill({json:receipt})
     }
     if (routes.has(path)) {
       const response = await routes.get(path)(new Request(request.url(), {

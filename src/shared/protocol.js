@@ -66,4 +66,5 @@ export const ROUTES = {
   latestTurn: '/api/cardbench/latest-turn',
   releaseVersions: '/api/cardbench/release-versions',
   releasePackage: '/api/cardbench/release-package',
+  releaseInstall: '/api/cardbench/release-install',
 }

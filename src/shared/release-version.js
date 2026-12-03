@@ -1,3 +1,15 @@
+export const RELEASE_PACKAGE = 'dsh-cardbench'
+
+export function installedRelease(bundles) {
+  const row = bundles.find(item => item.name === RELEASE_PACKAGE)
+  if (row?.installed && row.availability === 'profile' && typeof row.version === 'string' &&
+      isReleaseVersion(row.version.split(/[+-]/, 1)[0])) return row
+}
+
+export function isLocalDirectory(bundle) {
+  return /^(file|link):/i.test(bundle.source) && !/\.(tgz|tar\.gz)$/i.test(bundle.source)
+}
+
 /** Cardbench publishes stable packages under vMAJOR.MINOR.PATCH. */
 export function isReleaseVersion(value) {
   return typeof value === 'string' && value.length <= 128 && /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/.test(value)

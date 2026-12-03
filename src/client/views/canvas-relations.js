@@ -29,7 +29,7 @@ export function createCanvasRelations({ React, tr, controller }) {
         (link.a === undoA && link.b === undoB || link.a === undoB && link.b === undoA))
     const undoNotice = canUndo && (tr('netRemoved') + ' · ' + undoA.title + (undo.directed ? ' → ' : ' — ') + undoB.title)
     // A position write briefly locks the card. It does not change the chosen endpoint.
-    const blocked = Boolean(source && (!supports || !pending?.writable || !visibleIds.has(pending.endpoint.cardId)))
+    const blocked = Boolean(source && (!supports || !pending?.writable))
     React.useEffect(() => {
       if (blocked) { setSource(null); setChoices(null); setNotice(tr('networkWriteBlocked')) }
     }, [blocked])
@@ -52,7 +52,7 @@ export function createCanvasRelations({ React, tr, controller }) {
       const a = graph?.nodes.get(from), b = graph?.nodes.get(to)
       setSource(null)
       select(from)
-      if (unavailable(a) || unavailable(b) || !visibleIds.has(a.endpoint.cardId) || !visibleIds.has(b.endpoint.cardId)) {
+      if (unavailable(a) || unavailable(b) || !visibleIds.has(b.endpoint.cardId)) {
         setNotice(tr('networkWriteBlocked')); return
       }
       if (a === b) { setNotice(''); return }
@@ -87,7 +87,7 @@ export function createCanvasRelations({ React, tr, controller }) {
       setAll(view.all !== false); setDirected(view.directed !== false)
       setList(view.list ?? null); setSource(null); setNotice('')
     }
-    return { picked, pick, all, setAll, directed, setDirected, source, pending, start, connect, supports, unavailable,
+    return { picked, pick, select, all, setAll, directed, setDirected, source, pending, start, connect, supports, unavailable,
       choices, choosePort, finishPorts,
       cancel: () => { setSource(null); setChoices(null); setNotice('') }, list, show, close: () => setList(null), notice: notice || undoNotice, canUndo,
       remove: link => write('removeEdge', link.a, link.b, link.edge.rev, link.directed),

@@ -5,6 +5,7 @@ import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { ERRORS, ROUTES } from '../shared/protocol.js'
 import { isReleaseVersion } from '../shared/release-version.js'
+import { installRelease } from './release-install.js'
 import { filename, githubAssetHost, officialDownload, readReleaseAsset, readReleaseVersions,
   registryDownloads, ReleaseError } from './release-sources.js'
 
@@ -140,12 +141,11 @@ async function requestedVersion(request) {
   return input.version
 }
 
-/** Independent of the board domain. Preparing an archive never changes the DSH profile. */
+/** Release preparation and installation are independent of the board domain. */
 export function registerReleaseRoutes(ctx) {
   const lifetime = new AbortController()
   const pending = new Map()
-  async function packageFor(request) {
-    const version = await requestedVersion(request)
+  function packageFor(version) {
     let job = pending.get(version)
     if (!job) {
       job = readReleaseAsset(version, lifetime.signal)
@@ -158,7 +158,8 @@ export function registerReleaseRoutes(ctx) {
   ctx.effect(() => () => lifetime.abort(), 'cardbench: release catalog lifecycle')
   for (const [path, method, run] of [
     [ROUTES.releaseVersions, 'GET', request => readReleaseVersions(AbortSignal.any([lifetime.signal, request.signal]))],
-    [ROUTES.releasePackage, 'POST', packageFor],
+    [ROUTES.releasePackage, 'POST', async request => packageFor(await requestedVersion(request))],
+    [ROUTES.releaseInstall, 'POST', request => installRelease(ctx, request, packageFor, lifetime.signal)],
   ]) {
     ctx.effect(() => ctx.connection.fetch.register({
       path, methods: [method], requestBody: 'buffered',

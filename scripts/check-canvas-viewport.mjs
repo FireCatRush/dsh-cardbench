@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { ROUTES } from '../src/shared/protocol.js'
 
 const button = (page, name) => page.getByRole('button', { name, exact: true })
 
@@ -140,4 +141,49 @@ export async function checkCanvasViewport(page, storage, board, writes) {
   await stage.press('Escape')
   assert.equal(await port.getAttribute('aria-pressed'), 'false')
   assert.equal(writes.length, before, 'Locating cards, camera moves and canceling a connection only change this window')
+
+  await find()
+  await input.fill('视口样本 2')
+  await input.press('Enter')
+  const sourceId = 'viewport-002', sourceKey = sourceId + '/' + sourceId
+  const source = page.locator('[data-port="' + sourceKey + '"]')
+  await focused(sourceKey)
+  await source.press('Enter')
+  await find()
+  await input.fill('无边远卡')
+  await input.press('Enter')
+  await focused(farKey)
+  assert.equal(await source.getAttribute('aria-pressed'), 'true')
+  await port.focus()
+  async function previewFrom(selector) {
+    await page.waitForFunction(selector => {
+      const line = document.querySelector('[data-canvas-preview]')
+      const origin = document.querySelector(selector).getBoundingClientRect()
+      const target = document.activeElement.getBoundingClientRect()
+      if (!line.getAttribute('d')) return false
+      return [[0, origin], [line.getTotalLength(), target]].every(([length, box]) => {
+        const p = line.getPointAtLength(length).matrixTransform(line.getScreenCTM())
+        return Math.hypot(p.x - box.x - box.width / 2, p.y - box.y - box.height / 2) < 3
+      })
+    }, selector)
+  }
+  await previewFrom('[data-port][aria-pressed=true]')
+  await query.fill('没有这张卡')
+  await find()
+  await input.fill('深层末端')
+  await input.press('Enter')
+  await focused(farId + '/deep-8')
+  assert.match(await page.locator('.cb-relation-status').innerText(), /视口样本 2/)
+  const deepPort = page.locator('[data-port="' + farId + '/deep-8"]')
+  await deepPort.focus()
+  await previewFrom('[data-link-source="' + sourceKey + '"]')
+  const [receipt] = await Promise.all([
+    page.waitForResponse(r => new URL(r.url()).pathname === ROUTES.dispatch && r.request().postDataJSON().verb === 'addEdge'),
+    deepPort.press('Enter'),
+  ])
+  assert(receipt.ok())
+  assert.deepEqual(writes.slice(before).map(({ verb, payload }) => [verb, payload]), [
+    ['addEdge', { a:{ cardId:sourceId, nodeId:sourceId }, b:{ cardId:farId, nodeId:'deep-8' }, directed:true }],
+  ])
+  assert(board.snapshot().edges.some(edge => !edge.deleted && edge.a.cardId === sourceId && edge.b.nodeId === 'deep-8'))
 }

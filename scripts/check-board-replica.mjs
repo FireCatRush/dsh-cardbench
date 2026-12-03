@@ -122,13 +122,100 @@ try {
   pending.resolve(snapshot('after-dispose'))
   await waiting
   assert.equal(state().positions[0].x, -5)
+
+  // A locally confirmed gesture interrupts a manual refresh. The passive watcher
+  // must wait for its replacement full read, including fields absent from deltas.
+  const refreshed = createBoardController(null, key => key, {})
+  try {
+    const starting = refreshed.load()
+    ;(await take()).resolve(snapshot('start'))
+    await starting
+    const move = refreshed.moveCard(a.id, 25, 10, 0), write = await take()
+    const manual = refreshed.load(), obsolete = await take()
+    const passive = refreshed.load({ background: true, watch: true })
+    const verify = refreshed.load({ background: true, force: true })
+    write.resolve(Response.json({ ok: true, position: pos(1, 25) }))
+    await move
+    assert.ok(obsolete.options.signal.aborted)
+    obsolete.resolve(snapshot('old'))
+    const replacement = await take()
+    assert.equal(refreshed.getSnapshot().phase, 'loading')
+    assert.equal(requests.length, 0)
+    const updated = { ...contents, cards: [{ ...a, title: 'peer edit' }, b], positions: [pos(1, 25)] }
+    replacement.resolve(snapshot('new', updated))
+    await Promise.all([manual, passive])
+    assert.equal(refreshed.getSnapshot().phase, 'ready')
+    assert.equal(refreshed.findCard(a.id).title, 'peer edit')
+    assert.deepEqual(refreshed.getSnapshot().positions, [pos(1, 25)])
+    const forced = await take()
+    forced.resolve(snapshot('new', updated))
+    await verify
+    assert.equal(requests.length, 0)
+  } finally { refreshed.disposeOperations() }
+
+  // The first full read crosses the create POST. Its missing row could either
+  // precede the commit or follow a deletion, so verify before moving a card.
+  for (const outcome of ['active', 'reconnect', 'positioned', 'archived', 'pending', 'deleted', 'disposed']) {
+    const canvas = createBoardController(null, key => key, {})
+    try {
+      const starting = canvas.load()
+      ;(await take()).resolve(snapshot('first'))
+      await starting
+      canvas.changeView('canvas')
+      canvas.set({ composer: 'new card' })
+      canvas.elements.canvasPlacement = () => ({ x: 12500, y: 400 })
+      const creating = canvas.createNote(), receipt = await take()
+      const peer = canvas.load({ background: true, watch: true })
+      ;(await take('first')).resolve(snapshot('peer', { ...contents, cards: [{ ...a, title: 'peer edit' }, b] }))
+      await peer
+      const card = { ...a, id: 'new', title: 'new card' }
+      receipt.resolve(Response.json({ ok: true, card }))
+      let verifying = await take()
+      await creating
+      assert.equal(canvas.getSnapshot().composer, '')
+      canvas.set({ composer: 'new card' })
+      let reconnect
+      if (outcome === 'reconnect') {
+        verifying.resolve(Response.json({}, { status: 503 }))
+        await tick()
+        assert.equal(requests.length, 0)
+        reconnect = canvas.load({ background: true, watch: true })
+        verifying = await take()
+      }
+      const current = { ...card, status: outcome === 'archived' ? 'archived' : 'active',
+        ...(outcome === 'pending' ? { pendingAction: 'archive' } : {}) }
+      const position = { id: card.id, rev: 1, x: 12500, y: 400, z: 1 }
+      const existingPosition = { ...position, x: -90 }
+      const positions = outcome === 'positioned' ? [existingPosition] : []
+      const cards = outcome === 'deleted' ? [a, b] : [a, b, current]
+      if (outcome === 'disposed') {
+        canvas.disposeOperations()
+        assert.ok(verifying.options.signal.aborted)
+      }
+      verifying.resolve(snapshot('verified', { ...contents, cards, positions }))
+      const shouldPlace = outcome === 'active' || outcome === 'reconnect'
+      if (shouldPlace) {
+        const placement = await take()
+        assert.deepEqual(JSON.parse(placement.options.body), {
+          verb: 'moveCard', payload: { id: card.id, x: 12500, y: 400 }, ifRev: 0,
+        })
+        placement.resolve(Response.json({ ok: true, position }))
+      }
+      await reconnect
+      await tick()
+      assert.equal(requests.length, 0, 'no additional move for ' + outcome)
+      assert.deepEqual(canvas.getSnapshot().positions, shouldPlace ? [position] : positions)
+      assert.equal(canvas.getSnapshot().composer, 'new card', 'verification must preserve the next draft')
+    } finally { canvas.disposeOperations() }
+  }
 } finally { panel.disposeOperations(); globalThis.fetch = previous }
 
 // Native archive verification may finish after a newer position-only read.
 let archiveState = { cards: [], positions: [], edges: [] }
+let archiveReadOrder
 let answer = { mode:'snapshot', cursor:'s0', data:contents }
 const archiveReplica = createBoardReplica({ readBoard: async () => answer, state: () => archiveState,
-  snapshot(data) { archiveState = data; return true },
+  snapshot(data, _initial, readOrder) { archiveState = data; archiveReadOrder = readOrder; return true },
   publish(patch) { archiveState = { ...archiveState, ...patch } }, errorMessage: () => 'unexpected error',
 })
 try {
@@ -138,6 +225,7 @@ try {
   await archiveReplica.load({background:true,watch:true})
   const facts = {nodeId:a.id, sessionId:'session', archived:false}
   assert(archiveReplica.acceptArchive({...contents,nativeArchiveStatus:facts}, nativeRead))
+  assert.equal(archiveReadOrder, nativeRead.order, 'a reordered archive response keeps its original request order')
   assert.equal(archiveState.positions[0].x, 99)
   assert.deepEqual(archiveState.nativeArchiveStatus, facts)
   const old = archiveReplica.ticket()
@@ -184,4 +272,4 @@ try {
   assert.equal(samples.length, before + 1)
   assert.equal(samples.at(-1).force, true)
 } finally { stop() }
-console.log('OK: cursor bases, sequential gestures, late reads and receipts, authoritative reset, deep blocks and visible calibration')
+console.log('OK: cursor bases, gesture and refresh ordering, post placement after reconnection, authoritative reset, deep blocks and visible calibration')

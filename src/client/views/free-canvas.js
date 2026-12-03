@@ -68,7 +68,7 @@ export function createFreeCanvas({ React, tr, controller }) {
     const [branch, setBranch] = React.useState(null)
     const [branchFolds, setBranchFolds] = React.useState(() => new Map())
     const listOrigin = React.useRef(null), handledTarget = React.useRef(null)
-    const previewLine = React.useRef(null), branchBox = React.useRef(null)
+    const previewLine = React.useRef(null), sourceLabel = React.useRef(null), branchBox = React.useRef(null)
     const surface = React.useRef(null)
     const hits = React.useMemo(() => createPortHitTest(surface), [])
     const preview = React.useMemo(() => createLinkPreview(previewLine, hits), [hits])
@@ -207,18 +207,17 @@ export function createFreeCanvas({ React, tr, controller }) {
         preview.repaint()
       })
       observer.observe(surface.current)
-      return () => { observer.disconnect(); gesture.current?.(); stopWheel() }
+      return () => { observer.disconnect(); stopWheel() }
     }, [scope, windowed])
     React.useLayoutEffect(() => {
-      setPlacing(null)
+      if (placing && !visibleIds.has(placing.id)) setPlacing(null)
       const { x, y, scale } = camera.current
       const { clientWidth:w, clientHeight:height } = surface.current
-      if (w && height && !visible.some(card => {
+      if (!gesture.current && w && height && !visible.some(card => {
         const p = places.get(card.id)
         return p.x * scale + x < w && (p.x + cardWidth) * scale + x > 0 &&
           p.y * scale + y < height && (p.y + p.height) * scale + y > 0
       })) fit()
-      return () => gesture.current?.()
     }, [visibleKey])
 
     React.useEffect(() => {
@@ -245,21 +244,25 @@ export function createFreeCanvas({ React, tr, controller }) {
       try { await controller.moveCard(p.id,x,y,p.rev) }
       finally { setPending(current => { const next = new Map(current); next.delete(p.id); return next }) }
     }
-    function sourcePort() {
-      return editing.source && surface.current?.querySelector('[data-port="' + CSS.escape(editing.source) + '"]')
+    function sourceAnchor() {
+      if (!editing.pending) return null
+      // A filtered source or an endpoint in another focused branch is represented
+      // by the persistent source label below the canvas.
+      return surface.current?.querySelector('[data-port="' + CSS.escape(editing.source) + '"]') ?? sourceLabel.current
     }
     function onPointerMove(e) {
       if (!e.isPrimary || !editing.source || (e.pointerType === 'touch' && !e.buttons)) return
-      const port = sourcePort()
+      const port = sourceAnchor()
       if (port && !editing.choices) preview.point(port, e.clientX, e.clientY, e.pointerType)
     }
     React.useLayoutEffect(() => {
       hits.invalidate()
-      if (!editing.source || editing.choices) { preview.clear(); return }
-      if (!sourcePort()) { gesture.current?.(); preview.clear(); editing.cancel(); return }
-      preview.repaint()
+      if (gesture.current && !gesture.current.target.isConnected) gesture.current.cancel()
+      const anchor = sourceAnchor()
+      if (!anchor || editing.choices) { preview.clear(); return }
+      preview.repaint(anchor)
     })
-    React.useLayoutEffect(() => () => preview.clear(), [preview])
+    React.useLayoutEffect(() => () => { gesture.current?.cancel(); preview.clear() }, [preview, scope])
     function onPointerDown(e) {
       keyboardGrip.current = null
       skipClick.current = false
@@ -273,9 +276,10 @@ export function createFreeCanvas({ React, tr, controller }) {
         const row = frames.graph.nodes.get(port.dataset.port)
         const source = editing.source || (ports.length === 1 ? row.key : null)
         const startX = e.clientX, startY = e.clientY
-        gesture.current?.()
+        gesture.current?.cancel()
         if (!editing.source && source) editing.start(row)
-        if (source) preview.point(sourcePort() || port, startX, startY, e.pointerType)
+        const origin = editing.source ? sourceAnchor() : port
+        if (source && origin) preview.point(origin, startX, startY, e.pointerType)
         gesture.current = trackCanvasGesture(e, port, {
           finish(dx, dy, moved) {
             gesture.current = null
@@ -303,7 +307,7 @@ export function createFreeCanvas({ React, tr, controller }) {
       const slot = grip?.closest('[data-canvas-id]')
       const p = slot && places.get(slot.dataset.canvasId)
       if (p && pending.has(p.id)) return
-      gesture.current?.()
+      gesture.current?.cancel()
       const from = camera.current
       const startX = e.clientX, startY = e.clientY
       function paintMove(dx,dy) {
@@ -344,7 +348,7 @@ export function createFreeCanvas({ React, tr, controller }) {
     function onClick(e) {
       if (skipClick.current && e.detail) { e.stopPropagation(); return }
       if (e.target.closest('.cb-canvas-tools, .cb-canvas-prompt, .cb-canvas-proxies, dialog')) return
-      if (editing.source && !e.target.closest('button, a, input, select') &&
+      if (!placing && editing.source && !e.target.closest('button, a, input, select') &&
           e.target.closest('.cb-frame, .cb-branch-frame, .cb-canvas-branch')) {
         e.stopPropagation()
         editing.finishPorts(editing.source, [])
@@ -408,7 +412,7 @@ export function createFreeCanvas({ React, tr, controller }) {
         onRevealCard?.(row.endpoint.cardId)
         return
       }
-      editing.pick(row.key)
+      editing.select(row.key)
       editing.close()
       // Render the last stretch in a focused frame on a long imported path.
       // Expanding every ancestor would create thousands of nested DOM elements.
@@ -536,14 +540,14 @@ export function createFreeCanvas({ React, tr, controller }) {
         focusedControl.current = e.target
         if (!e.target.matches(':focus-visible')) return
         if (!preserveCamera.current) reveal(e.target)
-        const origin = sourcePort()
+        const origin = sourceAnchor()
         if (origin && e.target.matches('[data-port]')) {
           const box = e.target.getBoundingClientRect()
           preview.point(origin, box.x + box.width / 2, box.y + box.height / 2)
         } else preview.clear()
       },
       onContextMenu:e => {
-        if (editing.source || gesture.current) { e.preventDefault(); gesture.current?.(); editing.cancel(); return }
+        if (editing.source || gesture.current) { e.preventDefault(); gesture.current?.cancel(); editing.cancel(); return }
         const wire = e.target.closest('[data-wire]'), port = e.target.closest('[data-port]')
         if (!wire && !port) return
         e.preventDefault()
@@ -588,7 +592,7 @@ export function createFreeCanvas({ React, tr, controller }) {
         else surface.current.closest('.cb-root')?.querySelector('[data-canvas-tools-toggle]')?.focus({ preventScroll: true })
       } }),
       frames && (editing.pending || editing.notice || editing.canUndo) && h('div', { className:'cb-canvas-prompt cb-relation-status', role:'status' },
-        h('span', null, editing.pending ? tr(editing.directed ? 'netLinking' : 'netUndirectedLinking').replace('{title}', () => nodePath(editing.pending)) : editing.notice),
+        h('span', { ref:sourceLabel, 'data-link-source':editing.pending?.key }, editing.pending ? tr(editing.directed ? 'netLinking' : 'netUndirectedLinking').replace('{title}', () => nodePath(editing.pending)) : editing.notice),
         editing.pending && h('button', { type:'button', className:'cb-link', onClick:editing.cancel }, tr('cancel')),
         editing.canUndo && h('button', { type:'button', className:'cb-link', 'data-canvas-undo':'', onClick:editing.undo }, tr('undo'))),
       h('div',{className:'cb-canvas-tools', id:toolsId, popover:'auto', role:'group', 'aria-label':tr('canvasTools'),

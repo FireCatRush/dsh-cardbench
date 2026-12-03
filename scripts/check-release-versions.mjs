@@ -27,8 +27,11 @@ const home = await mkdtemp(join(tmpdir(), 'cardbench-release-test-'))
 const routes = new Map()
 const dispose = []
 const manager = { registries: async () => ({ registry, fallbackRegistries: [] }) }
-registerReleaseRoutes({ get: () => manager, effect: fn => dispose.push(fn()),
-  connection: { fetch: { register: definition => routes.set(definition.path, definition.fetch) } } })
+const gateway = {}
+const browserPeer = { principal: { kind: 'owner' } }
+const ctx = { get: name => ({ pluginManager: manager, typertGateway: gateway, profileContext: { dir: join(home, 'profile'), home } })[name],
+  effect: fn => dispose.push(fn()), connection: { browserPeer, fetch: { register: definition => routes.set(definition.path, definition.fetch) } } }
+registerReleaseRoutes(ctx)
 const row = { name: packageName, version: '0.0.3', installed: true, enabled: true, availability: 'profile', source: 'file:/0.0.3.tgz' }
 const envelope = value => ({ ok: true, value })
 const packument = { name: packageName, repository: { url: 'git+https://github.com/' + repo + '.git' },
@@ -59,11 +62,13 @@ try {
       assert(address.endsWith('page=2'))
       return Response.json([release('0.0.9', { assets: [] }), release(version)])
     }
-    if (address.includes('/releases/tags/')) return address.endsWith('/v' + version)
-      ? Response.json(release(version)) : new Response(null, { status: 404 })
+    if (address.includes('/releases/tags/')) {
+      const tag = address.split('/v').at(-1)
+      return [version, '0.0.8'].includes(tag) ? Response.json(release(tag)) : new Response(null, { status: 404 })
+    }
     if (address === registry + packageName) return Response.json(sameNameProject)
     if (address === mirrorFile) { mirrorRequests++; return new Response(mirror) }
-    assert.equal(address, 'https://github.com/' + repo + '/releases/download/v' + version + '/' + packageName + '-' + version + '.tgz')
+    assert([version, '0.0.8'].some(v => address === 'https://github.com/' + repo + '/releases/download/v' + v + '/' + packageName + '-' + v + '.tgz'))
     officialRequests++
     return new Response(official)
   }
@@ -97,26 +102,32 @@ try {
   await assert.rejects(readFile(spec), { code: 'ENOENT' })
   official = bytes
 
-  let installations = 0
   let changeOnSecondRead = false
   let reads = 0
   let loseReply = false
-  const service = {
-    listBundles: async () => {
-      if (changeOnSecondRead && ++reads === 2) row.version = '0.0.99'
-      return envelope([{ ...row }])
-    },
-    installBundle: async (path, options) => {
-      installations++
-      assert.equal(path, spec)
-      assert.deepEqual(options.expected, { name: packageName, version })
-      assert.equal(options.enabled, true)
-      if (loseReply) throw new Error('connection reset')
-      row.version = version
-      row.source = 'file:' + spec
-      return envelope({ application: 'restart-required', bundle: packageName, version })
-    },
-    waitForInstall: async () => envelope(null),
+  manager.listBundles = async () => {
+    if (changeOnSecondRead && ++reads === 2) row.version = '0.0.99'
+    return [{ ...row }]
+  }
+  const service = { listBundles: async () => envelope(await manager.listBundles()), waitForInstall: async () => envelope(null) }
+  const nativeCalls = []
+  let entered, finishInstall
+  gateway.invoke = async ({ namespace, method, peer, args: { spec: path, options } }) => {
+    assert.equal(namespace, 'pluginManager')
+    assert.equal(method, 'installBundle')
+    assert.equal(peer, browserPeer)
+    assert.equal(options.expected.name, packageName)
+    assert(path.endsWith(packageName + '-' + options.expected.version + '.tgz'))
+    assert.deepEqual(await readFile(path), bytes)
+    assert.equal(options.enabled, true)
+    assert.match(options.requestId, /^[0-9a-f]{32}$/)
+    nativeCalls.push(options.expected.version)
+    entered?.resolve()
+    await finishInstall?.promise
+    if (loseReply) throw new Error('connection reset')
+    row.version = options.expected.version
+    row.source = 'file:' + path
+    return { application: 'restart-required', bundle: packageName, version: row.version }
   }
   const actions = createVersionActions(key => key, () => service)
   const options = { expectedInstalledVersion: row.version }
@@ -132,7 +143,7 @@ try {
   await assert.rejects(actions.installVersion(version, { expectedInstalledVersion: row.version }), /versionReview/)
   loseReply = true
   await assert.rejects(actions.installVersion(version, { expectedInstalledVersion: row.version, confirmDowngrade: true }), /versionReceiptUnknown/)
-  assert.equal(installations, 2)
+  assert.equal(nativeCalls.length, 2)
   row.source = 'link:/workspace'
   row.version = version
   loseReply = false
@@ -141,7 +152,57 @@ try {
   assert.deepEqual(await linked(), { version, application: 'manual', spec })
   await assert.rejects(actions.installVersion(version, { expectedInstalledVersion: version, expectedSource: 'link:/previous' }),
     /versionChanged/)
-  assert.equal(installations, 2, 'preparing a release for a linked checkout must not start an installation')
+  assert.equal(nativeCalls.length, 2, 'preparing a release for a linked checkout must not start an installation')
+  row.version = '0.0.4'
+  row.source = 'file:/0.0.4.tgz'
+  const baseline = { expectedInstalledVersion: row.version, expectedSource: row.source }
+  const otherClient = createVersionActions(key => key, () => service)
+  entered = Promise.withResolvers()
+  finishInstall = Promise.withResolvers()
+  const fixtureFetch = globalThis.fetch
+  const recovering = Promise.withResolvers()
+  let runningResponse, runningId
+  globalThis.fetch = (path, options) => {
+    if (path !== ROUTES.releaseInstall || runningResponse) return fixtureFetch(path, options)
+    runningId = JSON.parse(options.body).requestId
+    runningResponse = fixtureFetch(path, options)
+    return entered.promise.then(() => new Response(null, { status: 504 }))
+  }
+  service.waitForInstall = async id => {
+    assert.equal(id, runningId)
+    recovering.resolve()
+    return envelope(await (await runningResponse).json())
+  }
+  const first = actions.installVersion(version, baseline)
+  await recovering.promise
+  globalThis.fetch = fixtureFetch
+  await assert.rejects(otherClient.installVersion('0.0.8', baseline), /versionBusy/)
+  // Drop the route that owns the install and load a fresh module, as during HMR.
+  // Its native transaction must still exclude another browser until settlement.
+  for (const stop of dispose.splice(0)) if (typeof stop === 'function') stop()
+  const { installRelease: reloaded } = await import('../src/host/release-install.js?reload')
+  const command = { version: '0.0.8', ...baseline, confirmDowngrade: false, requestId: '1'.repeat(32) }
+  const installRequest = data => new Request('http://board.local' + ROUTES.releaseInstall, {
+    method: 'POST', body: JSON.stringify(data),
+  })
+  await assert.rejects(reloaded(ctx, installRequest(command), () => assert.fail('profile must remain busy'),
+    new AbortController().signal), { code: 'release_install_busy' })
+  registerReleaseRoutes(ctx)
+  finishInstall.resolve()
+  assert.equal((await first).version, version)
+  const stale = await routes.get(ROUTES.releaseInstall)(installRequest(command))
+  assert.equal((await stale.json()).error, 'release_install_changed')
+  const fresh = { ...command, expectedInstalledVersion: row.version, expectedSource: row.source }
+  const unconfirmed = await routes.get(ROUTES.releaseInstall)(installRequest(fresh))
+  assert.equal((await unconfirmed.json()).error, 'release_install_review')
+  assert.deepEqual(nativeCalls, [version, version, version], 'the other client did not install an unconfirmed downgrade')
+  const aborted = new AbortController()
+  aborted.abort()
+  await assert.rejects(reloaded(ctx, installRequest({ ...fresh, confirmDowngrade: true }), async () => ({ spec }),
+    aborted.signal), { code: 'release_install_changed' })
+  assert.equal(nativeCalls.length, 3, 'unloading before native dispatch releases the reservation without installing')
+  assert.equal((await otherClient.installVersion('0.0.8', { ...fresh, confirmDowngrade: true })).version, '0.0.8')
+  assert.equal(nativeCalls.length, 4)
   assert(compareReleaseToInstalled('0.0.4', '0.0.4-beta.1+local') > 0)
   assert.equal(compareReleaseToInstalled('0.0.4', '0.0.4+local'), 0)
 } finally {
@@ -151,4 +212,4 @@ try {
   else process.env.DSH_HOME = previousHome
   await rm(home, { recursive: true, force: true })
 }
-console.log('OK: stable history, verified mirror and fallback, cache repair, concurrent preparation and native install receipts')
+console.log('OK: verified release packages, native install receipts, profile-wide exclusion through HMR and confirmed downgrades')

@@ -93,8 +93,7 @@ export function createVersionManager({ React, tr, readVersions, installVersion }
       setReceipt(null)
       try {
         const result = await installVersion(version, {
-          expectedInstalledVersion: installed, confirmDowngrade: downgrade && confirmed,
-          ...(catalog.installedSource === undefined ? {} : { expectedSource: catalog.installedSource }),
+          expectedInstalledVersion: installed, expectedSource: catalog.installedSource, confirmDowngrade: downgrade && confirmed,
         })
         if (result.application === 'manual') {
           setReceipt({ ...result, fromVersion: installed, fromSource: catalog.installedSource })

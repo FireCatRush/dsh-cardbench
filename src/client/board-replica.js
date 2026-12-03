@@ -7,6 +7,7 @@ export function createBoardReplica({ readBoard, state, snapshot, publish, errorM
   let disposed = false
   const pending = new Map()
   const lifetime = new AbortController()
+  const localWrite = Symbol('board write')
 
   function ticket() { return { order: ++serial, initial: state() } }
   function current(read) { return !disposed && read.order >= accepted }
@@ -14,12 +15,12 @@ export function createBoardReplica({ readBoard, state, snapshot, publish, errorM
   function invalidate() {
     cursor = etag = confirmed = undefined
     pending.clear()
-    active?.abort()
+    active?.abort(localWrite)
   }
 
-  function acceptFull(data, read, result = {}) {
+  function acceptFull(data, read, result = {}, started = read.order) {
     if (!current(read)) return
-    const clean = snapshot(data, read.initial)
+    const clean = snapshot(data, read.initial, started)
     accepted = read.order
     lastFull = read.order
     generation++
@@ -39,7 +40,7 @@ export function createBoardReplica({ readBoard, state, snapshot, publish, errorM
       // Newer canvas batches carry no native archive facts. Keep their positions and
       // edges while accepting the independent verification of the same binding.
       const { positions, edges } = state()
-      acceptFull({ ...data, positions, edges }, { order: ++serial, initial: { ...read.initial, positions, edges } })
+      acceptFull({ ...data, positions, edges }, { order: ++serial, initial: { ...read.initial, positions, edges } }, {}, read.order)
     }
     return true
   }
@@ -57,7 +58,7 @@ export function createBoardReplica({ readBoard, state, snapshot, publish, errorM
     if (shown && shown.rev >= row.rev) return shown.rev > row.rev
     if (confirmed) {
       pending.set(table + ':' + row.id, { table, row })
-      active?.abort()
+      active?.abort(localWrite)
     } else invalidate()
     const next = shown ? rows.map(item => item === shown ? row : item) : [...rows, row]
     publish({ [table]: next })
@@ -88,53 +89,60 @@ export function createBoardReplica({ readBoard, state, snapshot, publish, errorM
   }
 
   async function perform({ background, signal, watch, force }) {
-    const read = ticket(), request = new AbortController()
-    request.order = read.order
-    active?.abort()
-    active = request
-    const cancellation = AbortSignal.any([request.signal, lifetime.signal, ...(signal ? [signal] : [])])
     if (!background) publish({ phase: 'loading', error: null })
-    let strong = !!force || !background
-    try {
-      for (let attempt = 0; attempt < 2; attempt++) {
-        const since = strong ? undefined : cursor
-        const result = await readBoard(strong ? undefined : etag, cancellation, undefined, !!watch, { since })
+    const wantsSnapshot = !!force || !background
+    while (!disposed && !signal?.aborted) {
+      const read = ticket(), request = new AbortController()
+      request.order = read.order
+      active?.abort()
+      active = request
+      const cancellation = AbortSignal.any([request.signal, lifetime.signal, ...(signal ? [signal] : [])])
+      let strong = wantsSnapshot
+      try {
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const since = strong ? undefined : cursor
+          const result = await readBoard(strong ? undefined : etag, cancellation, undefined, !!watch, { since })
+          cancellation.throwIfAborted()
+          if (!current(read)) return true
+          if (result.mode === 'snapshot' || (!result.mode && !result.invalid && !result.unchanged)) {
+            acceptFull(result.data, read, result)
+            return result.live
+          }
+          if (result.mode === 'delta' && confirmed && since === cursor && result.from === cursor && acceptDelta(result)) {
+            accepted = read.order
+            return result.live
+          }
+          if ((result.mode === 'idle' && since && since === cursor && !pending.size) ||
+            (result.unchanged && !strong && !since && etag)) {
+            accepted = read.order
+            if (state().phase !== 'ready') publish({ phase: 'ready', error: null })
+            return result.live
+          }
+          // Bad base, malformed batch, missed event, or contradictory receipt. Recover once.
+          cursor = etag = confirmed = undefined
+          pending.clear()
+          strong = true
+        }
+        throw new Error(errorMessage())
+      } catch (error) {
+        // A write interrupts an obsolete wait. An explicit snapshot still owes its caller a full read.
+        if (wantsSnapshot && active === request && request.signal.reason === localWrite) continue
         if (cancellation.aborted || !current(read)) return true
-        if (result.mode === 'snapshot' || (!result.mode && !result.invalid && !result.unchanged)) {
-          acceptFull(result.data, read, result)
-          return result.live
-        }
-        if (result.mode === 'delta' && confirmed && since === cursor && result.from === cursor && acceptDelta(result)) {
-          accepted = read.order
-          return result.live
-        }
-        if ((result.mode === 'idle' && since && since === cursor && !pending.size) ||
-          (result.unchanged && !strong && !since && etag)) {
-          accepted = read.order
-          if (state().phase !== 'ready') publish({ phase: 'ready', error: null })
-          return result.live
-        }
-        // Bad base, malformed batch, missed event, or contradictory receipt. Recover once.
+        // A transport interruption may span a Host restart or a missed storage notification.
         cursor = etag = confirmed = undefined
-        pending.clear()
-        strong = true
-      }
-      throw new Error(errorMessage())
-    } catch (error) {
-      if (cancellation.aborted || !current(read)) return true
-      // A transport interruption may span a Host restart or a missed storage notification.
-      cursor = etag = confirmed = undefined
-      if (!background || !state().cards.length) publish({ phase: 'error', error: errorMessage(error) })
-      return false
-    } finally { if (active === request) active = undefined }
+        if (!background || !state().cards.length) publish({ phase: 'error', error: errorMessage(error) })
+        return false
+      } finally { if (active === request) active = undefined }
+    }
+    return false
   }
 
   async function load(options = {}) {
     if (disposed) return false
-    if (options.background && foreground) {
+    while (foreground) {
       await foreground
       if (disposed || options.signal?.aborted) return false
-      if (!options.force) return true
+      if (options.background && !options.force) return true
     }
     const reading = perform(options)
     if (options.background && !options.force) return reading

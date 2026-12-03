@@ -1,7 +1,6 @@
 /** Sources for official builds of this package. All addresses originate on the Host. */
-import { compareReleaseToInstalled, isReleaseVersion } from '../shared/release-version.js'
+import { compareReleaseToInstalled, isReleaseVersion, RELEASE_PACKAGE as PACKAGE_NAME } from '../shared/release-version.js'
 
-const PACKAGE_NAME = 'dsh-cardbench'
 const REPOSITORY = 'FireCatRush/' + PACKAGE_NAME
 const RELEASE_API = 'https://api.github.com/repos/' + REPOSITORY + '/releases'
 const HEADERS = { accept: 'application/vnd.github+json', 'user-agent': PACKAGE_NAME, 'x-github-api-version': '2022-11-28' }

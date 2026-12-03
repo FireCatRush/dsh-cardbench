@@ -23,8 +23,8 @@ export function createPortHitTest(surface) {
     const doc = stage.ownerDocument
     const face = doc.elementFromPoint(clientX, clientY)
     if (!stage.contains(face) || face.closest('.cb-canvas-proxies, .cb-canvas-prompt, dialog, nav')) return []
-    // Preserve other controls when the user has yet to choose a source.
-    if (!source && face.closest('button, input, a, select') && !face.closest('[data-port]')) return []
+    // A larger port target can use empty space, but never another control.
+    if (face.closest('button, input, a, select') && !face.closest('[data-port]')) return []
     const bounds = stage.getBoundingClientRect()
     if (!buckets) measure(stage, bounds)
     const x = clientX - bounds.x, y = clientY - bounds.y

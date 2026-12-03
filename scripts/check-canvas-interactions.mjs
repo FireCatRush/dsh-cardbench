@@ -351,6 +351,69 @@ export async function checkCanvasInteractions(page, board, edge, writes) {
   assert.deepEqual(new Set([offset.edge.a.nodeId, offset.edge.b.nodeId]), new Set(['c1','c2']))
   assert.equal(writes.length, beforeHits + 2)
   await board.renameThread(sibling.id,board.snapshot().threads.find(row => row.id === sibling.id).rev,sibling.title)
+  await checkConcurrentGesture(page, board, writes)
+}
+
+async function checkConcurrentGesture(page, board, writes) {
+  const a = await board.createCard({ title:'手势起点' }, 'human')
+  const b = await board.createCard({ title:'手势终点' }, 'human')
+  await board.moveCard({ id:a.id, x:-2500, y:20, ifRev:0 })
+  await board.moveCard({ id:b.id, x:-2170, y:20, ifRev:0 })
+  // Cross the small-board/culling threshold while the pointer is captured.
+  for (let i = board.snapshot().cards.filter(c => c.status === 'active').length; i < 20; i++) {
+    await board.createCard({ title:'手势样本 ' + i }, 'human')
+  }
+  const port = id => endpoint(page, 'data-port', id + '/' + id)
+  const grip = page.locator('[data-canvas-id="' + b.id + '"] .cb-drag-handle')
+  async function camera(x, scale) {
+    await page.evaluate(view => sessionStorage.setItem('dsh-cardbench.canvas.camera.v1.active', JSON.stringify(view)), { x, y:40, scale })
+    await page.reload()
+    await port(a.id).waitFor()
+  }
+  await camera(400, .125)
+  await port(a.id).press('Enter')
+  const before = writes.length
+  assert(await grip.evaluate(el => {
+    const box = el.getBoundingClientRect(), p = el.closest('[data-canvas-id]').querySelector('[data-port]').getBoundingClientRect()
+    const x = box.x + box.width / 2, y = box.y + box.height / 2
+    return el.contains(document.elementFromPoint(x, y)) && Math.abs(x - p.x - p.width / 2) < 12 && Math.abs(y - p.y - p.height / 2) < 12
+  }))
+  await grip.click()
+  await page.locator('.cb-free-canvas[data-placing]').waitFor()
+  assert.equal(await port(a.id).getAttribute('aria-pressed'), 'true')
+  assert.equal(writes.length, before, 'An adjacent move handle cannot commit the pending connection')
+  const destination = page.locator('[data-canvas-id="' + a.id + '"]')
+  const moved = await writeFrom(page, 'moveCard', () => destination.click({ position:{ x:4, y:13 } }))
+  assert.equal(moved.position.id, b.id)
+  assert.equal(await port(a.id).getAttribute('aria-pressed'), 'true')
+  await board.moveCard({ id:b.id, x:-2170, y:20, ifRev:moved.position.rev })
+
+  await camera(2620, 1)
+  const preview = page.locator('[data-canvas-preview][d]')
+  async function dragToTarget() {
+    const from = center(await port(a.id).boundingBox()), to = center(await port(b.id).boundingBox())
+    await page.mouse.move(from.x, from.y)
+    await page.mouse.down()
+    await page.mouse.move(to.x, to.y, { steps:4 })
+    await preview.waitFor({ state:'attached' })
+  }
+  await dragToTarget()
+  const peer = await board.createCard({ title:'另一窗口新建' }, 'human')
+  // Place the new card on screen to observe the peer update through the UI.
+  await board.moveCard({ id:peer.id, x:-2500, y:250, ifRev:0 })
+  await port(peer.id).waitFor({ timeout:18000 })
+  assert.equal(await port(a.id).getAttribute('aria-pressed'), 'true')
+  assert.equal(await preview.count(), 1)
+  const receipt = await writeFrom(page, 'addEdge', () => page.mouse.up())
+  assert.deepEqual([receipt.edge.a.nodeId, receipt.edge.b.nodeId, receipt.edge.directed], [a.id, b.id, true])
+
+  await dragToTarget()
+  const archived = await board.changeCardStatus(a.id, board.getCard(a.id).card.rev, 'archive')
+  assert(archived.ok)
+  await port(a.id).waitFor({ state:'detached', timeout:18000 })
+  await preview.waitFor({ state:'detached' })
+  await page.mouse.up()
+  assert.deepEqual(writes.slice(before).map(w => w.verb), ['moveCard', 'addEdge'])
 }
 
 export async function checkCanvasTouch(page, writes) {

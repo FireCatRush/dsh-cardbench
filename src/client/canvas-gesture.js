@@ -57,7 +57,7 @@ export function trackCanvasGesture(event, target, { paint, finish, cancel }) {
   win.addEventListener('pointercancel', interrupted)
   win.addEventListener('keydown', escape, true)
   win.addEventListener('blur', stop)
-  return stop
+  return { target, cancel: stop }
 }
 
 // Both halves of the two-click gesture and a captured drag use viewport
@@ -79,11 +79,12 @@ export function createLinkPreview(pathRef, hits) {
     const box = origin.getBoundingClientRect()
     const x = box.x + box.width / 2 - svg.x, y = box.y + box.height / 2 - svg.y
     path.setAttribute('d', `M ${x} ${y} L ${pointer.x - svg.x} ${pointer.y - svg.y}`)
-    const ports = hits.at(pointer.x, pointer.y, pointer.type, origin.dataset.port)
+    const ports = hits.at(pointer.x, pointer.y, pointer.type, origin.dataset.port ?? origin.dataset.linkSource)
     highlight(ports.length === 1 ? ports[0] : null)
   }
-  function repaint() {
-    if (origin && frame === undefined) frame = requestAnimationFrame(paint)
+  function repaint(anchor = origin) {
+    origin = anchor
+    if (origin && pointer && frame === undefined) frame = requestAnimationFrame(paint)
   }
   function point(port, x, y, type) {
     origin = port

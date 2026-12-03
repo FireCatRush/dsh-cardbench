@@ -298,7 +298,8 @@
     discuss: "/api/cardbench/discuss",
     latestTurn: "/api/cardbench/latest-turn",
     releaseVersions: "/api/cardbench/release-versions",
-    releasePackage: "/api/cardbench/release-package"
+    releasePackage: "/api/cardbench/release-package",
+    releaseInstall: "/api/cardbench/release-install"
   };
 
   // src/client/transport.js
@@ -953,6 +954,7 @@
     let disposed = false;
     const pending = /* @__PURE__ */ new Map();
     const lifetime = new AbortController();
+    const localWrite = /* @__PURE__ */ Symbol("board write");
     function ticket() {
       return { order: ++serial, initial: state() };
     }
@@ -962,11 +964,11 @@
     function invalidate() {
       cursor = etag = confirmed = void 0;
       pending.clear();
-      active?.abort();
+      active?.abort(localWrite);
     }
-    function acceptFull(data, read, result = {}) {
+    function acceptFull(data, read, result = {}, started = read.order) {
       if (!current(read)) return;
-      const clean = snapshot(data, read.initial);
+      const clean = snapshot(data, read.initial, started);
       accepted = read.order;
       lastFull = read.order;
       generation++;
@@ -985,7 +987,7 @@
       if (current(read)) acceptFull(data, read);
       else {
         const { positions, edges } = state();
-        acceptFull({ ...data, positions, edges }, { order: ++serial, initial: { ...read.initial, positions, edges } });
+        acceptFull({ ...data, positions, edges }, { order: ++serial, initial: { ...read.initial, positions, edges } }, {}, read.order);
       }
       return true;
     }
@@ -1002,7 +1004,7 @@
       if (shown && shown.rev >= row.rev) return shown.rev > row.rev;
       if (confirmed) {
         pending.set(table + ":" + row.id, { table, row });
-        active?.abort();
+        active?.abort(localWrite);
       } else invalidate();
       const next = shown ? rows.map((item) => item === shown ? row : item) : [...rows, row];
       publish({ [table]: next });
@@ -1030,51 +1032,57 @@
       return true;
     }
     async function perform({ background, signal, watch, force }) {
-      const read = ticket(), request = new AbortController();
-      request.order = read.order;
-      active?.abort();
-      active = request;
-      const cancellation = AbortSignal.any([request.signal, lifetime.signal, ...signal ? [signal] : []]);
       if (!background) publish({ phase: "loading", error: null });
-      let strong = !!force || !background;
-      try {
-        for (let attempt = 0; attempt < 2; attempt++) {
-          const since = strong ? void 0 : cursor;
-          const result = await readBoard(strong ? void 0 : etag, cancellation, void 0, !!watch, { since });
+      const wantsSnapshot = !!force || !background;
+      while (!disposed && !signal?.aborted) {
+        const read = ticket(), request = new AbortController();
+        request.order = read.order;
+        active?.abort();
+        active = request;
+        const cancellation = AbortSignal.any([request.signal, lifetime.signal, ...signal ? [signal] : []]);
+        let strong = wantsSnapshot;
+        try {
+          for (let attempt = 0; attempt < 2; attempt++) {
+            const since = strong ? void 0 : cursor;
+            const result = await readBoard(strong ? void 0 : etag, cancellation, void 0, !!watch, { since });
+            cancellation.throwIfAborted();
+            if (!current(read)) return true;
+            if (result.mode === "snapshot" || !result.mode && !result.invalid && !result.unchanged) {
+              acceptFull(result.data, read, result);
+              return result.live;
+            }
+            if (result.mode === "delta" && confirmed && since === cursor && result.from === cursor && acceptDelta(result)) {
+              accepted = read.order;
+              return result.live;
+            }
+            if (result.mode === "idle" && since && since === cursor && !pending.size || result.unchanged && !strong && !since && etag) {
+              accepted = read.order;
+              if (state().phase !== "ready") publish({ phase: "ready", error: null });
+              return result.live;
+            }
+            cursor = etag = confirmed = void 0;
+            pending.clear();
+            strong = true;
+          }
+          throw new Error(errorMessage());
+        } catch (error) {
+          if (wantsSnapshot && active === request && request.signal.reason === localWrite) continue;
           if (cancellation.aborted || !current(read)) return true;
-          if (result.mode === "snapshot" || !result.mode && !result.invalid && !result.unchanged) {
-            acceptFull(result.data, read, result);
-            return result.live;
-          }
-          if (result.mode === "delta" && confirmed && since === cursor && result.from === cursor && acceptDelta(result)) {
-            accepted = read.order;
-            return result.live;
-          }
-          if (result.mode === "idle" && since && since === cursor && !pending.size || result.unchanged && !strong && !since && etag) {
-            accepted = read.order;
-            if (state().phase !== "ready") publish({ phase: "ready", error: null });
-            return result.live;
-          }
           cursor = etag = confirmed = void 0;
-          pending.clear();
-          strong = true;
+          if (!background || !state().cards.length) publish({ phase: "error", error: errorMessage(error) });
+          return false;
+        } finally {
+          if (active === request) active = void 0;
         }
-        throw new Error(errorMessage());
-      } catch (error) {
-        if (cancellation.aborted || !current(read)) return true;
-        cursor = etag = confirmed = void 0;
-        if (!background || !state().cards.length) publish({ phase: "error", error: errorMessage(error) });
-        return false;
-      } finally {
-        if (active === request) active = void 0;
       }
+      return false;
     }
     async function load(options = {}) {
       if (disposed) return false;
-      if (options.background && foreground) {
+      while (foreground) {
         await foreground;
         if (disposed || options.signal?.aborted) return false;
-        if (!options.force) return true;
+        if (options.background && !options.force) return true;
       }
       const reading = perform(options);
       if (options.background && !options.force) return reading;
@@ -1134,6 +1142,7 @@
       }
     }
     const listeners = /* @__PURE__ */ new Set();
+    const pendingPlacements = /* @__PURE__ */ new Map();
     const navigationKey = "dsh-cardbench.navigation.v1";
     let navigation;
     try {
@@ -1328,9 +1337,9 @@
       void load({ background: true, force: true });
       return false;
     }
-    function upsert(card, allowInsert = false, write) {
+    function upsert(card, allowInsert = false) {
       const existing = findCard(card.id);
-      if (!existing && (!allowInsert || !canInsertAfter(write)) || existing?.rev > card.rev) return;
+      if (!existing && !allowInsert || existing?.rev > card.rev) return;
       set({ cards: sortCards([card, ...state.cards.filter((item) => item.id !== card.id)]) });
     }
     function groupState(groups) {
@@ -1381,7 +1390,7 @@
       return next.length === state.archiveOperations.length && next.every((row, i) => row === state.archiveOperations[i]) ? state.archiveOperations : next;
     }
     let archiveFacts = {};
-    function acceptBoard(data, initial) {
+    function acceptBoard(data, initial, readOrder) {
       if (!Array.isArray(data?.cards) || ["threads", "groups", "positions", "edges", "deletions", "archiveOperations"].some(
         (field) => data[field] !== void 0 && !Array.isArray(data[field])
       )) {
@@ -1412,6 +1421,11 @@
         const outcome = archiveOutcomeFor(target, archiveRow(target), data);
         if (outcome === "confirmed" || outcome === "missing") rememberArchive(id, target);
         else if (outcome !== "unknown" && outcome !== state.archiveChecks[id]?.outcome) rememberArchive(id, target, outcome);
+      }
+      for (const [id, intent] of pendingPlacements) {
+        if (readOrder <= intent.after) continue;
+        pendingPlacements.delete(id);
+        queueMicrotask(() => placeCreatedCard(id, intent.placement));
       }
       return canCacheSnapshot;
     }
@@ -1473,6 +1487,12 @@
     }
     function moveCard(id, x, y, ifRev) {
       return cardWrite([id], "moveCard", () => placeCard(id, x, y, ifRev));
+    }
+    function placeCreatedCard(id, placement) {
+      const card = findCard(id);
+      if (!disposed && card?.status === "active" && !card.pendingAction && !state.positions.some((row) => row.id === id)) {
+        void moveCard(id, placement.x, placement.y, 0);
+      }
     }
     async function placeCard(id, x, y, ifRev) {
       const write = replica.beginWrite();
@@ -1552,9 +1572,12 @@
         if (!data?.ok || !data.card?.id) throw new Error(tr("errIncompleteResponse"));
         const sameAttempt = composerAttempt === attempt;
         if (sameAttempt) composerAttempt = void 0;
-        upsert(data.card, true, write);
-        if (placement && findCard(data.card.id)?.status === "active" && !data.card.pendingAction && !state.positions.some((p) => p.id === data.card.id)) {
-          void moveCard(data.card.id, placement.x, placement.y, 0);
+        if (replica.sameGeneration(write)) upsert(data.card, true);
+        if (findCard(data.card.id)) {
+          if (placement) placeCreatedCard(data.card.id, placement);
+        } else {
+          if (placement) pendingPlacements.set(data.card.id, { after: replica.ticket().order, placement });
+          void load({ background: true, force: true });
         }
         if (!sameAttempt || state.composer !== draft || state.composerKind !== kind && !resetGroup(kind)) return;
         set({ composer: "", error: null });
@@ -1978,6 +2001,7 @@
     }
     function disposeOperations() {
       if (disposed) return;
+      pendingPlacements.clear();
       archiveTargets.clear();
       set({ archiveChecks: /* @__PURE__ */ Object.create(null), archiveOperations: [] });
       operations.dispose();
@@ -3633,7 +3657,7 @@
     win.addEventListener("pointercancel", interrupted);
     win.addEventListener("keydown", escape, true);
     win.addEventListener("blur", stop);
-    return stop;
+    return { target, cancel: stop };
   }
   function createLinkPreview(pathRef, hits) {
     let origin, target, pointer, frame;
@@ -3651,11 +3675,12 @@
       const box = origin.getBoundingClientRect();
       const x = box.x + box.width / 2 - svg.x, y = box.y + box.height / 2 - svg.y;
       path.setAttribute("d", `M ${x} ${y} L ${pointer.x - svg.x} ${pointer.y - svg.y}`);
-      const ports = hits.at(pointer.x, pointer.y, pointer.type, origin.dataset.port);
+      const ports = hits.at(pointer.x, pointer.y, pointer.type, origin.dataset.port ?? origin.dataset.linkSource);
       highlight(ports.length === 1 ? ports[0] : null);
     }
-    function repaint() {
-      if (origin && frame === void 0) frame = requestAnimationFrame(paint);
+    function repaint(anchor = origin) {
+      origin = anchor;
+      if (origin && pointer && frame === void 0) frame = requestAnimationFrame(paint);
     }
     function point(port, x, y, type) {
       origin = port;
@@ -3696,7 +3721,7 @@
       const doc = stage.ownerDocument;
       const face = doc.elementFromPoint(clientX, clientY);
       if (!stage.contains(face) || face.closest(".cb-canvas-proxies, .cb-canvas-prompt, dialog, nav")) return [];
-      if (!source && face.closest("button, input, a, select") && !face.closest("[data-port]")) return [];
+      if (face.closest("button, input, a, select") && !face.closest("[data-port]")) return [];
       const bounds = stage.getBoundingClientRect();
       if (!buckets) measure(stage, bounds);
       const x = clientX - bounds.x, y = clientY - bounds.y;
@@ -4349,7 +4374,7 @@
       const undoA = undo && graph?.nodes.get(endpointKey(undo.a)), undoB = undo && graph?.nodes.get(endpointKey(undo.b));
       const canUndo = undo && !unavailable(undoA) && !unavailable(undoB) && edges.some((edge) => edge.id === undo.id && edge.deleted && edge.rev === undo.rev) && !graph.links.some((link) => link.directed !== (undo.directed === true) && (link.a === undoA && link.b === undoB || link.a === undoB && link.b === undoA));
       const undoNotice = canUndo && tr("netRemoved") + " · " + undoA.title + (undo.directed ? " → " : " — ") + undoB.title;
-      const blocked2 = Boolean(source && (!supports || !pending?.writable || !visibleIds.has(pending.endpoint.cardId)));
+      const blocked2 = Boolean(source && (!supports || !pending?.writable));
       React.useEffect(() => {
         if (blocked2) {
           setSource(null);
@@ -4380,7 +4405,7 @@
         const a = graph?.nodes.get(from), b = graph?.nodes.get(to);
         setSource(null);
         select(from);
-        if (unavailable(a) || unavailable(b) || !visibleIds.has(a.endpoint.cardId) || !visibleIds.has(b.endpoint.cardId)) {
+        if (unavailable(a) || unavailable(b) || !visibleIds.has(b.endpoint.cardId)) {
           setNotice(tr("networkWriteBlocked"));
           return;
         }
@@ -4448,6 +4473,7 @@
       return {
         picked,
         pick,
+        select,
         all,
         setAll,
         directed,
@@ -4716,7 +4742,7 @@
       const [branch, setBranch] = React.useState(null);
       const [branchFolds, setBranchFolds] = React.useState(() => /* @__PURE__ */ new Map());
       const listOrigin = React.useRef(null), handledTarget = React.useRef(null);
-      const previewLine = React.useRef(null), branchBox = React.useRef(null);
+      const previewLine = React.useRef(null), sourceLabel = React.useRef(null), branchBox = React.useRef(null);
       const surface = React.useRef(null);
       const hits = React.useMemo(() => createPortHitTest(surface), []);
       const preview = React.useMemo(() => createLinkPreview(previewLine, hits), [hits]);
@@ -4872,19 +4898,17 @@
         observer.observe(surface.current);
         return () => {
           observer.disconnect();
-          gesture.current?.();
           stopWheel();
         };
       }, [scope, windowed]);
       React.useLayoutEffect(() => {
-        setPlacing(null);
+        if (placing && !visibleIds.has(placing.id)) setPlacing(null);
         const { x, y, scale } = camera.current;
         const { clientWidth: w, clientHeight: height } = surface.current;
-        if (w && height && !visible.some((card) => {
+        if (!gesture.current && w && height && !visible.some((card) => {
           const p = places.get(card.id);
           return p.x * scale + x < w && (p.x + frameWidth) * scale + x > 0 && p.y * scale + y < height && (p.y + p.height) * scale + y > 0;
         })) fit();
-        return () => gesture.current?.();
       }, [visibleKey]);
       React.useEffect(() => {
         if (scope !== "active") return;
@@ -4919,29 +4943,29 @@
           });
         }
       }
-      function sourcePort() {
-        return editing.source && surface.current?.querySelector('[data-port="' + CSS.escape(editing.source) + '"]');
+      function sourceAnchor() {
+        if (!editing.pending) return null;
+        return surface.current?.querySelector('[data-port="' + CSS.escape(editing.source) + '"]') ?? sourceLabel.current;
       }
       function onPointerMove(e) {
         if (!e.isPrimary || !editing.source || e.pointerType === "touch" && !e.buttons) return;
-        const port = sourcePort();
+        const port = sourceAnchor();
         if (port && !editing.choices) preview.point(port, e.clientX, e.clientY, e.pointerType);
       }
       React.useLayoutEffect(() => {
         hits.invalidate();
-        if (!editing.source || editing.choices) {
+        if (gesture.current && !gesture.current.target.isConnected) gesture.current.cancel();
+        const anchor = sourceAnchor();
+        if (!anchor || editing.choices) {
           preview.clear();
           return;
         }
-        if (!sourcePort()) {
-          gesture.current?.();
-          preview.clear();
-          editing.cancel();
-          return;
-        }
-        preview.repaint();
+        preview.repaint(anchor);
       });
-      React.useLayoutEffect(() => () => preview.clear(), [preview]);
+      React.useLayoutEffect(() => () => {
+        gesture.current?.cancel();
+        preview.clear();
+      }, [preview, scope]);
       function onPointerDown(e) {
         keyboardGrip.current = null;
         skipClick.current = false;
@@ -4955,9 +4979,10 @@
           const row = frames.graph.nodes.get(port.dataset.port);
           const source = editing.source || (ports.length === 1 ? row.key : null);
           const startX2 = e.clientX, startY2 = e.clientY;
-          gesture.current?.();
+          gesture.current?.cancel();
           if (!editing.source && source) editing.start(row);
-          if (source) preview.point(sourcePort() || port, startX2, startY2, e.pointerType);
+          const origin = editing.source ? sourceAnchor() : port;
+          if (source && origin) preview.point(origin, startX2, startY2, e.pointerType);
           gesture.current = trackCanvasGesture(e, port, {
             finish(dx, dy, moved) {
               gesture.current = null;
@@ -4984,7 +5009,7 @@
         const slot = grip?.closest("[data-canvas-id]");
         const p = slot && places.get(slot.dataset.canvasId);
         if (p && pending.has(p.id)) return;
-        gesture.current?.();
+        gesture.current?.cancel();
         const from = camera.current;
         const startX = e.clientX, startY = e.clientY;
         function paintMove(dx, dy) {
@@ -5032,7 +5057,7 @@
           return;
         }
         if (e.target.closest(".cb-canvas-tools, .cb-canvas-prompt, .cb-canvas-proxies, dialog")) return;
-        if (editing.source && !e.target.closest("button, a, input, select") && e.target.closest(".cb-frame, .cb-branch-frame, .cb-canvas-branch")) {
+        if (!placing && editing.source && !e.target.closest("button, a, input, select") && e.target.closest(".cb-frame, .cb-branch-frame, .cb-canvas-branch")) {
           e.stopPropagation();
           editing.finishPorts(editing.source, []);
           return;
@@ -5095,7 +5120,7 @@
           onRevealCard?.(row.endpoint.cardId);
           return;
         }
-        editing.pick(row.key);
+        editing.select(row.key);
         editing.close();
         if (row.depth > 5) {
           let parent = row.parent;
@@ -5265,7 +5290,7 @@
               focusedControl.current = e.target;
               if (!e.target.matches(":focus-visible")) return;
               if (!preserveCamera.current) reveal(e.target);
-              const origin = sourcePort();
+              const origin = sourceAnchor();
               if (origin && e.target.matches("[data-port]")) {
                 const box = e.target.getBoundingClientRect();
                 preview.point(origin, box.x + box.width / 2, box.y + box.height / 2);
@@ -5274,7 +5299,7 @@
             onContextMenu: (e) => {
               if (editing.source || gesture.current) {
                 e.preventDefault();
-                gesture.current?.();
+                gesture.current?.cancel();
                 editing.cancel();
                 return;
               }
@@ -5362,7 +5387,7 @@
         frames && (editing.pending || editing.notice || editing.canUndo) && h(
           "div",
           { className: "cb-canvas-prompt cb-relation-status", role: "status" },
-          h("span", null, editing.pending ? tr(editing.directed ? "netLinking" : "netUndirectedLinking").replace("{title}", () => nodePath2(editing.pending)) : editing.notice),
+          h("span", { ref: sourceLabel, "data-link-source": editing.pending?.key }, editing.pending ? tr(editing.directed ? "netLinking" : "netUndirectedLinking").replace("{title}", () => nodePath2(editing.pending)) : editing.notice),
           editing.pending && h("button", { type: "button", className: "cb-link", onClick: editing.cancel }, tr("cancel")),
           editing.canUndo && h("button", { type: "button", className: "cb-link", "data-canvas-undo": "", onClick: editing.undo }, tr("undo"))
         ),
@@ -5692,6 +5717,14 @@
   }
 
   // src/shared/release-version.js
+  var RELEASE_PACKAGE = "dsh-cardbench";
+  function installedRelease(bundles) {
+    const row = bundles.find((item) => item.name === RELEASE_PACKAGE);
+    if (row?.installed && row.availability === "profile" && typeof row.version === "string" && isReleaseVersion(row.version.split(/[+-]/, 1)[0])) return row;
+  }
+  function isLocalDirectory(bundle) {
+    return /^(file|link):/i.test(bundle.source) && !/\.(tgz|tar\.gz)$/i.test(bundle.source);
+  }
   function isReleaseVersion(value) {
     return typeof value === "string" && value.length <= 128 && /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/.test(value);
   }
@@ -5792,8 +5825,8 @@
         try {
           const result = await installVersion(version, {
             expectedInstalledVersion: installed,
-            confirmDowngrade: downgrade && confirmed,
-            ...catalog.installedSource === void 0 ? {} : { expectedSource: catalog.installedSource }
+            expectedSource: catalog.installedSource,
+            confirmDowngrade: downgrade && confirmed
           });
           if (result.application === "manual") {
             setReceipt({ ...result, fromVersion: installed, fromSource: catalog.installedSource });
@@ -6998,19 +7031,19 @@
   }
 
   // src/client/version-actions.js
-  var packageName = "dsh-cardbench";
   var releaseErrors = {
     release_catalog_unavailable: "versionCatalogOffline",
     release_package_unavailable: "versionPackageMissing",
     release_integrity_failed: "versionIntegrity",
-    release_cache_unavailable: "versionCache"
+    release_cache_unavailable: "versionCache",
+    release_manager_unavailable: "versionManagerUnavailable",
+    release_install_busy: "versionBusy",
+    release_install_changed: "versionChanged",
+    release_install_review: "versionReview",
+    release_receipt_unknown: "versionReceiptUnknown"
   };
-  function isLocalDirectory(bundle) {
-    return /^(file|link):/i.test(bundle.source) && !/\.(tgz|tar\.gz)$/i.test(bundle.source);
-  }
   function createVersionActions(tr, getManager) {
     const { api } = createTransport(tr);
-    let installing = false;
     function manager() {
       const service = getManager();
       if (!service) throw new Error(tr("versionManagerUnavailable"));
@@ -7019,10 +7052,8 @@
     async function readInstalled(service) {
       const result = await service.listBundles();
       if (!result.ok) throw new Error(result.error?.message || tr("versionManagerUnavailable"));
-      const row = result.value.find((item) => item.name === packageName);
-      if (!row?.installed || row.availability !== "profile" || typeof row.version !== "string" || !isReleaseVersion(row.version.split(/[+-]/, 1)[0])) {
-        throw new Error(tr("versionManagerUnavailable"));
-      }
+      const row = installedRelease(result.value);
+      if (!row) throw new Error(tr("versionManagerUnavailable"));
       return row;
     }
     async function releaseRequest(path, options) {
@@ -7053,80 +7084,69 @@
         throw error;
       }
     }
-    async function replace(version, options) {
-      const { expectedInstalledVersion, confirmDowngrade, signal } = options;
-      const service = manager();
-      const installed = await readInstalled(service);
-      if (installed.version !== expectedInstalledVersion || Object.hasOwn(options, "expectedSource") && options.expectedSource !== installed.source) {
-        throw new Error(tr("versionChanged"));
-      }
-      const direction = compareReleaseToInstalled(version, installed.version);
-      if (!isLocalDirectory(installed) && (!direction || direction < 0 && !confirmDowngrade)) {
-        throw new Error(tr("versionReview"));
-      }
-      const prepared = await releaseRequest(ROUTES.releasePackage, {
+    function post(path, body, signal) {
+      return releaseRequest(path, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ version }),
+        body: JSON.stringify(body),
         signal
       });
-      if (prepared?.version !== version || typeof prepared.spec !== "string" || !prepared.spec) {
-        throw new Error(tr("errIncompleteResponse"));
-      }
-      const current = await readInstalled(service);
-      if (current.version !== installed.version || current.source !== installed.source) throw new Error(tr("versionChanged"));
+    }
+    async function installVersion(version, options = {}) {
+      if (!isReleaseVersion(version)) throw new Error(tr("versionPackageMissing"));
+      const { expectedInstalledVersion, confirmDowngrade = false, signal } = options;
+      const service = manager();
+      const installed = await readInstalled(service);
       signal?.throwIfAborted();
-      if (isLocalDirectory(current)) return { version, application: "manual", spec: prepared.spec };
-      const requestId = newRequestId();
-      let reply;
-      try {
-        reply = await service.installBundle(prepared.spec, {
-          enabled: current.enabled,
-          expected: { name: packageName, version },
-          requestId
-        });
-      } catch {
+      if (installed.version !== expectedInstalledVersion || Object.hasOwn(options, "expectedSource") && installed.source !== options.expectedSource) {
+        throw new Error(tr("versionChanged"));
       }
-      if (!reply?.ok) {
-        const diagnostic = reply?.error?.message;
+      if (isLocalDirectory(installed)) {
+        const prepared = await post(ROUTES.releasePackage, { version }, signal);
+        if (prepared?.version !== version || typeof prepared.spec !== "string" || !prepared.spec) {
+          throw new Error(tr("errIncompleteResponse"));
+        }
+        const current = await readInstalled(service);
+        if (current.version !== installed.version || current.source !== installed.source) throw new Error(tr("versionChanged"));
+        signal?.throwIfAborted();
+        return { version, application: "manual", spec: prepared.spec };
+      }
+      const direction = compareReleaseToInstalled(version, installed.version);
+      if (!direction || direction < 0 && !confirmDowngrade) throw new Error(tr("versionReview"));
+      const requestId = newRequestId();
+      let result;
+      try {
+        result = await post(ROUTES.releaseInstall, {
+          version,
+          expectedInstalledVersion,
+          expectedSource: installed.source,
+          confirmDowngrade,
+          requestId
+        }, signal);
+      } catch (error) {
+        if (error.code && error.code !== "release_receipt_unknown" || error.status && error.status < 500) throw error;
         try {
-          reply = await service.waitForInstall(requestId);
+          const reply = await service.waitForInstall(requestId);
+          if (reply?.ok) result = reply.value;
         } catch {
         }
-        if (!reply?.ok || !reply.value) {
-          throw new Error([tr("versionReceiptUnknown"), diagnostic].filter(Boolean).join(" "));
-        }
+        if (!result) throw new Error(tr("versionReceiptUnknown"));
       }
-      const result = reply.value;
-      if (result?.application !== "applied" && result?.application !== "restart-required") {
-        const detail = result?.error?.code || result?.packageResult?.kind || result?.application;
+      if (!result?.application) throw new Error(tr("versionReceiptUnknown"));
+      if (result.application !== "applied" && result.application !== "restart-required") {
+        const detail = result?.reason || result?.error?.code || result?.packageResult?.kind || result?.application;
         throw new Error([tr("versionNativeFailure"), detail].filter(Boolean).join(" "));
       }
-      if (result.bundle !== packageName || result.version !== version) throw new Error(tr("versionReceiptUnknown"));
+      if (result.bundle !== RELEASE_PACKAGE || result.version !== version) throw new Error(tr("versionReceiptUnknown"));
       let observed;
       try {
         observed = await readInstalled(service);
       } catch {
       }
-      if (observed && observed.version !== version && !(result.application === "restart-required" && observed.version === current.version)) {
+      if (observed && observed.version !== version && !(result.application === "restart-required" && observed.version === installed.version)) {
         throw new Error(tr("versionChanged"));
       }
       return { version, application: result.application, installedSource: observed?.version === version ? observed.source : void 0 };
-    }
-    async function installVersion(version, options = {}) {
-      if (!isReleaseVersion(version)) throw new Error(tr("versionPackageMissing"));
-      if (installing) throw new Error(tr("versionBusy"));
-      installing = true;
-      try {
-        const locks = globalThis.navigator?.locks;
-        if (!locks) return await replace(version, options);
-        return await locks.request("cardbench:install-version", { ifAvailable: true }, (lock) => {
-          if (!lock) throw new Error(tr("versionBusy"));
-          return replace(version, options);
-        });
-      } finally {
-        installing = false;
-      }
     }
     return { readVersions, installVersion };
   }
