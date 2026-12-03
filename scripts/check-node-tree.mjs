@@ -109,11 +109,9 @@ for (const [i,leaf] of twinLeaves.entries()) {
 const directions = twinGraph.hidden.get('card/card').map(link => networkPath(link.a) + ' → ' + networkPath(link.b))
 assert.equal(new Set(directions).size, 2)
 
-assert.equal(openTwins.pairs.size, 1)
 const twoWay = [...openTwins.wires.values()][0]
 assert.equal(openTwins.wires.length, 1)
 assert.deepEqual([twoWay.arrowStart, twoWay.arrowEnd, twoWay.links.length], [true, true, 2])
-assert.equal(twinGraph.pairs.size, 1)
 assert.equal(twinGraph.wires.length, 0)
 assert.equal(twinGraph.hidden.get('card/card').length, 2)
 const outside = { cardId: other.id, nodeId: other.id }
@@ -121,7 +119,6 @@ const joined = project(twinCards, twinRows, [
   { id: 'out', a: ends[0], b: outside, directed: true },
   { id: 'plain', a: outside, b: ends[1], directed: false },
 ], new Set(['card/card']))
-assert.equal(joined.pairs.size, 2)
 const proxy = [...joined.wires.values()][0]
 assert.equal(joined.wires.length, 1)
 assert.deepEqual([proxy.links.length, proxy.arrowStart, proxy.arrowEnd, proxy.proxy], [2, false, true, true])

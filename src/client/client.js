@@ -1333,6 +1333,9 @@
           for (const conflict of error.data.conflicts ?? []) accept(conflict);
           void load({ background: true });
           showToast(tr(directed ? "netTypeConflictDirected" : "netTypeConflictUndirected"));
+        } else if (error.code === "stale_revision") {
+          if (!error.data?.edge) void load({ background: true });
+          showToast(tr("netChangedElsewhere"));
         } else {
           showToast(messageOf(error));
         }
@@ -3530,7 +3533,6 @@
 
   // src/client/network-model.js
   var endpointKey = ({ cardId, nodeId }) => cardId + "/" + nodeId;
-  var pairKey = (a, b) => a < b ? a + "|" + b : b + "|" + a;
   function markSameNames(siblings, labels2) {
     if (siblings.length < 2) return;
     const byTitle = /* @__PURE__ */ new Map();
@@ -3594,20 +3596,15 @@
       return { card, rows };
     });
     const links = [];
-    const pairs = /* @__PURE__ */ new Map();
     for (const edge of edges || []) {
       if (edge.deleted) continue;
       const a = nodes.get(endpointKey(edge.a)), b = nodes.get(endpointKey(edge.b));
       if (!a || !b || a.archived || b.archived) continue;
       const left = nodes.get(a.representative), right = nodes.get(b.representative);
       const directed = edge.directed === true;
-      const link = { edge, a, b, start: left, end: right, directed };
-      links.push(link);
-      const pairId = pairKey(a.key, b.key);
-      if (!pairs.has(pairId)) pairs.set(pairId, []);
-      pairs.get(pairId).push(link);
+      links.push({ edge, a, b, start: left, end: right, directed });
     }
-    return { nodes, boxes, links, pairs };
+    return { nodes, boxes, links };
   }
   function nodePath2(row) {
     const path = [];
@@ -3868,7 +3865,7 @@
       }
       const { start, end } = link;
       if (start === end || !displayed(start) || !displayed(end)) continue;
-      const key = pairKey(start.key, end.key);
+      const key = start.key < end.key ? start.key + "|" + end.key : end.key + "|" + start.key;
       if (!wires.has(key)) wires.set(key, { key, start, end, arrowStart: false, arrowEnd: false, proxy: false, links: [] });
       const wire = wires.get(key);
       wire.links.push(link);
@@ -4119,16 +4116,6 @@
         }
         if (a === b) {
           setNotice("");
-          return;
-        }
-        const pair = graph.pairs.get(pairKey(from, to));
-        if (pair?.some((link) => link.directed !== directed)) {
-          setNotice(tr(directed ? "netTypeConflictDirected" : "netTypeConflictUndirected"));
-          return;
-        }
-        if (pair?.some((link) => !directed || link.a === a)) {
-          setNotice("");
-          controller.showToast(tr("netExists") + " · " + a.title + (directed ? " → " : " — ") + b.title);
           return;
         }
         void write("addEdge", a, b, void 0, directed);
@@ -6730,6 +6717,7 @@
       netHint: "先点起点，再点终点，也可从起点拖到终点。右键连线可解除。",
       netEmpty: "还没有关联",
       netExists: "这条关联已存在。",
+      netChangedElsewhere: "关联已在其他窗口更改。请核对当前连线，再选择端点。",
       netAdded: "已关联",
       netRemoved: "已解除关联",
       netRemove: "解除关联",
@@ -7068,6 +7056,7 @@
       netHint: "Choose the source, then the target, or drag between them. Right-click a line to disconnect it.",
       netEmpty: "No connections yet",
       netExists: "This connection already exists.",
+      netChangedElsewhere: "This connection changed in another window. Check the current links before choosing the endpoints again.",
       netAdded: "Connected",
       netRemoved: "Connection removed",
       netRemove: "Disconnect",

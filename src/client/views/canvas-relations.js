@@ -1,4 +1,4 @@
-import { endpointKey, nodePath, pairKey } from '../network-model.js'
+import { endpointKey, nodePath } from '../network-model.js'
 
 /** Edits use actual endpoints and revisions even when a visible path represents several links. */
 export function createCanvasRelations({ React, tr, controller }) {
@@ -53,15 +53,6 @@ export function createCanvasRelations({ React, tr, controller }) {
       select(from)
       if (unavailable(a) || unavailable(b)) { setNotice(tr('networkWriteBlocked')); return }
       if (a === b) { setNotice(''); return }
-      const pair = graph.pairs.get(pairKey(from, to))
-      if (pair?.some(link => link.directed !== directed)) {
-        setNotice(tr(directed ? 'netTypeConflictDirected' : 'netTypeConflictUndirected')); return
-      }
-      if (pair?.some(link => !directed || link.a === a)) {
-        setNotice('')
-        controller.showToast(tr('netExists') + ' · ' + a.title + (directed ? ' → ' : ' — ') + b.title)
-        return
-      }
       void write('addEdge', a, b, undefined, directed)
     }
     function start(row) {

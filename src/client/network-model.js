@@ -4,7 +4,6 @@ import { isArchivedNode } from './board-tree.js'
 // Storage IDs permit letters, digits, underscores and hyphens. A slash is an
 // unambiguous separator, including when a root and its card have the same ID.
 export const endpointKey = ({ cardId, nodeId }) => cardId + '/' + nodeId
-export const pairKey = (a, b) => a < b ? a + '|' + b : b + '|' + a
 
 // Resolve sibling names once. Descendants inherit the distinguished segment when
 // their path is requested, even if that ancestor is folded or archived.
@@ -68,20 +67,15 @@ export function buildNetwork(cards, edges, folded, getTree) {
     return { card, rows }
   })
   const links = []
-  const pairs = new Map()
   for (const edge of edges || []) {
     if (edge.deleted) continue
     const a = nodes.get(endpointKey(edge.a)), b = nodes.get(endpointKey(edge.b))
     if (!a || !b || a.archived || b.archived) continue
     const left = nodes.get(a.representative), right = nodes.get(b.representative)
     const directed = edge.directed === true
-    const link = { edge, a, b, start: left, end: right, directed }
-    links.push(link)
-    const pairId = pairKey(a.key, b.key)
-    if (!pairs.has(pairId)) pairs.set(pairId, [])
-    pairs.get(pairId).push(link)
+    links.push({ edge, a, b, start: left, end: right, directed })
   }
-  return { nodes, boxes, links, pairs }
+  return { nodes, boxes, links }
 }
 
 export function nodePath(row) {

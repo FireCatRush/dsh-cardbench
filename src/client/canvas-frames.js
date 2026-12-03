@@ -1,4 +1,4 @@
-import { buildNetwork, endpointKey, pairKey } from './network-model.js'
+import { buildNetwork, endpointKey } from './network-model.js'
 import { wireRoute } from './network-routing.js'
 
 export const frameWidth = 244
@@ -75,7 +75,7 @@ export function canvasConnections(model, visibleIds, selectedKey = null, showAll
     }
     const { start, end } = link
     if (start === end || !displayed(start) || !displayed(end)) continue
-    const key = pairKey(start.key, end.key)
+    const key = start.key < end.key ? start.key + '|' + end.key : end.key + '|' + start.key
     if (!wires.has(key)) wires.set(key, { key, start, end, arrowStart: false, arrowEnd: false, proxy: false, links: [] })
     const wire = wires.get(key)
     wire.links.push(link)

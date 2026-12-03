@@ -503,6 +503,9 @@ export function createBoardController(React, tr, clientServices) {
         // The opposing writer may also have removed a previously visible direction.
         void load({ background: true })
         showToast(tr(directed ? 'netTypeConflictDirected' : 'netTypeConflictUndirected'))
+      } else if (error.code === 'stale_revision') {
+        if (!error.data?.edge) void load({ background: true })
+        showToast(tr('netChangedElsewhere'))
       } else {
         showToast(messageOf(error))
       }

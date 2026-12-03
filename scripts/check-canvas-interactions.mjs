@@ -204,8 +204,32 @@ export async function checkCanvasInteractions(page, board, edge, writes) {
   await port('c0/field').press('Enter')
   const within = wire('c0/review','c0/field')
   await drawn(within)
-  const forward = activeEdges().find(row => row.a.nodeId === 'review' && row.b.nodeId === 'field')
+  let forward = activeEdges().find(row => row.a.nodeId === 'review' && row.b.nodeId === 'field')
   assert(forward?.directed)
+  // A peer removes the edge after this window's last snapshot. Only the Host
+  // can confirm whether a repeat gesture is a duplicate or has a stale base.
+  const snapshot = board.snapshot()
+  const freeze = route => route.fulfill({json:snapshot})
+  await page.route('**/api/cardbench/cards', freeze)
+  try {
+    const { edge: tombstone } = await board.removeEdge({ ...forward, ifRev:forward.rev })
+    await port('c0/review').click()
+    const [conflict] = await Promise.all([
+      page.waitForResponse(r => r.url().endsWith(ROUTES.dispatch) && r.request().postDataJSON().verb === 'addEdge', {timeout:3000}),
+      port('c0/field').click(),
+    ])
+    assert.equal(conflict.status(),409)
+    assert.deepEqual((await conflict.json()).edge,tombstone)
+    await within.waitFor({state:'detached'})
+    await port('c0/review').click()
+    const retried = await writeFrom(page,'addEdge',() => port('c0/field').click())
+    assert(retried.changed && retried.edge.rev > tombstone.rev)
+    forward = retried.edge
+  } finally { await page.unroute('**/api/cardbench/cards', freeze) }
+  await drawn(within)
+  await port('c0/review').click()
+  const duplicate = await writeFrom(page,'addEdge',() => port('c0/field').click())
+  assert(!duplicate.changed && duplicate.edge.rev === forward.rev)
   await port('c0/field').click()
   const {edge:reverse} = await writeFrom(page,'addEdge',() => port('c0/review').click())
   const shared = within.and(page.locator('[marker-start][marker-end]'))
