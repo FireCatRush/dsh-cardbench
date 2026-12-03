@@ -899,12 +899,12 @@
   }
   var validId = (id) => typeof id === "string" && /^[a-zA-Z0-9_-]+$/.test(id);
   var validEdgeId = (id) => typeof id === "string" && /^[a-f0-9]{64}$/.test(id);
-  var endpoint = (value) => validId(value?.cardId) && validId(value.nodeId);
+  var endpoint = (value) => validId(value?.cardId) && validId(value.nodeId) && Object.keys(value).length === 2;
   var coordinate = (value) => Number.isFinite(value) && Math.abs(value) <= Number.MAX_SAFE_INTEGER;
   function validRow(table, row) {
     if (!Number.isSafeInteger(row?.rev) || row.rev < 1) return false;
-    if (table === "positions") return validId(row.id) && coordinate(row.x) && coordinate(row.y) && Number.isSafeInteger(row.z) && row.z >= 0;
-    return validEdgeId(row.id) && endpoint(row.a) && endpoint(row.b) && typeof row.deleted === "boolean" && typeof row.directed === "boolean" && (row.a.cardId !== row.b.cardId || row.a.nodeId !== row.b.nodeId);
+    if (table === "positions") return Object.keys(row).length === 5 && validId(row.id) && coordinate(row.x) && coordinate(row.y) && Number.isSafeInteger(row.z) && row.z >= 0;
+    return Object.keys(row).length === 6 && validEdgeId(row.id) && endpoint(row.a) && endpoint(row.b) && typeof row.deleted === "boolean" && typeof row.directed === "boolean" && (row.a.cardId !== row.b.cardId || row.a.nodeId !== row.b.nodeId);
   }
   function applyBoardOps(base, ops) {
     if (!Array.isArray(ops) || !ops.length) return null;

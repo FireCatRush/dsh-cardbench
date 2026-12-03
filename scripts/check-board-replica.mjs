@@ -90,6 +90,7 @@ try {
     delta('wrong','next',[{table:'positions',put:pos(2,50)}]),
     delta('otherEpoch','next',[{table:'positions',put:pos(2,50)},{table:'cards',remove:a.id}]),
     delta('otherEpoch','next',[{table:'positions',put:{...pos(2,50),x:'50'}}]),
+    delta('otherEpoch','next',[{table:'positions',put:{...pos(2,50),internal:'unexpected'}}]),
     idle('wrong'),
   ]) {
     const read = poll()
