@@ -1,6 +1,6 @@
 # 数据接入与 HTTP 接口
 
-本文适用于 **Cardbench 0.0.2**。脚本可以通过已获 DSH 授权的 HTTP 连接读写白板，Host 插件和 Agent 可调用数据块服务。接入已有系统时，用稳定的块 ID 标识外部记录，用卡片修订号处理并发更新。
+本文适用于 **Cardbench 0.0.2 和 0.0.3**。脚本可以通过已获 DSH 授权的 HTTP 连接读写白板，Host 插件和 Agent 可调用数据块服务。接入已有系统时，用稳定的块 ID 标识外部记录，用卡片修订号处理并发更新。
 
 ## 向卡片写入构建进度
 
@@ -88,7 +88,7 @@ ctx.effect(() =>
 | `groups` | `{ id, name, rev, deleted }`。默认组尚未改名时 `name` 为 `null`，按 `id` 展示本地化名称。 |
 | `positions` | `{ id, x, y, z, rev }`。`id` 是卡 ID，`z` 表示叠放次序。 |
 | `edges` | `{ id, a, b, directed, deleted, rev }`。两端都是 `{ cardId, nodeId }`。`directed: true` 表示从 `a` 指向 `b`，`false` 表示无向。 |
-| `edgeTypes` | 0.0.2 返回 `["directed", "undirected"]`。写关联前检查 Host 声明的类型。缺少该字段时应以只读方式展示关联，较早的 Host 可能忽略请求中的 `directed`。 |
+| `edgeTypes` | 返回 `["directed", "undirected"]`。写关联前检查 Host 声明的类型。缺少该字段时应以只读方式展示关联，较早的 Host 可能忽略请求中的 `directed`。 |
 | `deletions`、`archiveOperations` | 前者列出已确认、尚未完成的永久删除计划。后者列出当前 Host 已接纳的归档或恢复请求。 |
 
 ### 卡片、节点与讨论
