@@ -28,7 +28,7 @@ window.__ModuleLoader__ = {load({factory}) {
   const bundle = {name:'dsh-cardbench', version:'0.0.4', installed:true, enabled:true, availability:'profile', source:'file:/fixture/board.tgz'}
   window.versionFixture = { bundle, installs: [] }
   const pluginManager = {
-    listBundles: async () => ({ok:true, value:[bundle]}),
+    listBundles: async () => ({ok:true, value:[{...bundle}]}),
     installBundle: async (spec, {expected}) => {
       window.versionFixture.installs.push(expected.version)
       bundle.version = expected.version
@@ -185,12 +185,14 @@ try {
   await button(dialog,'准备正式包 0.0.5').tap()
   await pathField.waitFor()
   await button(dialog,'刷新版本').tap()
-  await button(dialog,'准备正式包 0.0.5').waitFor()
+  // Refresh shows the previous action disabled until the new catalog is ready.
+  const prepareLatest = button(dialog,'准备正式包 0.0.5')
+  await prepareLatest.and(dialog.locator('button:enabled')).waitFor()
   assert.equal(await pathField.count(), 0, 'Refreshing the catalog clears the previous package handoff')
   // Another window changed the origin of the same installed version since the latest read.
   await mobile.evaluate(() => { window.versionFixture.bundle.source = 'file:/fixture/updated.tgz' })
-  await button(dialog,'准备正式包 0.0.5').tap()
-  await dialog.getByRole('alert').waitFor()
+  await prepareLatest.tap()
+  await dialog.getByRole('alert').filter({hasText:'安装来源或版本已经改变'}).waitFor()
   assert.deepEqual(prepared, ['0.0.3','0.0.1','0.0.5'])
   assert.deepEqual(await mobile.evaluate(() => window.versionFixture.installs), ['0.0.3'], 'Preparing a development package must never call native installation')
   assert.deepEqual(errors, [])
