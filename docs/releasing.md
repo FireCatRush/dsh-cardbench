@@ -4,7 +4,11 @@
 
 ## 1. 准备版本和升级说明
 
+候选分支保存准备交付的改动。推送后可通过拉取请求（PR）对照它与主线 `main` 的差异，运行自动检查并请人评审。评审通过后合入主线，正式标签标记最终用于打包的提交。
+
 在主题分支同步 `package.json`、`package-lock.json`、README 和 CHANGELOG。README 中的安装包名、下载地址、图片与仓库文档链接都要指向新标签。历史版本的变更日志保留原标签。用候选包在独立的 `DSH_HOME` 和测试 profile 中从上一正式版升级，检查已有数据和本次改动的操作，再将变更提交 PR，按仓库评审流程合入 `main`。[代码评审指南](code-review.md)
+
+试装时用 `npm run pack:beta` 从已提交的源码生成快照。评审记录里标明实际安装的文件名、SHA-256 和 DSH 版本。新标签建立前，可从包内 README 逐项核对下载文件名，并在待发布提交中确认每个文档、截图的路径和大小写。[0.0.4 候选验收](acceptance-0.0.4.md)
 
 ## 2. 从合入提交制作安装包
 
@@ -62,3 +66,5 @@ if ((Get-FileHash $copy).Hash -ne (Get-FileHash "dist/$asset").Hash) {
   throw "公开附件与本地发布包的 SHA-256 不一致"
 }
 ```
+
+在使用 0.0.4 或更高版本的测试 profile 中打开白板的「版本 → 刷新版本」，确认正式版可选择安装。面板从 GitHub 的正式 Release 读取目录，只接受已上传、大小大于零且带有 SHA-256 摘要的同名附件。若版本可见但安装按钮不可用，先核对 Release 类型、附件名称和 GitHub 返回的摘要。[版本目录实现](../src/host/release-sources.js)

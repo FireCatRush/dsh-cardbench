@@ -1,6 +1,6 @@
 # Cardbench 架构地图
 
-Cardbench 在 DSH 中提供白板。客户端绘制卡片、大纲和关系图，Host 保存白板数据并协调写入，DSH 管理工作区、原生会话及消息历史。[外部数据接入指南](integrations.md) · [节点操作的资源模型与 UML](resource-operations.md)
+Cardbench 在 DSH 中提供白板。客户端绘制卡片、大纲和带关联线的画布，Host 保存白板数据并协调写入，DSH 管理工作区、原生会话及消息历史。[外部数据接入指南](integrations.md) · [节点操作的资源模型与 UML](resource-operations.md)
 
 ## 模块与入口
 
@@ -32,7 +32,7 @@ flowchart LR
 | [客户端装配](../src/client/entry.js) · [页面](../src/client/views/page.js) | DSH 提供 React、侧栏和主面板。客户端组装视图、控制器与数据块渲染器。安装包的客户端入口由 `entry.js` 构建。 |
 | [控制器](../src/client/controller.js) · [传输层](../src/client/transport.js) | 视图通过控制器提交操作。控制器维护面板状态，通过 HTTP 读取白板、提交写入和启动讨论。 |
 | [Host 装配](../src/host/index.js) · [board](../src/host/board.js) · [Agent 工具](../src/host/agent.js) | Cordis 打开一次存储域。HTTP 路由、可选的 Agent 工具和插件服务共用同一 board 实例及其写入队列。 |
-| [HTTP 路由](../src/host/routes.js) · [共享协议](../src/shared/protocol.js) | `cards` 读取完整快照，`latest-turn` 按卡和节点读取最近一轮问答，`dispatch` 处理白板操作，`discuss` 编排讨论。 |
+| [HTTP 路由](../src/host/routes.js) · [共享协议](../src/shared/protocol.js) | `cards` 默认返回完整快照，也支持按游标读取位置与关联的变更。`latest-turn` 按卡和节点读取最近一轮问答，`dispatch` 处理白板操作，`discuss` 编排讨论。 |
 | [Host 数据块服务](../src/host/blocks.js) · [客户端渲染器](../src/client/content.js) | 其他插件可通过 `cardbenchBlocks` 插入或替换数据块，通过 `cardbenchRenderers` 按类型和版本注册视图。没有匹配的渲染器时，详情展示原始数据。 |
 | [正式发布来源](../src/host/release-sources.js) · [安装包缓存](../src/host/releases.js) · [版本操作](../src/client/version-actions.js) | Host 分页读正式发布记录，按所选标签复核附件。DSH 配置的镜像可提供同一项目和版本的字节。Host 按官方摘要验证后把包原子写入 `DSH_HOME/cardbench/releases`，同一版本的并发准备共享下载。客户端通过当前连接的原生 `pluginManager` 读取已装版本和提交安装，并区分已应用、需重启和未取得回执。 |
 
@@ -47,7 +47,7 @@ flowchart LR
 | `cards` | 根节点标题、正文、分组、数据块、项目路径、整卡归档状态及开聊进度。 |
 | `threads` | 卡内节点的标题、父节点、可选的原生会话绑定，以及节点的归档状态和归属。卡根也可以有一条同 ID 记录。 |
 | `groups` | 分组名称、稳定 ID、修订号和删除标记。卡片以 `groupId` 引用分组，改名可立即反映在活动卡和归档卡上。未设置该字段的卡按 `kind` 解析，显式置空或引用已删除分组的卡显示为未分组。 |
-| `positions` · `edges` | 分别保存自由画布上卡片的位置与层叠顺序，以及关系图的有向边和无向边。位置和边各自维护修订号，解除的边保留删除标记。 |
+| `positions` · `edges` | 画布用前者保存根卡的位置与层叠顺序，用后者保存节点之间的有向或无向关联。位置和边各自维护修订号，解除的边保留删除标记。 |
 | `deletions` · `retired` | 前者保存已确认且尚未完成的永久删除计划，后者保存身份及操作收据的摘要，供重复请求核对。 |
 
 首次开聊时，Host 创建或复用项目目录并向 DSH 登记工作区。默认目录为 `$DSH_HOME/cardbench/projects/<卡片ID>/`，同卡各分支共享项目文件。原生会话历史由 DSH 保存在 `$DSH_HOME/sessions/`，节点的最近一轮问答按需从原生事件读取。[工作区登记](../src/host/discussions.js) · [问答读取](../src/host/turn-history.js)
@@ -108,9 +108,11 @@ sequenceDiagram
 
 ### 并发写入
 
-Host 按所属卡串行处理修改节点、讨论和归档等操作。跨卡连线按固定次序取得两张卡的锁。更新正文使用 `card.rev`，移动卡片使用 `position.rev`。客户端另行登记当前动作占用的资源，用户等待一张卡的回执时仍可操作其他卡。可见面板发起带 ETag 的有限等待。存储变更或归档活动变化会唤醒等待者，各窗口独立合并同一宿主的新快照。隐藏或卸载时取消监听，恢复后重新核对。旧 Host 使用定时读取。[Host 队列](../src/host/board.js) · [面板资源](../src/client/operations.js) · [白板刷新](../src/client/board-refresh.js)
+Host 按所属卡串行处理修改节点、讨论和归档等操作。跨卡连线按固定次序取得两张卡的锁。更新正文使用 `card.rev`，移动卡片使用 `position.rev`。客户端另行登记当前动作占用的资源，用户等待一张卡的回执时仍可操作其他卡。[Host 队列](../src/host/board.js) · [面板资源](../src/client/operations.js)
 
-Host 监听持久化完成的存储事件。每个实例最多保留 256 次变更、64 KiB 编码操作，允许投影的位置和关联按公开字段写入历史。其他表变动和无法识别的事件构成完整快照边界。读游标同时标识实例、存储变更和归档活动。客户端在副本模块中协调完整读取、增量读取和在途写回执。网络等待可取消，窗口重新可见时做完整核对。所有持久化和冲突裁决仍由原有 Host 服务负责。[变更历史](../src/host/board-history.js) · [客户端副本](../src/client/board-replica.js) · [读取协议](integrations.md)
+Host 监听持久化完成的存储事件。每个实例最多保留 256 次变更，编码后合计不超过 64 KiB。位置和关联按公开字段写入历史。其他表变动、无法识别的事件或过期游标会触发完整快照。读游标同时标识实例、存储变更和归档活动。[变更历史](../src/host/board-history.js) · [读取协议](integrations.md)
+
+可见窗口使用游标等待读取，由副本模块协调完整快照、增量及在途写回执。旧 Host 可沿用整板读取，未声明等待能力时客户端定时轮询。隐藏或卸载面板会取消等待，窗口恢复可见或网络重连时会主动读回完整快照。[白板刷新](../src/client/board-refresh.js) · [客户端副本](../src/client/board-replica.js)
 
 
 ### 归档与恢复
