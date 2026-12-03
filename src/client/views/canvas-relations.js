@@ -1,0 +1,103 @@
+import { endpointKey, nodePath } from '../network-model.js'
+
+/** Edits use actual endpoints and revisions even when a visible path represents several links. */
+export function createCanvasRelations({ React, tr, controller }) {
+  const h = React.createElement
+  const button = (text, click, props) => h('button', { type: 'button', className: 'cb-btn', onClick: click, ...props }, text)
+
+  function useRelations(graph, edges, visibleIds) {
+    const supports = controller.useStore(s => s.supportsEdgeTypes)
+    controller.useStore(s => s.operations)
+    controller.useStore(s => s.archiveOperations)
+    controller.useStore(s => s.deletions)
+    const [picked, select] = React.useState(null)
+    const [all, setAll] = React.useState(false)
+    const [directed, setDirected] = React.useState(true)
+    const [source, setSource] = React.useState(null)
+    const [list, setList] = React.useState(null)
+    const [notice, setNotice] = React.useState('')
+    const [undo, setUndo] = React.useState(null)
+    const live = React.useRef(false)
+    React.useEffect(() => { live.current = true; return () => { live.current = false } }, [])
+    const unavailable = row => !supports || !row?.writable || !controller.mayWriteCard(row.endpoint.cardId, 'addEdge')
+    const pending = graph?.nodes.get(source)
+    const undoA = undo && graph?.nodes.get(endpointKey(undo.a)), undoB = undo && graph?.nodes.get(endpointKey(undo.b))
+    const canUndo = undo && !unavailable(undoA) && !unavailable(undoB) &&
+      edges.some(edge => edge.id === undo.id && edge.deleted && edge.rev === undo.rev) &&
+      !graph.links.some(link => link.directed !== (undo.directed === true) &&
+        (link.a === undoA && link.b === undoB || link.a === undoB && link.b === undoA))
+    // A position write briefly locks the card. It does not change the chosen endpoint.
+    const blocked = Boolean(source && (!supports || !pending?.writable || !visibleIds.has(pending.endpoint.cardId)))
+    React.useEffect(() => {
+      if (blocked) { setSource(null); setNotice(tr('networkWriteBlocked')) }
+    }, [blocked])
+
+    async function write(verb, a, b, revision, type) {
+      setSource(null)
+      if (unavailable(a) || unavailable(b)) { setNotice(tr('networkWriteBlocked')); return }
+      try {
+        const receipt = await controller.changeEdge(verb, a.endpoint, b.endpoint, revision, type)
+        if (!live.current || !receipt) return
+        const removed = verb === 'removeEdge'
+        setNotice(tr(removed ? (receipt.changed ? 'netRemoved' : 'netAlreadyRemoved') : (receipt.changed ? 'netAdded' : 'netExists')))
+        if (receipt.changed) setUndo(removed ? receipt.edge : null)
+      } catch (error) { if (live.current) setNotice(error?.message || tr('errGeneric')) }
+    }
+    function connect(from, to) {
+      const a = graph?.nodes.get(from), b = graph?.nodes.get(to)
+      setSource(null)
+      select(from)
+      if (unavailable(a) || unavailable(b)) { setNotice(tr('networkWriteBlocked')); return }
+      if (a === b) { setNotice(tr('netChooseDifferent')); return }
+      const pair = graph.pairs.get(from < to ? from + '|' + to : to + '|' + from)
+      if (pair?.links.some(link => link.directed !== directed)) {
+        setNotice(tr(directed ? 'netTypeConflictDirected' : 'netTypeConflictUndirected')); return
+      }
+      if (pair?.links.some(link => !directed || link.a === a)) { setNotice(tr('netExists')); return }
+      void write('addEdge', a, b, undefined, directed)
+    }
+    function start(row) {
+      if (source) { connect(source, row.key); return }
+      if (unavailable(row)) { setNotice(tr('networkWriteBlocked')); return }
+      select(row.key); setSource(row.key); setNotice(''); setList(null)
+    }
+    function pick(key) { select(key); setSource(null); setNotice('') }
+    function show(links) {
+      setSource(null); setNotice('')
+      setList(links ? links.map(link => link.edge.id) : 'all')
+    }
+    function restore(view) {
+      setAll(Boolean(view.all)); setDirected(view.directed !== false)
+      setList(view.list ?? null); setSource(null); setNotice('')
+    }
+    return { picked, pick, all, setAll, directed, setDirected, source, pending, start, connect, supports, unavailable,
+      cancel: () => { setSource(null); setNotice('') }, list, show, close: () => setList(null), notice, canUndo,
+      remove: link => write('removeEdge', link.a, link.b, link.edge.rev, link.directed),
+      undo: () => write('addEdge', undoA, undoB, undo.rev, undo.directed === true), restore }
+  }
+
+  function RelationList({ graph, editing, locate, dismiss }) {
+    const ref = React.useRef(null)
+    React.useLayoutEffect(() => { ref.current.querySelector('button')?.focus({ preventScroll: true }) }, [])
+    const ids = editing.list === 'all' ? null : new Set(editing.list)
+    const links = ids ? graph.links.filter(link => ids.has(link.edge.id)) : graph.links
+    return h('section', { className: 'cb-canvas-proxies', ref, role: 'dialog', 'aria-label': tr('netLinks'),
+      'data-native-wheel': '', onKeyDown(e) {
+        if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); dismiss() }
+      } }, h('header', null, h('strong', null, tr('netLinks') + ' · ' + links.length),
+        button('×', dismiss, { className: 'cb-icon-btn', 'aria-label': tr('close') })),
+      !links.length && h('p', null, tr('netEmpty')),
+      links.map(link => {
+        const { edge, a, b, directed } = link
+        const from = nodePath(a), to = nodePath(b)
+        const description = from + (directed ? ' → ' : ' — ') + to
+        return h('div', { key: edge.id, className: 'cb-canvas-pair', 'data-edge': edge.id, role: 'group', 'aria-label': description },
+          button(from, () => locate(a), { 'data-canvas-locate': a.key }),
+          h('span', { 'aria-hidden': true }, directed ? '→' : '—'),
+          button(to, () => locate(b), { 'data-canvas-locate': b.key }),
+          button(tr('netRemove'), () => editing.remove(link), { 'data-canvas-remove': edge.id,
+            'aria-label': tr('netRemove') + ' · ' + description, disabled: editing.unavailable(a) || editing.unavailable(b) }))
+      }))
+  }
+  return { useRelations, RelationList }
+}

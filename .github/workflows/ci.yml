@@ -19,6 +19,10 @@ jobs:
       - run: npm run build
       - run: git diff --exit-code -- src/client/client.js
       - run: npm run check
+      - name: Exercise the built board in Chrome
+        run: |
+          npm install --prefix dist/ui-qa --no-save --package-lock=false playwright-core@1.56.1 react@18.3.1 react-dom@18.3.1
+          npm run check:ui
       - name: Check Host, Client and shared import boundaries
         run: npm run architecture -- --check
       - name: Load the packed plugin without development dependencies

@@ -11,7 +11,7 @@ import { buildNodeTree } from '../shared/node-tree.js'
 import { reconcileRead } from './board-read.js'
 
 const boardTables = ['cards', 'threads', 'groups', 'positions', 'edges', 'deletions']
-const closedDetail = { openCardId: null, detailTab: 'overview', outlineTarget: null, networkReturn: null, drawerEdit: null, drawerError: null }
+const closedDetail = { openCardId: null, detailTab: 'overview', outlineTarget: null, canvasReturn: null, drawerEdit: null, drawerError: null }
 
 /** Own the panel state and transport for one loaded DSH client. */
 export function createBoardController(React, tr, clientServices) {
@@ -24,19 +24,17 @@ export function createBoardController(React, tr, clientServices) {
   function readView() {
     try {
       const view = window.localStorage.getItem(viewKey)
+      if (view === 'network') return 'canvas'
       return view === 'split' || view === 'canvas' ? view : 'grid'
     } catch {
       return 'grid'
     }
   }
 
-  let cardView = readView()
   function changeView(view) {
     if (view === state.view) return
-    if (view === 'network') { openNetwork(); return }
     if (!['grid', 'split', 'canvas'].includes(view)) return
-    cardView = view
-    navigate({ view, networkTarget: null, ...(view !== 'split' ? closedDetail : { networkReturn: null }) })
+    navigate({ view, canvasTarget: null, ...(view !== 'split' ? closedDetail : { canvasReturn: null }) })
     try {
       window.localStorage.setItem(viewKey, view)
     } catch {
@@ -51,6 +49,8 @@ export function createBoardController(React, tr, clientServices) {
   try {
     navigation = JSON.parse(window.sessionStorage.getItem(navigationKey))
   } catch { /* Some DSH clients disable browser storage. */ }
+  const wasNetwork = navigation?.view === 'network' || navigation?.section === 'tree'
+  const savedView = ['grid', 'split', 'canvas'].includes(navigation?.view) ? navigation.view : readView()
   let state = {
     phase: 'idle',
     cards: [],
@@ -64,10 +64,11 @@ export function createBoardController(React, tr, clientServices) {
     kinds: KIND_ORDER.slice(),
     groups: DEFAULT_GROUPS,
     groupFilter: ALL_GROUPS,
-    boardStatus: navigation?.boardStatus === 'archived' ? 'archived' : 'active',
-    networkTarget: null,
+    boardStatus: !wasNetwork && navigation?.boardStatus === 'archived' ? 'archived' : 'active',
+    canvasTarget: null,
+    revealedCardId: null,
     outlineVisit: 0,
-    view: navigation?.view === 'network' || navigation?.section === 'tree' ? 'network' : cardView,
+    view: wasNetwork ? 'canvas' : savedView,
     noteErrors: {},
     query: '',
     composer: '',
@@ -103,7 +104,10 @@ export function createBoardController(React, tr, clientServices) {
     if (patch.composer === '' && state.composer !== '') composerAttempt = undefined
     // An ETag describes the Host snapshot, not a locally amended set of rows.
     if (boardETag && boardTables.some(key => Object.hasOwn(patch, key) && patch[key] !== state[key])) boardETag = undefined
-    state = { ...state, ...patch }
+    // A reveal is a temporary exception to this particular canvas filter.
+    const scopeChanged = state.revealedCardId && ['query', 'groupFilter', 'view', 'boardStatus']
+      .some(key => Object.hasOwn(patch, key) && patch[key] !== state[key])
+    state = { ...state, ...(scopeChanged ? { revealedCardId: null, canvasTarget: null } : {}), ...patch }
     for (const listener of [...listeners]) listener()
   }
 
@@ -197,7 +201,7 @@ export function createBoardController(React, tr, clientServices) {
   }
 
   function isCurrentDetail(version, cardId) {
-    return version === navigationVersion && state.view !== 'network' && state.openCardId === cardId
+    return version === navigationVersion && state.openCardId === cardId
   }
 
   function navigate(patch) {
@@ -209,15 +213,19 @@ export function createBoardController(React, tr, clientServices) {
     } catch { /* Navigation remains available in memory. */ }
   }
 
-  function openNetwork(cardId = null, nodeId = cardId) {
-    const previous = state.networkReturn
-    const target = cardId ? { cardId, nodeId } : null
-    navigate({ view: 'network', networkTarget: previous && previous.cardId === cardId && previous.nodeId === nodeId ? previous : target,
-      openCardId: state.view === 'split' ? state.openCardId : null, drawerEdit: null, outlineTarget: null, networkReturn: null })
+  function openCanvas(cardId = null, nodeId = cardId) {
+    const previous = state.canvasReturn
+    let target = cardId ? { cardId, nodeId } : null
+    if (previous && previous.cardId === cardId && previous.nodeId === nodeId) {
+      // The canvas stays mounted beneath its drawer. A plain card opens in place without a camera snapshot.
+      target = previous.canvasView ? previous : null
+    }
+    navigate({ ...closedDetail, view: 'canvas', boardStatus: 'active', revealedCardId: cardId,
+      canvasTarget: target })
   }
 
   function changeBoardStatus(boardStatus) {
-    navigate({ view: cardView, boardStatus, query: '', networkTarget: null, ...closedDetail })
+    navigate({ boardStatus, query: '', canvasTarget: null, ...closedDetail })
   }
 
   let toastTimer = null
@@ -589,14 +597,13 @@ export function createBoardController(React, tr, clientServices) {
     return sessionsByCard.get(cardId) ?? emptyThreads
   }
 
-  function openCard(cardId, outlineTarget = null, clearQuery = false, networkView = null) {
+  function openCard(cardId, outlineTarget = null, canvasView = null) {
     const card = findCard(cardId)
     if (!card) return
     navigate({
-      view: cardView, boardStatus: card.status, networkTarget: null,
-      networkReturn: state.view === 'network' && outlineTarget ? { cardId, nodeId: outlineTarget.nodeId, networkView } : null,
-      ...(clearQuery ? { query: '' } : {}),
-      ...(outlineTarget && state.groupFilter !== ALL_GROUPS && state.groupFilter !== cardGroupId(card, state.groups)
+      boardStatus: card.status, canvasTarget: null,
+      canvasReturn: state.view === 'canvas' ? { cardId, nodeId: outlineTarget?.nodeId ?? cardId, canvasView } : null,
+      ...(outlineTarget && state.view !== 'canvas' && state.groupFilter !== ALL_GROUPS && state.groupFilter !== cardGroupId(card, state.groups)
         ? groupFilterState(ALL_GROUPS) : {}),
       openCardId: cardId,
       outlineTarget,
@@ -1036,7 +1043,7 @@ export function createBoardController(React, tr, clientServices) {
   }
   return {
     getSnapshot, useStore, set, load, getNodesFor, getThreadsFor, getBoardTree, findCard, readLatestTurn,
-    changeView, changeBoardStatus, openNetwork, leavePage, openCard, closeDrawer, changeDetailTab,
+    changeView, changeBoardStatus, openCanvas, leavePage, openCard, closeDrawer, changeDetailTab,
     openSession, openProject, followSessionArchives, isSessionArchived, filterGroup,
     elements, KIND_ORDER, splitNote, focusComposer, beginDrawerEdit, changeDrawerEdit, cancelDrawerEdit,
     startFork, cancelFork, startRename, cancelRename, planNodeDeletion,

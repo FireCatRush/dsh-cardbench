@@ -18,7 +18,7 @@ export function zoomAt(camera, point, factor, minScale) {
 
 export function paintCamera(world, label, camera) {
   world.style.transform = 'translate(' + camera.x + 'px,' + camera.y + 'px) scale(' + camera.scale + ')'
-  label.textContent = Math.round(camera.scale * 100) + '%'
+  if (label) label.textContent = Math.round(camera.scale * 100) + '%'
 }
 
 function ownsScroll(target, viewport) {

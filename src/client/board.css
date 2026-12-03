@@ -61,6 +61,20 @@
 .cb-tool-btn { min-width: 36px; padding-inline: 10px; }
 .cb-refresh { padding: 0; }
 .cb-tool-btn:disabled { opacity: .55; cursor: progress; }
+.cb-canvas-filter {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  padding-block: 4px;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+}
+.cb-canvas-filter .cb-link { min-height: 32px; }
+@media (pointer: coarse) {
+  .cb-canvas-filter .cb-link { min-height: 44px; }
+}
+
 .cb-head {
   display: flex;
   flex: none;

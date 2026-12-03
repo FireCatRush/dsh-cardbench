@@ -5,8 +5,6 @@ import { isArchivedNode } from './board-tree.js'
 // Storage IDs permit letters, digits, underscores and hyphens. A slash is an
 // unambiguous separator, including when a root and its card have the same ID.
 export const endpointKey = ({ cardId, nodeId }) => cardId + '/' + nodeId
-export const rowHeight = 44
-export const headerHeight = 48
 
 // Resolve sibling names once. Descendants inherit the distinguished segment when
 // their path is requested, even if that ancestor is folded or archived.
@@ -119,34 +117,6 @@ export function nodePath(row) {
   const path = []
   for (let ancestor = row; ancestor; ancestor = ancestor.parent) path.push(ancestor.title)
   return path.reverse().join(' › ')
-}
-
-// Per-client layout, independent of card revisions, session IDs and board order.
-export function layoutNetwork(boxes, width, positions) {
-  const narrow = width < 600
-  const gutter = narrow ? 56 : 44
-  const boxWidth = Math.min(238, Math.max(120, narrow ? width - gutter - 26 : width * .36))
-  const range = Math.max(0, width - 2 * gutter - boxWidth)
-  const bottoms = [22, narrow ? 22 : 56]
-  const result = new Map()
-  for (const [i, { card, rows }] of boxes.entries()) {
-    const col = narrow ? 0 : i % 2
-    const initial = { x: gutter + (col ? range : 0), y: bottoms[col] }
-    const saved = positions.get((narrow ? 'n/' : 'w/') + card.id)
-    const x = saved ? Math.min(gutter + range, Math.max(gutter, saved.x)) : initial.x
-    const y = saved ? Math.max(16, saved.y) : initial.y
-    const height = headerHeight + (rows.length - 1) * rowHeight
-    result.set(card.id, { x, y, width: boxWidth, height, left: narrow || col === 1 })
-    bottoms[col] = Math.max(bottoms[col], y + height + 48)
-  }
-  return { boxes: result, narrow, gutter, maxX: gutter + range }
-}
-
-export function portPoint(row, layout) {
-  const box = layout.boxes.get(row.endpoint.cardId)
-  return { x: box.x + (box.left ? 0 : box.width),
-    y: box.y + (row.index ? headerHeight + (row.index - .5) * rowHeight : headerHeight / 2),
-    side: box.left ? -1 : 1 }
 }
 
 export { wireRoute } from './network-routing.js'

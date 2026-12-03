@@ -9,7 +9,7 @@ const gutter = 6
 
 // The DOM uses these same world-space measurements. Zoom, pan and pointer drags
 // do not require measuring every nested control again.
-export function buildCanvasFrames(cards, threads, edges, getTree, overrides, branch) {
+export function buildCanvasFrames(cards, threads, edges, getTree, overrides, branch, coarse = false) {
   const folded = new Set()
   for (const card of cards) {
     if (card.status !== 'active' && !card.pendingAction) continue
@@ -32,8 +32,10 @@ export function buildCanvasFrames(cards, threads, edges, getTree, overrides, bra
       if (branch && !parent && !isOrigin) continue
       const boardRoot = !branch && !parent
       const depth = parent ? parent.depth + 1 : 0
+      const doubleRow = coarse && !boardRoot && row.hasChildren
       const frame = { row, depth, children: [], top: 0, inset: 0, absTop: 0, absInset: 0,
-        head: boardRoot ? (row.hasChildren ? rootHeader : noteHeight) : rowHeight, boardRoot }
+        head: boardRoot ? (row.hasChildren ? rootHeader : noteHeight) : (doubleRow ? 2 : 1) * rowHeight,
+        doubleRow, boardRoot }
       if (parent) parent.children.push(frame)
       else frames.set(card.id, frame)
       byKey.set(row.key, frame)
@@ -61,39 +63,45 @@ export function buildCanvasFrames(cards, threads, edges, getTree, overrides, bra
   return { graph, frames, byKey, folded }
 }
 
-export function canvasConnections(model, visibleIds) {
+export function canvasConnections(model, visibleIds, selectedKey = null, showAll = true) {
   const wires = [], hidden = new Map()
-  for (const wire of model.graph.wires.values()) {
-    const a = wire.start.endpoint.cardId, b = wire.end.endpoint.cardId
-    if (a === b || !visibleIds.has(a) || !visibleIds.has(b)) continue
-    wires.push(wire)
-    for (const link of wire.links) {
-      for (const [actual, shown] of [[link.a, link.start], [link.b, link.end]]) {
-        if (actual === shown) continue
-        if (!hidden.has(shown.key)) hidden.set(shown.key, [])
-        hidden.get(shown.key).push(link)
-      }
+  const displayed = row => visibleIds.has(row.endpoint.cardId) && model.byKey.has(row.key)
+  const relevant = link => showAll || [link.a, link.b, link.start, link.end].some(row => row.key === selectedKey)
+  for (const link of model.graph.links) {
+    if (!relevant(link)) continue
+    const recorded = new Set()
+    for (const [actual, shown, other] of [[link.a, link.start, link.end], [link.b, link.end, link.start]]) {
+      if (!displayed(shown) || recorded.has(shown.key) || (actual === shown && displayed(other))) continue
+      if (!hidden.has(shown.key)) hidden.set(shown.key, [])
+      hidden.get(shown.key).push(link)
+      recorded.add(shown.key)
     }
+  }
+  for (const wire of model.graph.wires.values()) {
+    if (!displayed(wire.start) || !displayed(wire.end)) continue
+    if (showAll) { wires.push(wire); continue }
+    const links = wire.links.filter(relevant)
+    if (links.length) wires.push({ ...wire, links,
+      arrowStart: links.some(link => link.directed && link.end === wire.start),
+      arrowEnd: links.some(link => link.directed && link.end === wire.end) })
   }
   return { wires, hidden }
 }
 
 export function canvasWirePath(wire, frames, places, index) {
   const a = places.get(wire.start.endpoint.cardId), b = places.get(wire.end.endpoint.cardId)
-  const overlapX = Math.abs(a.x - b.x) < frameWidth
-  const right = overlapX || a.x < b.x
-  function anchor(row, place, east) {
+  // Every visible frame has one port on its right edge, for either direction.
+  function anchor(row, place) {
     const frame = frames.get(row.key)
-    return { x: place.x + (east ? frameWidth - frame.absInset : frame.absInset),
-      y: place.y + frame.absTop + (frame.boardRoot ? 27 : rowHeight / 2) }
+    return { x: place.x + place.width - frame.absInset,
+      y: place.y + frame.absTop + (frame.boardRoot ? frame.head - rowHeight / 2 : rowHeight / 2) }
   }
-  const endRight = overlapX || !right
-  const start = anchor(wire.start, a, right), end = anchor(wire.end, b, endRight)
-  const p = { x: a.x + (right ? frameWidth : 0), y: start.y, side: right ? 1 : -1 }
-  const q = { x: b.x + (endRight ? frameWidth : 0), y: end.y, side: endRight ? 1 : -1 }
+  const start = anchor(wire.start, a), end = anchor(wire.end, b)
+  const p = { x: a.x + a.width, y: start.y, side: 1 }
+  const q = { x: b.x + b.width, y: end.y, side: 1 }
   const route = wireRoute(p, q, { boxes: places }, index, false, false)
   if (route) return `M ${start.x} ${start.y} L ${route.d.slice(2)} L ${end.x} ${end.y}`
   // A manually overlapped card can completely enclose a port.
-  const arm = (right ? 1 : -1) * Math.max(30, Math.abs(end.x - start.x) / 2)
-  return `M ${start.x} ${start.y} C ${start.x + arm} ${start.y}, ${end.x + (endRight ? 1 : -1) * Math.abs(arm)} ${end.y}, ${end.x} ${end.y}`
+  const arm = Math.max(30, Math.abs(end.x - start.x) / 2)
+  return `M ${start.x} ${start.y} C ${start.x + arm} ${start.y}, ${end.x + arm} ${end.y}, ${end.x} ${end.y}`
 }

@@ -42,7 +42,7 @@ export function createIdeaTreeView({ React, tr, controller }) {
         h('button', { type: 'button', className: 'cb-btn', disabled: busy, onClick: onCancel }, tr('cancel'))))
   }
 
-  function Tree({ card, threads, initialTarget, onTargetRead, selectedNode, active = true }) {
+  function Tree({ card, threads, initialTarget, onTargetRead, onSelectNode, active = true }) {
     const archivedSessionIds = controller.useStore(s => s.archivedSessionIds)
     controller.useStore(() => controller.cardOperation(card.id))
     controller.useStore(s => s.deletions?.some(plan => plan.cardId === card.id))
@@ -75,8 +75,8 @@ export function createIdeaTreeView({ React, tr, controller }) {
     }, [])
     const selected = nodes.get(selectedId) || root
     React.useLayoutEffect(() => {
-      if (selectedNode) selectedNode.current = selected.id
-    }, [selected.id, selectedNode])
+      onSelectNode?.(selected.id)
+    }, [selected.id, onSelectNode])
     const currentNodeId = useRef(selected.id)
     currentNodeId.current = selected.id
     const trail = nodePath(selected)

@@ -5,6 +5,9 @@ import { createRequire } from 'node:module'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { ROUTES } from '../src/shared/protocol.js'
+import { createBoard } from '../src/host/board.js'
+import { registerRoutes } from '../src/host/routes.js'
+import { checkCanvasInteractions, checkCanvasTouch } from './check-canvas-interactions.mjs'
 
 const root = fileURLToPath(new URL('../', import.meta.url))
 const deps = process.argv[2] || join(root, 'dist/ui-qa')
@@ -16,7 +19,9 @@ for (const name of ['react', 'react-dom']) {
   assets.set('/' + name, await readFile(join(library, 'umd', name + '.production.min.js')))
 }
 const shell = `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width">
-<style>body{margin:0}main{height:100dvh}</style><main></main>
+<style>:root{--dsw-alias-brand-primary:#265f80;--dsw-alias-label-primary:#1a2833;--dsw-alias-label-secondary:#42596a;
+--dsw-alias-border-l1:#d6dfe6;--dsw-alias-border-l2:#b9c9d4;--dsw-alias-bg-base:#f7f9fb;--dsw-alias-bg-layer-1:white;
+--dsw-alias-bg-layer-2:#e9eff2}body{margin:0}main{height:100dvh}</style><main></main>
 <script src="/react"></script><script src="/react-dom"></script><script>
 window.__ModuleLoader__ = {load({factory}) {
   let labels
@@ -43,7 +48,7 @@ window.__ModuleLoader__ = {load({factory}) {
 }}
 </script><script src="/client"></script>`
 const cards = ['样本记录', '秋季观测计划', '随笔', '第四张卡'].map((title, i) => ({
-  id: 'c' + i, title, body: '一次现场记录。', kind: 'idea', status: 'active', rev: 1, order: i,
+  id: 'c' + i, title, body: '一次现场记录。', kind: i === 1 ? 'reference' : 'idea', status: 'active', rev: 1, order: i,
   createdAt: '2026-12-03T00:00:00Z', updatedAt: '2026-12-03T00:00:00Z',
 }))
 const thread = (id, title, cardId, parentThreadId) => ({ id, title, cardId, parentThreadId, kind: 'idea', rev: 1 })
@@ -52,19 +57,38 @@ const threads = [
   thread('temp', '气温变化', 'c0', 'field'), thread('hour', '每小时读数', 'c0', 'temp'),
   thread('report', '整理周报', 'c1', 'c1'),
 ]
-const edge = { id: 'line', a: { cardId: 'c0', nodeId: 'temp' }, b: { cardId: 'c1', nodeId: 'report' }, directed: true, rev: 1 }
+const tables = new Map()
+const storage = { table(name) {
+  if (!tables.has(name)) tables.set(name, new Map())
+  const records = tables.get(name)
+  return {
+    get: id => records.get(id), entries: () => records.entries(), put: (id, row) => records.set(id, row),
+    update(id, transform) {
+      const row = transform(records.get(id))
+      records.set(id, row)
+      return row
+    },
+  }
+} }
+for (const row of cards) storage.table('cards').put(row.id, row)
+for (const row of threads) storage.table('threads').put(row.id, row)
+const board = createBoard({}, storage)
+const { edge } = await board.addEdge({ a: { cardId: 'c0', nodeId: 'temp' }, b: { cardId: 'c1', nodeId: 'report' }, directed: true })
+const routes = new Map()
+registerRoutes({ effect: run => run(), connection: { fetch: { register: route => routes.set(route.path, route.fetch) } } }, run => run(board))
 const browser = await chromium.launch({ channel: 'chrome', headless: true })
 try {
   const page = await browser.newPage({ viewport: { width: 1100, height: 820 } })
   const errors = [], writes = [], prepared = []
   let catalogReads = 0, offline = false
   let preparationGate
-  page.on('pageerror', error => errors.push(error.message))
-  function respond(route) {
+  function onPageError(error) { errors.push(error.message); console.error(error) }
+  page.on('pageerror', onPageError)
+  async function respond(route) {
     const request = route.request(), path = new URL(request.url()).pathname
     if (path === '/') return route.fulfill({ contentType: 'text/html', body: shell })
     if (assets.has(path)) return route.fulfill({ contentType: 'text/javascript', body: assets.get(path) })
-    if (request.method() === 'POST') writes.push(path)
+    if (path === ROUTES.dispatch) writes.push(request.postDataJSON())
     if (path === ROUTES.releaseVersions) {
       catalogReads++
       const releases = ['0.0.5', '0.0.4', '0.0.3', '0.0.2', '0.0.1'].map(version => ({version, installable:version !== '0.0.2'}))
@@ -77,49 +101,21 @@ try {
       const spec = '/fixture/DSH profile with spaces/verified releases/dsh-cardbench-' + version + '.tgz'
       return Promise.resolve(preparationGate).then(() => route.fulfill({json:{version, spec}}))
     }
-    if (path.endsWith('/cards')) return route.fulfill({ json: { cards, threads, edges: [edge], positions: [], edgeTypes: ['directed','undirected'] } })
+    if (routes.has(path)) {
+      const response = await routes.get(path)(new Request(request.url(), {
+        method: request.method(), headers: request.headers(), body: request.postData() ?? undefined,
+      }))
+      return route.fulfill({ status: response.status, headers: Object.fromEntries(response.headers), body: await response.text() })
+    }
     return route.fulfill({ status: 404, body: '' })
   }
   await page.route('http://board.test/**', respond)
   await page.goto('http://board.test/')
-  const tile = page.locator('[data-cb-card="c0"]')
-  await tile.waitFor()
-  assert.equal(await tile.locator('[data-child-node]').count(), 2)
-  await tile.locator('[data-child-node="field"]').click()
-  await page.locator('[data-node-id="field"][aria-selected=true]').waitFor()
-  await page.keyboard.press('Escape')
-  await page.getByRole('button', { name: '自由画布', exact: true }).click()
-
-  const frame = key => page.locator('[data-canvas-node="' + key + '"]')
-  const act = (name, key) => page.locator('[data-canvas-' + name + '="' + key + '"]')
-  const parent = frame('c0/field')
-  await parent.locator('[data-canvas-node="c0/temp"]').waitFor()
-  assert.equal(await frame('c0/hour').count(), 0)
-  const fourth = page.locator('[data-canvas-id="c3"]')
-  const position = () => fourth.evaluate(el => [el.offsetLeft, el.offsetTop])
-  const before = await position()
-  await act('fold', 'c0/field').click()
-  assert.deepEqual(await position(), before, 'An unplaced neighbor must keep its coordinates when a branch folds')
-  assert.equal(await frame('c0/temp').count(), 0)
-  await act('proxy', 'c0/field').click()
-  await act('locate', 'c0/temp').click()
-  await frame('c0/temp').waitFor()
-  assert(await page.locator('[data-canvas-wire][data-from="c0/temp"], [data-canvas-wire][data-to="c0/temp"]').count())
-  await act('focus', 'c0/field').click()
-  await page.getByRole('button', { name: '返回自由画布', exact: true }).click()
-  await act('open', 'c0/temp').click()
-  await page.locator('[data-node-id="temp"][aria-selected=true]').waitFor()
-  await page.getByRole('button', { name: '查看关系图', exact: true }).click()
-  const selectedInGraph = page.locator('[data-selected=true] [data-select="c0/temp"]')
-  await selectedInGraph.waitFor()
-  await page.getByRole('button', { name: '打开节点', exact: true }).click()
-  await page.locator('[data-node-id="field"]').click()
-  await page.getByRole('button', { name: '返回关系图', exact: true }).click()
-  await selectedInGraph.waitFor()
-  assert.deepEqual(writes, [], 'Projection and navigation must be read-only')
+  await checkCanvasInteractions(page, board, edge, writes)
   assert.equal(catalogReads, 0, 'Browsing the board must not contact the release catalog')
   const mobile = await browser.newPage({ viewport:{width:320,height:540}, hasTouch:true })
-  mobile.on('pageerror', error => errors.push(error.message))
+  mobile.setDefaultTimeout(5000)
+  mobile.on('pageerror', onPageError)
   await mobile.route('http://board.test/**', respond)
   await mobile.goto('http://board.test/')
   const button = (scope, name) => scope.getByRole('button', {name, exact:true})
@@ -127,7 +123,7 @@ try {
   const dialog = mobile.getByRole('dialog', {name:'版本管理'})
   const select = dialog.getByRole('combobox', {name:'选择版本'})
   offline = true
-  for (const layout of ['网格','并排','自由画布','关系图']) {
+  for (const layout of ['网格','并排','画布']) {
     const before = catalogReads
     await button(mobile,layout).tap()
     assert.equal(catalogReads, before)
@@ -145,6 +141,7 @@ try {
     await dialog.waitFor({state:'hidden'})
     assert(await versions.evaluate(el => el === document.activeElement))
   }
+  await checkCanvasTouch(mobile, writes)
   await versions.tap()
   await select.selectOption('0.0.2')
   assert(await button(dialog,'切换到 0.0.2').isDisabled())
@@ -197,8 +194,8 @@ try {
   assert.deepEqual(prepared, ['0.0.3','0.0.1','0.0.5'])
   assert.deepEqual(await mobile.evaluate(() => window.versionFixture.installs), ['0.0.3'], 'Preparing a development package must never call native installation')
   assert.deepEqual(errors, [])
-  console.log('OK: direct grid entry, nested containers, fixed neighbor, proxy, branch return and leaf-to-outline in Chrome ' + browser.version())
-  console.log('OK: all four version entries on a 320px touch panel, on-demand reads, offline retry, missing asset, confirmed downgrade and activation receipt')
+  console.log('OK: unified canvas, real Host writes and three top-level layouts in Chrome ' + browser.version())
+  console.log('OK: all three version entries on a 320px touch panel, on-demand reads, offline retry, missing asset, confirmed downgrade and activation receipt')
   console.log('OK: verified host path for development links, copy-ready field, no native install and stale source protection')
 } finally {
   await browser.close()

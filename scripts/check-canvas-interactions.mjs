@@ -1,0 +1,208 @@
+import assert from 'node:assert/strict'
+import { ROUTES } from '../src/shared/protocol.js'
+
+const button = (scope, name) => scope.getByRole('button', {name, exact:true})
+const endpoint = (scope, attr, key) => scope.locator('[' + attr + '="' + key + '"]')
+const names = ['网格', '并排', '画布']
+
+async function drawn(path) {
+  await path.waitFor({state:'attached'})
+  // A horizontal SVG path has zero bounding-box height but still paints its stroke.
+  assert(await path.evaluate(el => el.getTotalLength() > 0 && getComputedStyle(el).stroke !== 'none'))
+}
+
+async function writeFrom(page, verb, action) {
+  const [response] = await Promise.all([
+    page.waitForResponse(r => new URL(r.url()).pathname === ROUTES.dispatch && r.request().postDataJSON().verb === verb),
+    action(),
+  ])
+  const receipt = await response.json()
+  assert.equal(response.status(), 200, JSON.stringify(receipt))
+  return receipt
+}
+
+export async function checkCanvasInteractions(page, board, edge, writes) {
+  page.setDefaultTimeout(5000)
+  const layouts = page.getByRole('group', {name:'白板布局'})
+  const frame = key => endpoint(page, 'data-canvas-node', key)
+  const act = (operation, key) => endpoint(page, 'data-canvas-' + operation, key)
+  const port = key => endpoint(page, 'data-port', key)
+  const wire = (a, b) => page.locator('[data-canvas-wire][data-from="' + a + '"][data-to="' + b + '"], ' +
+    '[data-canvas-wire][data-from="' + b + '"][data-to="' + a + '"]')
+  const activeEdges = () => board.snapshot().edges.filter(row => !row.deleted)
+  const tile = page.locator('[data-cb-card="c0"]')
+  await tile.waitFor()
+  assert.deepEqual(await layouts.getByRole('button').allTextContents(), names)
+  assert.equal(await tile.locator('[data-child-node]').count(), 2)
+  await tile.locator('[data-child-node="field"]').click()
+  await page.locator('[data-node-id="field"][aria-selected=true]').waitFor()
+  await button(page,'在画布中定位').click()
+  await act('select','c0/field').and(page.locator('[aria-pressed=true]')).waitFor()
+  assert.equal(await button(layouts,'画布').getAttribute('aria-pressed'), 'true')
+  const subtree = frame('c0/field')
+  await subtree.locator('[data-canvas-node="c0/temp"]').waitFor()
+  assert.equal(await frame('c0/hour').count(), 0)
+  const fourth = page.locator('[data-canvas-id="c3"]')
+  const position = () => fourth.evaluate(el => [el.offsetLeft, el.offsetTop])
+  const before = await position()
+  const cross = wire('c0/temp','c1/report')
+  assert.equal(await cross.count(), 0, 'A child’s relations are outside its expanded parent’s focused view')
+  const all = page.locator('[data-canvas-all-links]')
+  assert.equal(await all.getAttribute('aria-pressed'), 'false')
+  await all.click()
+  await drawn(cross)
+  await act('fold','c0/field').click()
+  assert.deepEqual(await position(), before, 'A fold must leave its unplaced neighbor at the same world coordinates')
+  assert.equal(await frame('c0/temp').count(), 0)
+  await drawn(wire('c0/field','c1/report'))
+  await act('proxy','c0/field').click()
+  await act('locate','c0/temp').click()
+  await drawn(cross)
+  await act('focus','c0/field').click()
+  await act('open','c0/temp').click()
+  await page.locator('[data-node-id="temp"][aria-selected=true]').waitFor()
+  await button(page.getByRole('dialog'),'返回画布').click()
+  await page.locator('[data-canvas-home]').click()
+  const world = page.locator('.cb-canvas-world')
+  const camera = await world.evaluate(el => el.style.transform)
+  await act('open','c0/temp').click()
+  await button(page.getByRole('dialog'),'返回画布').click()
+  assert.equal(await world.evaluate(el => el.style.transform), camera)
+  await drawn(cross)
+  assert.equal(await all.getAttribute('aria-pressed'),'true')
+  assert(await act('select','c0/temp').getAttribute('aria-pressed') === 'true', 'Return restores the original canvas endpoint')
+  assert.deepEqual(writes, [], 'Grid, outline, focus, folds, and canvas navigation are read-only')
+
+  // The whole-board list keeps both real paths when the card at the far end
+  // is excluded by both group and query. Locate temporarily reveals that card.
+  const search = page.getByRole('searchbox')
+  const filter = page.getByRole('button', {name:/^筛选分组/})
+  async function chooseGroup(name) {
+    await filter.click()
+    await page.getByRole('option', {name:new RegExp('^' + name)}).click()
+  }
+  await chooseGroup('想法')
+  await search.fill('样本记录')
+  await frame('c1/report').waitFor({state:'detached'})
+  const list = page.locator('[data-canvas-links]')
+  await list.click()
+  const row = endpoint(page, 'data-edge', edge.id)
+  const destination = endpoint(row, 'data-canvas-locate','c1/report')
+  assert.match(await destination.textContent(), /秋季观测计划.*整理周报/)
+  await destination.click()
+  await frame('c1/report').waitFor()
+  assert.equal(await search.inputValue(), '样本记录')
+  assert.match(await filter.getAttribute('aria-label'), /想法/)
+  assert.equal(await frame('c2/c2').count(), 0)
+  await button(page,'返回筛选结果').click()
+  await frame('c1/report').waitFor({state:'detached'})
+  await search.fill('不存在的标题')
+  assert.equal(await frame('c0/c0').count(), 0)
+  await list.click()
+  await destination.click()
+  await frame('c1/report').waitFor()
+  assert.equal(await search.inputValue(), '不存在的标题')
+  await search.fill('样本')
+  await frame('c1/report').waitFor({state:'detached'})
+  await search.fill('')
+  await chooseGroup('全部分组')
+  await frame('c1/report').waitFor()
+  assert.deepEqual(writes, [])
+
+  // The production Host verifies endpoint identities, direction conflicts,
+  // tombstone revisions on undo, and optimistic position revisions.
+  if (await all.getAttribute('aria-pressed') !== 'true') await all.click()
+  const mode = page.locator('select[data-canvas-mode]')
+  await mode.selectOption('directed')
+  await port('c0/review').press('Enter')
+  await port('c0/field').press('Enter')
+  const within = wire('c0/review','c0/field')
+  await drawn(within)
+  const forward = activeEdges().find(row => row.a.nodeId === 'review' && row.b.nodeId === 'field')
+  assert(forward?.directed)
+  await port('c0/field').click()
+  const {edge:reverse} = await writeFrom(page,'addEdge',() => port('c0/review').click())
+  const shared = within.and(page.locator('[marker-start][marker-end]'))
+  await drawn(shared)
+  assert.equal(await within.count(), 1)
+  await list.click()
+  const {edge:removed} = await writeFrom(page,'removeEdge',() => act('remove',reverse.id).click())
+  assert(removed.deleted && removed.rev > reverse.rev)
+  assert(activeEdges().some(row => row.id === forward.id))
+  const undo = page.locator('[data-canvas-undo]')
+  const restored = await writeFrom(page,'addEdge',() => undo.click())
+  assert.equal(restored.edge.id, reverse.id)
+  assert.equal(writes.at(-1).ifRev, removed.rev)
+  assert(activeEdges().some(row => row.id === reverse.id && row.rev > removed.rev))
+  await drawn(shared)
+  if (await act('remove',reverse.id).isVisible()) await page.keyboard.press('Escape')
+
+  await mode.selectOption('undirected')
+  await port('c0/field').press('Enter')
+  await port('c0/review').press('Enter')
+  await page.getByText(/这两个端点已有有向关联/).waitFor()
+  assert.deepEqual(activeEdges().filter(row => row.a.cardId === 'c0' && row.b.cardId === 'c0').map(row => row.id).sort(),
+    [forward.id,reverse.id].sort(), 'A conflicting type cannot replace one direction')
+  await port('c0/review').press('Enter')
+  assert.equal(await port('c0/review').getAttribute('aria-pressed'), 'true')
+  await page.keyboard.press('Escape')
+  assert.equal(await port('c0/review').getAttribute('aria-pressed'), 'false')
+  await port('c0/review').press('Enter')
+  const writeCount = writes.length
+  const grip = page.locator('[data-canvas-id="c0"] .cb-drag-handle')
+  const start = await grip.boundingBox()
+  await page.mouse.move(start.x+start.width/2,start.y+start.height/2)
+  await page.mouse.down()
+  await page.mouse.move(start.x+start.width/2+45,start.y+start.height/2+30,{steps:8})
+  const moved = await writeFrom(page,'moveCard',() => page.mouse.up())
+  assert.equal(moved.position.id,'c0')
+  assert.deepEqual(writes.slice(writeCount).map(item => item.verb), ['moveCard'])
+  const shifted = await writeFrom(page,'moveCard',() => grip.press('ArrowRight'))
+  assert(shifted.position.x > moved.position.x && shifted.position.y === moved.position.y)
+  assert.equal(await port('c0/review').getAttribute('aria-pressed'), 'true', 'Moving the card preserves the pending connection')
+  const joined = await writeFrom(page,'addEdge',() => port('c1/report').press('Enter'))
+  const plain = wire('c0/review','c1/report')
+  await drawn(plain)
+  assert.equal(joined.edge.directed,false)
+  assert.equal(await plain.getAttribute('marker-start'), null)
+  assert.equal(await plain.getAttribute('marker-end'), null)
+  const from = await port('c0/third').boundingBox(), to = await port('c1/report').boundingBox()
+  await page.mouse.move(from.x+from.width/2,from.y+from.height/2)
+  await page.mouse.down()
+  await page.mouse.move(to.x+to.width/2,to.y+to.height/2,{steps:10})
+  const dragged = await writeFrom(page,'addEdge',() => page.mouse.up())
+  assert.deepEqual(new Set([dragged.edge.a.nodeId,dragged.edge.b.nodeId]), new Set(['third','report']))
+  assert.deepEqual(writes.slice(writeCount).map(item => item.verb), ['moveCard','moveCard','addEdge','addEdge'])
+  assert.equal(board.snapshot().positions.length, 1, 'Dragging a port must never move either endpoint card')
+
+  for (const previous of [{view:'network',boardStatus:'archived'}, {section:'tree',boardStatus:'archived'}]) {
+    await page.evaluate(nav => {
+      localStorage.setItem('dsh-cardbench.view.v1','split')
+      sessionStorage.setItem('dsh-cardbench.navigation.v1',JSON.stringify(nav))
+    }, previous)
+    await page.reload()
+    await port('c0/review').waitFor()
+    assert.equal(await button(layouts,'画布').getAttribute('aria-pressed'), 'true')
+    assert.deepEqual(await layouts.getByRole('button').allTextContents(), names)
+  }
+}
+
+export async function checkCanvasTouch(page, writes) {
+  const first = endpoint(page,'data-port','c0/c0')
+  const second = endpoint(page,'data-port','c0/field')
+  await page.getByRole('searchbox').fill('样本记录')
+  await button(page,'适应画布').tap()
+  await page.locator('select[data-canvas-mode]').selectOption('directed')
+  const before = writes.length
+  await first.tap()
+  assert.equal(await first.getAttribute('aria-pressed'), 'true', 'Tapping the visible root port must select it as the source')
+  const hit = await second.evaluate(el => {
+    const box = el.getBoundingClientRect()
+    return document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2)?.closest('[data-port]')?.dataset.port
+  })
+  assert.equal(hit,'c0/field','The pending connection prompt and tools must leave the fitted destination port reachable')
+  const receipt = await writeFrom(page,'addEdge',() => second.tap())
+  assert.deepEqual([receipt.edge.a.nodeId, receipt.edge.b.nodeId, receipt.edge.directed], ['c0','field',true])
+  assert.deepEqual(writes.slice(before).map(item => item.verb), ['addEdge'])
+  assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
+}

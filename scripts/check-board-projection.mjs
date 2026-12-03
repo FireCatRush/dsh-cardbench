@@ -62,8 +62,35 @@ const projected = canvasConnections(foldedCanvas, new Set(['a', 'b']))
 assert.equal(projected.hidden.get('a/branch')[0].a.key, 'a/deep')
 assert.equal(projected.wires[0].arrowEnd, true)
 assert.equal(canvasConnections(foldedCanvas, new Set(['a'])).wires.length, 0)
+
+// Edges between endpoints on the same card have the same two stored directions
+// as cross-card edges. A fold may put *both* ends on one representative.
+const inside = {id:'inside', a:{cardId:'a',nodeId:'branch'}, b:{cardId:'a',nodeId:'deep'}, directed:true, rev:1}
+const reverse = {id:'reverse', a:inside.b, b:inside.a, directed:true, rev:3}
+const beside = {id:'beside', a:edge.b, b:{cardId:'a',nodeId:'under-archived'}, directed:false, rev:1}
+const edges = [inside, reverse, beside, edge, {...inside, id:'old', deleted:true}]
+const visibleIds = new Set(['a','b'])
+const relations = folds => buildCanvasFrames([a,b], hierarchy, edges, ui.getBoardTree, folds)
+const model = relations(new Map())
+const project = (key, all = false) => canvasConnections(model, visibleIds, key, all)
+assert.deepEqual(project(null).wires, [])
+const storedIds = wires => wires.flatMap(wire => wire.links.map(link => link.edge.id)).sort()
+assert.deepEqual(storedIds(project('a/deep').wires), ['cross','inside','reverse'])
+assert.deepEqual(storedIds(project(null,true).wires), ['beside','cross','inside','reverse'])
+const onCard = project('a/branch').wires
+assert.equal(onCard.length, 1)
+assert(onCard[0].arrowStart && onCard[0].arrowEnd)
+const plain = project('a/under-archived').wires
+assert.equal(plain.length, 1)
+assert(!plain[0].arrowStart && !plain[0].arrowEnd)
+const inGroup = canvasConnections(model, new Set(['a']), null, true)
+assert.deepEqual(storedIds(inGroup.wires), ['inside','reverse'])
+assert.equal(model.graph.links.length, 4, 'Filtering the canvas must preserve every actual endpoint for list navigation')
+const foldedRelations = canvasConnections(relations(new Map([['a/branch',true]])), visibleIds, 'a/branch', false)
+assert.deepEqual(storedIds(foldedRelations.wires), ['cross'])
+assert.deepEqual(foldedRelations.hidden.get('a/branch').map(link => link.edge.id).sort(), ['cross','inside','reverse'])
 ui.disposeOperations()
-console.log('OK: grid, outline and folded endpoints reuse normalized trees; unrelated refreshes preserve identity and confirmed writes')
+console.log('OK: normalized trees, selected and all relations, filtered cards and folded directions retain real endpoint identities')
 
 if (process.argv.includes('--bench')) {
   const cards = Array.from({ length: 100 }, (_, i) => ({ ...a, id: 'c' + i }))
