@@ -89,7 +89,6 @@
 .cb-frame-wires [data-emphasis] { stroke-width:2.8; }
 .cb-frame-wires [data-proxy] { stroke-dasharray:5 4; }
 .cb-frame-wire-hit { fill:none; stroke:transparent; stroke-width:12; pointer-events:stroke; cursor:pointer; }
-.cb-frame-wires marker path { fill:var(--cb-accent); }
 .cb-canvas-branch {
   position:absolute; inset:0; padding:12px; box-sizing:border-box; overflow:auto;
   background:var(--dsw-alias-bg-base); color:var(--cb-ink);

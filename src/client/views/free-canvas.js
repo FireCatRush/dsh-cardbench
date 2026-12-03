@@ -55,7 +55,7 @@ function readCamera(scope) {
 
 export function createFreeCanvas({ React, tr, controller }) {
   const h = React.createElement
-  const { Frame, WireLayer } = createFrameViews({ React, tr })
+  const { Frame, WireLayer, ArrowMarker } = createFrameViews({ React, tr })
   const { useRelations, RelationList } = createCanvasRelations({ React, tr, controller })
   return function FreeCanvas({ cards, visible, renderNote, scope, target, onOpenNode, onRevealCard, toolsId }) {
     const positions = controller.useStore(state => state.positions)
@@ -509,8 +509,7 @@ export function createFreeCanvas({ React, tr, controller }) {
           branchConnections.wires.length > 0 && h(WireLayer, { model: branchModel, wires: branchConnections.wires,
             places: branchPlaces, dragPaint, choose: showList, selected: selectedKey }))),
       frames && h('svg', { className:'cb-canvas-preview', 'aria-hidden':true },
-        h('defs', null, h('marker', { id:previewMarker, viewBox:'0 0 8 8', refX:8, refY:4, markerWidth:8, markerHeight:8,
-          markerUnits:'userSpaceOnUse', orient:'auto' }, h('polygon', { points:'0,0 8,4 0,8', fill:'var(--cb-accent)' }))),
+        h('defs', null, h(ArrowMarker, { id:previewMarker })),
         h('path', { ref:previewLine, 'data-canvas-preview':'', markerEnd:editing.directed ? 'url(#' + previewMarker + ')' : undefined })),
       frames && editing.list && h(RelationList, { graph:frames.graph, editing, locate, dismiss:dismissList }),
       placing && h('div',{className:'cb-canvas-prompt',role:'status','data-native-wheel':''},tr('canvasPlace'),' ',

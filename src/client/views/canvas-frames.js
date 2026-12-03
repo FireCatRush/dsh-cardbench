@@ -7,6 +7,12 @@ export function createFrameViews({ React, tr }) {
   const Icon = createBoardIcon(React)
   const button = (label, text, props) => h('button', { type: 'button', title: label, 'aria-label': label, ...props }, text)
 
+  function ArrowMarker({ id }) {
+    return h('marker', { id, viewBox: '0 0 14 12', refX: 14, refY: 6, markerWidth: 14, markerHeight: 12,
+      markerUnits: 'userSpaceOnUse', orient: 'auto-start-reverse' },
+    h('polygon', { points: '0,0 14,6 0,12', fill: 'var(--cb-accent)' }))
+  }
+
   function Frame({ frame, model, connections, controls, renderNote }) {
     const { row, children, boardRoot } = frame
     const { key, endpoint } = row
@@ -82,8 +88,7 @@ export function createFrameViews({ React, tr }) {
         paths.map(({ wire, d, title }) => h('path', { key:wire.key, d, className:'cb-frame-wire-hit', 'data-wire':wire.key,
           onClick:() => choose(wire.links) }, h('title', null, title)))),
       h('svg', { className: 'cb-frame-wires', ref: svg, 'aria-hidden': true },
-      h('defs', null, h('marker', { id: marker, viewBox: '0 0 8 8', refX: 8, refY: 4, markerWidth: 7, markerHeight: 7,
-        markerUnits: 'userSpaceOnUse', orient: 'auto-start-reverse' }, h('path', { d: 'M0,0 L8,4 L0,8 Z' }))),
+      h('defs', null, h(ArrowMarker, { id: marker })),
       paths.map(({ wire, d, title }) => h('path', { key:wire.key, d, 'data-canvas-wire': wire.key,
         'data-emphasis': wire.links.some(link => [link.a, link.b, link.start, link.end].some(row => row.key === selected)) || undefined,
         'data-from': wire.start.key, 'data-to': wire.end.key, 'data-link-count': wire.links.length,
@@ -91,5 +96,5 @@ export function createFrameViews({ React, tr }) {
         markerEnd: wire.arrowEnd ? 'url(#' + marker + ')' : undefined }, h('title', null, title)))))
   }
 
-  return { Frame, WireLayer }
+  return { Frame, WireLayer, ArrowMarker }
 }
