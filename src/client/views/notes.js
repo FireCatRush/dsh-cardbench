@@ -1,4 +1,4 @@
-import { cardRoot } from '../../shared/node-tree.js'
+import { activeChildren } from '../board-tree.js'
 import { createCardOperationStatus } from './operation-status.js'
 
 export function createNoteViews({ React, controller, tr, format, CardBody, DragHandle, GroupPicker }) {
@@ -78,20 +78,35 @@ export function createNoteViews({ React, controller, tr, format, CardBody, DragH
     return message ? h('p', { className: 'cb-note-error', role: 'alert' }, message) : null
   }
 
+  function ChildPreview({ card, compact }) {
+    const children = activeChildren(controller.getBoardTree(card).root)
+    if (!children.length) return null
+    const open = nodeId => openCard(card.id, { cardId: card.id, nodeId })
+    if (compact) return h('button', { type: 'button', className: 'cb-child-count', onClick: () => open(card.id) },
+      tr('childCount').replace('{n}', String(children.length)))
+    return h('div', { className: 'cb-note-children', role: 'group', 'aria-label': tr('treeChild') },
+      h('span', { className: 'cb-child-label' }, tr('childCount').replace('{n}', String(children.length))),
+      children.slice(0, 2).map(child => h('button', {
+        key: child.id, type: 'button', className: 'cb-child-preview', 'data-child-node': child.id,
+        onClick: () => open(child.id), title: child.title,
+      }, child.title)),
+      children.length > 2 && h('button', { type: 'button', className: 'cb-child-count', onClick: () => open(card.id) },
+        tr('remainingChildren').replace('{n}', String(children.length - 2))))
+  }
+
   function NoteCard({ card, threads, busy, canMove, error, timeLabel, localeKey, groupId, groupName, compact = false, canvas = false, current = false }) {
-    const node = cardRoot(card, threads.find(thread => thread.id === card.id))
     const activeThreads = threads.filter(thread => thread.sessionId && !thread.archivedAt).length
 
     return h('article', {
-      'data-cb-card': node.id,
+      'data-cb-card': card.id,
       className: compact ? 'cb-note cb-note-compact' : 'cb-note',
       'data-current': current || undefined,
       style: { '--cb-kind': kindColor(groupId) },
-      'aria-label': node.title,
+      'aria-label': card.title,
       onClick: (event) => {
         const control = event.target.closest('button, a, input, select, textarea, label, summary, [contenteditable], [role="button"], [role="link"], [tabindex]')
         if (event.defaultPrevented || (control && event.currentTarget.contains(control))) return
-        if (!current) openCard(node.id)
+        if (!current) openCard(card.id)
       },
     },
     h('div', { className: 'cb-note-head' },
@@ -100,12 +115,13 @@ export function createNoteViews({ React, controller, tr, format, CardBody, DragH
           type: 'button',
           className: 'cb-note-open',
           'aria-current': current ? 'true' : undefined,
-          onClick: () => { if (!current) openCard(node.id) },
-        }, node.title)),
+          onClick: () => { if (!current) openCard(card.id) },
+        }, card.title)),
       (!canvas || canMove) && h(DragHandle, {
         canvas, label: tr(canvas ? 'canvasMove' : 'moveCard').replace('{title}', () => card.title),
       })),
     !compact && (card.body || card.blocks?.length) ? h(NotePreview, { body: card.body, blocks: card.blocks, preview: true, localeKey }) : null,
+    !canvas && card.status === 'active' && threads.length > 0 && h(ChildPreview, { card, compact }),
     !compact && h(NoteStatusError, { card, error }),
     h(CardOperationStatus, { card, compact: true }),
     h('div', { className: 'cb-note-foot' },

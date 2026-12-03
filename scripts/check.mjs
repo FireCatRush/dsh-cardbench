@@ -407,6 +407,7 @@ await import('./check-node-recovery.mjs')
 await import('./check-discussion-replay.mjs')
 await import('./check-card-create.mjs')
 await import('./check-node-tree.mjs')
+await import('./check-board-projection.mjs')
 await checkNodeDeletion()
 await checkSessionDeletion()
 

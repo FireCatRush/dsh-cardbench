@@ -356,6 +356,7 @@ export function createDetailView({ React, controller, tr, format, CardBody, note
     const closeButton = React.useRef(null)
     const cardId = card?.id
     const outline = s.detailTab === 'outline'
+    const selectedNode = React.useRef(cardId)
     // Build the tree on first use, then keep its form mounted until the user leaves this card.
     const [hasOpenedOutline, setHasOpenedOutline] = React.useState(outline)
     const fromGraph = React.useRef(Boolean(initialTarget))
@@ -368,11 +369,16 @@ export function createDetailView({ React, controller, tr, format, CardBody, note
       if (inline || !panel) return
       const doc = panel.ownerDocument
       const board = controller.elements.board
-      const opener = board?.querySelector('[data-cb-card="' + CSS.escape(cardId) + '"] .cb-note-open')
+      const tile = board?.querySelector('[data-cb-card="' + CSS.escape(cardId) + '"]')
+      const origin = initialTarget?.nodeId
+      const preview = origin && (tile?.querySelector('[data-child-node="' + CSS.escape(origin) + '"]') ||
+        board?.querySelector('[data-canvas-open="' + CSS.escape(cardId + '/' + origin) + '"]') ||
+        (origin === cardId && tile?.querySelector('.cb-child-count')))
+      const opener = preview || tile?.querySelector('.cb-note-open')
       if (!fromGraph.current) closeButton.current.focus({ preventScroll: true })
       return () => {
         const next = getSnapshot()
-        if (next.section !== 'board' || next.view === 'split' || next.openCardId !== null || !board?.isConnected) return
+        if (next.view === 'network' || next.view === 'split' || next.openCardId !== null || !board?.isConnected) return
         if (doc.activeElement !== doc.body && !panel.contains(doc.activeElement)) return
         const nextFocus = opener?.isConnected ? opener :
           board.querySelector('.cb-note-open') || board.closest('.cb-root')?.querySelector('.cb-search')
@@ -441,7 +447,9 @@ export function createDetailView({ React, controller, tr, format, CardBody, note
         h('div', { className: 'cb-drawer-body' },
           edit?.field !== 'body' && h('div', { className: 'cb-note-tools' },
             h(DetailTabs, { card, outline, onChange: changeTab }),
-            card.status === 'active' && h('button', { type: 'button', className: 'cb-btn', onClick: () => onOpenNetwork(card.id) }, tr('openNetwork')),
+            card.status === 'active' && h('button', { type: 'button', className: 'cb-btn',
+              onClick: () => onOpenNetwork(card.id, s.networkReturn?.nodeId ?? (outline ? selectedNode.current : card.id)) },
+            tr(s.networkReturn ? 'backToNetwork' : 'openNetwork')),
             h(CardActions, { key: card.id, card, busy, showStatusAction: !retryInStatus, hasSessions: threads.some(thread => thread.sessionId) })),
           h(NoteStatusError, { card, error: s.noteErrors[card.id] }),
           h(CardOperationStatus, { card }),
@@ -449,7 +457,7 @@ export function createDetailView({ React, controller, tr, format, CardBody, note
           s.drawerError && edit?.field !== 'title' && h('div', { className: 'cb-drawer-error', role: 'alert' }, s.drawerError),
           h('div', { className: 'cb-outline-panel', role: 'tabpanel', hidden: !outline,
             id: 'cb-panel-outline-' + card.id, 'aria-labelledby': 'cb-tab-outline-' + card.id },
-            (outline || hasOpenedOutline) && h(IdeaTree, { card, threads: nodes, active: outline, initialTarget, onTargetRead })),
+            (outline || hasOpenedOutline) && h(IdeaTree, { key: s.outlineVisit, card, threads: nodes, active: outline, initialTarget, onTargetRead, selectedNode })),
           h('div', { className: 'cb-overview-panel', role: 'tabpanel', hidden: outline,
             id: 'cb-panel-overview-' + card.id, 'aria-label': tr('cardOverview') },
           h(Description, { key: card.id, card, editing: edit?.field === 'body', editable: !readOnly, busy: busyEdit }),

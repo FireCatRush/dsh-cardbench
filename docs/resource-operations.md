@@ -29,6 +29,13 @@ classDiagram
         cardId
         nodeId
     }
+    class Position {
+        id
+        x
+        y
+        z
+        rev
+    }
     class Edge {
         id
         directed
@@ -45,6 +52,8 @@ classDiagram
         nodeId
     }
     Card "1" *-- "0..*" Thread : contains
+    Card "1" -- "0..1" Position : canvas root
+    Thread --> Thread : parentThreadId
     Edge --> "1" Endpoint : a
     Edge --> "1" Endpoint : b
     LocalOperation --> "1..*" ResourceKey : reserves
@@ -55,7 +64,7 @@ classDiagram
 
 | 动作 | 面板登记的资源 | 接入方需要考虑的行为 |
 | --- | --- | --- |
-| 阅读、搜索、筛选、切页 | 无写入占用 | 正在操作的卡仍可查看。 |
+| 阅读、搜索、筛选、切页、折叠或聚焦节点框 | 无写入占用 | 正在操作的卡仍可查看。框内子节点的位置由层级投影得出，跨卡连线的真实端点保持。 |
 | 贴卡、管理分组 | 贴卡框或分组目录 | 两个入口各自处理重复提交，均可与既有卡的归档并行。 |
 | 改名、保存正文、移动、开聊、处理节点或删除 | 目标所属卡 | 同卡写入由 Host 排队。同一棵树的不同子节点也共用这条队列。 |
 | 建立关联、解除关联或撤销解除 | 两个端点所属的卡 | Host 按卡 ID 的固定顺序取锁，在锁内校验类型冲突。同卡两端只占用一张卡。 |

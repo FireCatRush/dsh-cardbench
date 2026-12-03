@@ -34,7 +34,7 @@ export function createNetworkView({ React, controller, tr, format }) {
     .replace(/\{(from|to)\}/g, (_, role) => nodePath(role === 'from' ? a : b))
   const direction = (a, b, directed = true) => describe(a, b, directed ? 'netDirection' : 'netUndirectedPair')
 
-  return function Network({ initialCardId, focusRoot, onOpen }) {
+  return function Network({ initialTarget, onOpen }) {
     const cards = controller.useStore(s => s.cards)
     const threads = controller.useStore(s => s.threads)
     const edges = controller.useStore(s => s.edges)
@@ -47,13 +47,13 @@ export function createNetworkView({ React, controller, tr, format }) {
     const [positions, setPositions] = useState(readPositions)
     const [motion, setMotion] = useState(null)
     const [width, setWidth] = useState(800)
-    const [picked, setPicked] = useState(() => initialCardId ? endpointKey({ cardId: initialCardId, nodeId: initialCardId }) : null)
+    const [picked, setPicked] = useState(() => initialTarget ? endpointKey(initialTarget) : null)
     const [pending, setPending] = useState(null)
-    const [directed, setDirected] = useState(true)
+    const [directed, setDirected] = useState(initialTarget?.networkView?.directed ?? true)
     const [cursor, setCursor] = useState(null)
     const [selectedEdge, setSelectedEdge] = useState(null)
     const [choices, setChoices] = useState(null)
-    const [showList, setShowList] = useState(false)
+    const [showList, setShowList] = useState(initialTarget?.networkView?.showList ?? false)
     const [notice, setNotice] = useState('')
     const [undo, setUndo] = useState(null)
     const [restoreControl, setRestoreControl] = useState(null)
@@ -63,8 +63,8 @@ export function createNetworkView({ React, controller, tr, format }) {
     const world = useRef(null), zoomLabel = useRef(null), camera = useRef({ x: 0, y: 0, scale: 1 })
     const movingGrip = useRef(null)
     const linksButton = useRef(null), undoButton = useRef(null), lastKeyboardAction = useRef(null)
-    const live = useRef(false), focusAfter = useRef(focusRoot ? { key: picked, block: 'center' } : null)
-    const graph = useMemo(() => buildNetwork(cards, threads, edges, folded), [cards, threads, edges, folded])
+    const live = useRef(false), focusAfter = useRef(initialTarget ? { key: picked, block: 'center', networkView: initialTarget.networkView } : null)
+    const graph = useMemo(() => buildNetwork(cards, threads, edges, folded, controller.getBoardTree), [cards, threads, edges, folded])
     const layout = useMemo(() => layoutNetwork(graph.boxes, width, positions), [graph.boxes, width, positions])
     const scene = useMemo(() => {
       if (!motion || !layout.boxes.has(motion.id)) return layout
@@ -114,8 +114,30 @@ export function createNetworkView({ React, controller, tr, format }) {
       const request = focusAfter.current
       // Narrow panels stack the cards after the map's first width measurement.
       if (!request || !width || width !== map.current.clientWidth) return
+      const row = graph.nodes.get(request.key)
+      if (row && row.representative !== row.key) {
+        const next = new Set(folded)
+        for (let ancestor = row.parent; ancestor; ancestor = ancestor.parent) next.delete(ancestor.key)
+        setFolded(next)
+        save(foldKey, next)
+        return
+      }
+      if (!row && initialTarget) {
+        const root = endpointKey({ cardId: initialTarget.cardId, nodeId: initialTarget.cardId })
+        if (root !== request.key && graph.nodes.has(root)) {
+          focusAfter.current = { key: root, block: 'center' }
+          setPicked(root)
+          return
+        }
+      }
       focusAfter.current = null
       const target = map.current.querySelector('[data-select="' + CSS.escape(request.key) + '"]')
+      if (request.networkView) {
+        target?.focus({ preventScroll: true })
+        displayCamera(request.networkView.camera)
+        map.current.closest('.cb-scroll').scrollTop = request.networkView.scrollTop
+        return
+      }
       if (target) reveal(target)
       target?.focus({ preventScroll: true })
       target?.scrollIntoView({ block: request.block, inline: 'nearest' })
@@ -230,6 +252,11 @@ export function createNetworkView({ React, controller, tr, format }) {
     function displayCamera(next) {
       camera.current = next
       paintCamera(world.current, zoomLabel.current, next)
+    }
+    function openSelected(addChild) {
+      onOpen(selected.endpoint, addChild, {
+        camera: { ...camera.current }, scrollTop: map.current.closest('.cb-scroll').scrollTop, showList, directed,
+      })
     }
     function zoom(factor, point) {
       if (!point) {
@@ -393,8 +420,8 @@ export function createNetworkView({ React, controller, tr, format }) {
         h('p', { role: 'status' }, notice || (source ? tr(directed ? 'netLinking' : 'netUndirectedLinking').replace('{title}', () => nodePath(source)) :
           activeLink ? direction(activeLink.a, activeLink.b, activeLink.directed) : selected ? nodePath(selected) : '')),
         source ? action(tr('cancel'), cancel) : activeLink ? action(tr('netRemove'), e => remove(activeLink, e), { disabled: linkBusy(activeLink) }) :
-          selected && h(React.Fragment, null, action(tr('netOpen'), () => onOpen(selected.endpoint, false)),
-            selected.writable && action(tr('treeAddChild'), () => onOpen(selected.endpoint, true), { disabled: unavailable(selected) })),
+          selected && h(React.Fragment, null, action(tr('netOpen'), () => openSelected(false)),
+            selected.writable && action(tr('treeAddChild'), () => openSelected(true), { disabled: unavailable(selected) })),
         undoA?.writable && undoB?.writable && canUndo && action(tr('undo'), e => write('addEdge', undoA, undoB, undo.rev, e, undo.directed === true),
           { ref: undoButton, disabled: unavailable(undoA) || unavailable(undoB), title: direction(undoA, undoB, undo.directed === true) })),
       selected && h(CardOperationStatus, { card: cards.find(card => card.id === selected.endpoint.cardId) }),

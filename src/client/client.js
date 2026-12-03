@@ -709,21 +709,135 @@
     return { run, signal: lifetime.signal, dispose };
   }
 
-  // src/client/controller.js
-  var boardTables = ["cards", "threads", "groups", "positions", "edges", "deletions"];
-  var closedDetail = { openCardId: null, detailTab: "overview", outlineTarget: null, drawerEdit: null, drawerError: null };
-  function reconcileRead(records, initial, current) {
-    if (initial === current) return records;
-    const original = new Map(initial.map((record) => [record.id, record]));
-    const result = new Map(records.map((record) => [record.id, record]));
-    for (const record of current) {
-      const fromRead = result.get(record.id);
-      if (record !== original.get(record.id) && (!fromRead || record.rev > fromRead.rev)) {
-        result.set(record.id, record);
+  // src/shared/node-tree.js
+  function cardRoot(card, thread = null) {
+    return {
+      id: card.id,
+      cardId: card.id,
+      kind: "root",
+      title: card.title,
+      card,
+      thread,
+      parent: null,
+      children: [],
+      depth: 0
+    };
+  }
+  function buildNodeTree(card, threads) {
+    const root = cardRoot(card);
+    const nodes = /* @__PURE__ */ new Map([[root.id, root]]);
+    const bySession = /* @__PURE__ */ new Map();
+    for (const thread of threads) {
+      if (thread.cardId !== card.id) continue;
+      let node;
+      if (thread.id === root.id) {
+        node = root;
+        root.thread = thread;
+        if (thread.kind !== "root" || thread.parentThreadId !== void 0) root.parentIssue = "invalidRoot";
+      } else {
+        node = {
+          id: thread.id,
+          cardId: card.id,
+          kind: thread.kind,
+          title: thread.title,
+          card: null,
+          thread,
+          parent: null,
+          children: [],
+          depth: 0
+        };
+        nodes.set(node.id, node);
+      }
+      if (thread.sessionId) {
+        bySession.set(thread.sessionId, bySession.has(thread.sessionId) ? null : node);
       }
     }
-    return [...result.values()];
+    for (const node of nodes.values()) {
+      if (node === root) continue;
+      const { parentThreadId, parentSessionId } = node.thread;
+      const explicit = nodes.get(parentThreadId);
+      const legacy = bySession.get(parentSessionId);
+      if (parentThreadId !== void 0 && !explicit) node.parentIssue = "missing";
+      else if (!explicit && legacy === null) node.parentIssue = "ambiguousSession";
+      node.parent = explicit || legacy || root;
+    }
+    const resolved = /* @__PURE__ */ new Set([root]);
+    for (const node of nodes.values()) {
+      if (resolved.has(node)) continue;
+      const visiting = /* @__PURE__ */ new Set();
+      let cursor = node;
+      while (!resolved.has(cursor)) {
+        if (visiting.has(cursor)) {
+          let first = cursor;
+          for (let member = cursor.parent; member !== cursor; member = member.parent) {
+            if (member.id < first.id) first = member;
+          }
+          first.parent = root;
+          first.parentIssue = "cycle";
+          break;
+        }
+        visiting.add(cursor);
+        cursor = cursor.parent;
+      }
+      for (const visited of visiting) resolved.add(visited);
+    }
+    for (const node of nodes.values()) node.parent?.children.push(node);
+    for (const node of nodes.values()) {
+      node.children.sort((a, b) => (a.thread.createdAt || "").localeCompare(b.thread.createdAt || "") || a.id.localeCompare(b.id));
+    }
+    for (const node of walkSubtree(root)) if (node.parent) node.depth = node.parent.depth + 1;
+    return { root, nodes };
   }
+  function nodePath(node) {
+    const path = [];
+    for (let ancestor = node; ancestor; ancestor = ancestor.parent) path.push(ancestor);
+    return path.reverse();
+  }
+  function* walkSubtree(node, collapsed) {
+    const stack = [node];
+    while (stack.length) {
+      const current = stack.pop();
+      yield current;
+      if (!collapsed?.has(current.id)) {
+        for (let i = current.children.length - 1; i >= 0; i--) stack.push(current.children[i]);
+      }
+    }
+  }
+
+  // src/client/board-read.js
+  function sameJson(a, b, depth = 0) {
+    if (a === b) return true;
+    if (!a || !b || typeof a !== "object" || typeof b !== "object" || depth >= 32) return false;
+    if (Array.isArray(a)) {
+      return Array.isArray(b) && a.length === b.length && a.every((item, i) => sameJson(item, b[i], depth + 1));
+    }
+    if (Array.isArray(b)) return false;
+    const keys = Object.keys(a);
+    return keys.length === Object.keys(b).length && keys.every((key) => Object.hasOwn(b, key) && sameJson(a[key], b[key], depth + 1));
+  }
+  function reconcileRead(records, initial, current) {
+    const existing = new Map(current.map((record) => [record.id, record]));
+    const original = initial === current ? existing : new Map(initial.map((record) => [record.id, record]));
+    const result = /* @__PURE__ */ new Map();
+    for (const record of records) {
+      const prior = existing.get(record.id);
+      if (!prior && original.has(record.id)) continue;
+      const unchanged = prior && prior.rev === record.rev && sameJson(prior, record);
+      result.set(record.id, unchanged ? prior : record);
+    }
+    if (initial !== current) {
+      for (const record of current) {
+        const fromRead = result.get(record.id);
+        if (record !== original.get(record.id) && (!fromRead || record.rev > fromRead.rev)) result.set(record.id, record);
+      }
+    }
+    const rows = [...result.values()];
+    return rows.length === current.length && rows.every((row, i) => row === current[i]) ? current : rows;
+  }
+
+  // src/client/controller.js
+  var boardTables = ["cards", "threads", "groups", "positions", "edges", "deletions"];
+  var closedDetail = { openCardId: null, detailTab: "overview", outlineTarget: null, networkReturn: null, drawerEdit: null, drawerError: null };
   function createBoardController(React, tr, clientServices) {
     const { api, messageOf, readBoard, readLatestTurn } = createTransport(tr);
     const archiveRequests = createArchiveRequests({ api, readBoard });
@@ -736,10 +850,16 @@
         return "grid";
       }
     }
+    let cardView = readView();
     function changeView(view) {
       if (view === state.view) return;
-      if (view !== "split") closeDrawer();
-      set({ view });
+      if (view === "network") {
+        openNetwork();
+        return;
+      }
+      if (!["grid", "split", "canvas"].includes(view)) return;
+      cardView = view;
+      navigate({ view, networkTarget: null, ...view !== "split" ? closedDetail : { networkReturn: null } });
       try {
         window.localStorage.setItem(viewKey, view);
       } catch {
@@ -767,9 +887,9 @@
       groups: DEFAULT_GROUPS,
       groupFilter: ALL_GROUPS,
       boardStatus: navigation?.boardStatus === "archived" ? "archived" : "active",
-      section: navigation?.section === "tree" ? "tree" : "board",
-      networkCardId: null,
-      view: readView(),
+      networkTarget: null,
+      outlineVisit: 0,
+      view: navigation?.view === "network" || navigation?.section === "tree" ? "network" : cardView,
       noteErrors: {},
       query: "",
       composer: "",
@@ -879,31 +999,31 @@
       if (state.deleteTarget) set({ deleteTarget: null });
     }
     function isCurrentDetail(version, cardId) {
-      return version === navigationVersion && state.section === "board" && state.openCardId === cardId;
+      return version === navigationVersion && state.view !== "network" && state.openCardId === cardId;
     }
     function navigate(patch) {
       navigationVersion++;
       set({ drawerError: null, ...patch });
-      const { section, boardStatus } = state;
+      const { view, boardStatus } = state;
       try {
-        window.sessionStorage.setItem(navigationKey, JSON.stringify({ section, boardStatus }));
+        window.sessionStorage.setItem(navigationKey, JSON.stringify({ view, boardStatus }));
       } catch {
       }
     }
-    function openNetwork(cardId = null) {
+    function openNetwork(cardId = null, nodeId = cardId) {
+      const previous = state.networkReturn;
+      const target = cardId ? { cardId, nodeId } : null;
       navigate({
-        section: "tree",
-        networkCardId: cardId,
+        view: "network",
+        networkTarget: previous && previous.cardId === cardId && previous.nodeId === nodeId ? previous : target,
         openCardId: state.view === "split" ? state.openCardId : null,
         drawerEdit: null,
-        outlineTarget: null
+        outlineTarget: null,
+        networkReturn: null
       });
     }
     function changeBoardStatus(boardStatus) {
-      navigate({ section: "board", boardStatus, query: "", ...closedDetail });
-    }
-    function showBoard() {
-      navigate({ section: "board" });
+      navigate({ view: cardView, boardStatus, query: "", networkTarget: null, ...closedDetail });
     }
     let toastTimer = null;
     function showToast(message, actionLabel, action, cardId) {
@@ -983,7 +1103,8 @@
       if (order < lastAcceptedRead) return;
       lastAcceptedRead = order;
       archiveFacts = { archiveOperations: data.archiveOperations, nativeArchiveStatus: data.nativeArchiveStatus };
-      const cards = sortCards(reconcileRead(data.cards, initial.cards, state.cards));
+      const mergedCards = reconcileRead(data.cards, initial.cards, state.cards);
+      const cards = mergedCards === state.cards ? mergedCards : sortCards(mergedCards);
       const canCacheSnapshot = boardTables.every((key) => initial[key] === state[key]);
       const lostOpenCard = state.openCardId && !cards.some((card) => card.id === state.openCardId);
       if (lostOpenCard) navigationVersion++;
@@ -1196,8 +1317,10 @@
     let indexedThreads;
     let threadsByCard;
     let sessionsByCard;
+    const trees = /* @__PURE__ */ new WeakMap();
     function indexThreads() {
       if (indexedThreads !== state.threads) {
+        const previous = threadsByCard;
         threadsByCard = /* @__PURE__ */ new Map();
         sessionsByCard = /* @__PURE__ */ new Map();
         for (const thread of state.threads) {
@@ -1208,6 +1331,10 @@
             sessionsByCard.get(thread.cardId).push(thread);
           }
         }
+        for (const [cardId, rows] of threadsByCard) {
+          const old = previous?.get(cardId);
+          if (old?.length === rows.length && rows.every((row, i) => row === old[i])) threadsByCard.set(cardId, old);
+        }
         indexedThreads = state.threads;
       }
     }
@@ -1216,20 +1343,30 @@
       indexThreads();
       return threadsByCard.get(cardId) ?? emptyThreads;
     }
+    function getBoardTree(card, rows = getNodesFor(card.id)) {
+      const cached = trees.get(card);
+      if (cached?.rows === rows) return cached.tree;
+      const tree = buildNodeTree(card, rows);
+      trees.set(card, { rows, tree });
+      return tree;
+    }
     function getThreadsFor(cardId) {
       indexThreads();
       return sessionsByCard.get(cardId) ?? emptyThreads;
     }
-    function openCard(cardId, outlineTarget = null, clearQuery = false) {
+    function openCard(cardId, outlineTarget = null, clearQuery = false, networkView = null) {
       const card = findCard(cardId);
       if (!card) return;
       navigate({
-        section: "board",
+        view: cardView,
         boardStatus: card.status,
+        networkTarget: null,
+        networkReturn: state.view === "network" && outlineTarget ? { cardId, nodeId: outlineTarget.nodeId, networkView } : null,
         ...clearQuery ? { query: "" } : {},
         ...outlineTarget && state.groupFilter !== ALL_GROUPS && state.groupFilter !== cardGroupId(card, state.groups) ? groupFilterState(ALL_GROUPS) : {},
         openCardId: cardId,
         outlineTarget,
+        outlineVisit: outlineTarget ? state.outlineVisit + 1 : state.outlineVisit,
         detailTab: outlineTarget || state.view === "split" && state.detailTab === "outline" ? "outline" : "overview",
         drawerEdit: null,
         discussDraft: "",
@@ -1636,11 +1773,11 @@
       load,
       getNodesFor,
       getThreadsFor,
+      getBoardTree,
       findCard,
       readLatestTurn,
       changeView,
       changeBoardStatus,
-      showBoard,
       openNetwork,
       leavePage,
       openCard,
@@ -1846,99 +1983,12 @@
     };
   }
 
-  // src/shared/node-tree.js
-  function cardRoot(card, thread = null) {
-    return {
-      id: card.id,
-      cardId: card.id,
-      kind: "root",
-      title: card.title,
-      card,
-      thread,
-      parent: null,
-      children: [],
-      depth: 0
-    };
+  // src/client/board-tree.js
+  function isArchivedNode(node) {
+    return Boolean(node.thread?.archivedAt) && !pendingThreadAction(node.thread);
   }
-  function buildNodeTree(card, threads) {
-    const root = cardRoot(card);
-    const nodes = /* @__PURE__ */ new Map([[root.id, root]]);
-    const bySession = /* @__PURE__ */ new Map();
-    for (const thread of threads) {
-      if (thread.cardId !== card.id) continue;
-      let node;
-      if (thread.id === root.id) {
-        node = root;
-        root.thread = thread;
-        if (thread.kind !== "root" || thread.parentThreadId !== void 0) root.parentIssue = "invalidRoot";
-      } else {
-        node = {
-          id: thread.id,
-          cardId: card.id,
-          kind: thread.kind,
-          title: thread.title,
-          card: null,
-          thread,
-          parent: null,
-          children: [],
-          depth: 0
-        };
-        nodes.set(node.id, node);
-      }
-      if (thread.sessionId) {
-        bySession.set(thread.sessionId, bySession.has(thread.sessionId) ? null : node);
-      }
-    }
-    for (const node of nodes.values()) {
-      if (node === root) continue;
-      const { parentThreadId, parentSessionId } = node.thread;
-      const explicit = nodes.get(parentThreadId);
-      const legacy = bySession.get(parentSessionId);
-      if (parentThreadId !== void 0 && !explicit) node.parentIssue = "missing";
-      else if (!explicit && legacy === null) node.parentIssue = "ambiguousSession";
-      node.parent = explicit || legacy || root;
-    }
-    const resolved = /* @__PURE__ */ new Set([root]);
-    for (const node of nodes.values()) {
-      if (resolved.has(node)) continue;
-      const visiting = /* @__PURE__ */ new Set();
-      let cursor = node;
-      while (!resolved.has(cursor)) {
-        if (visiting.has(cursor)) {
-          let first = cursor;
-          for (let member = cursor.parent; member !== cursor; member = member.parent) {
-            if (member.id < first.id) first = member;
-          }
-          first.parent = root;
-          first.parentIssue = "cycle";
-          break;
-        }
-        visiting.add(cursor);
-        cursor = cursor.parent;
-      }
-      for (const visited of visiting) resolved.add(visited);
-    }
-    for (const node of nodes.values()) node.parent?.children.push(node);
-    for (const node of nodes.values()) {
-      node.children.sort((a, b) => (a.thread.createdAt || "").localeCompare(b.thread.createdAt || "") || a.id.localeCompare(b.id));
-    }
-    for (const node of walkSubtree(root)) if (node.parent) node.depth = node.parent.depth + 1;
-    return { root, nodes };
-  }
-  function nodePath(node) {
-    const path = [];
-    for (let ancestor = node; ancestor; ancestor = ancestor.parent) path.push(ancestor);
-    return path.reverse();
-  }
-  function* walkSubtree(node, collapsed) {
-    const stack = [node];
-    while (stack.length) {
-      const current = stack.pop();
-      yield current;
-      if (!collapsed?.has(current.id)) {
-        for (let i = current.children.length - 1; i >= 0; i--) stack.push(current.children[i]);
-      }
-    }
+  function activeChildren(node) {
+    return node.children.filter((child) => !isArchivedNode(child));
   }
 
   // src/client/views/operation-status.js
@@ -2095,21 +2145,48 @@
       const message = error;
       return message ? h("p", { className: "cb-note-error", role: "alert" }, message) : null;
     }
+    function ChildPreview({ card, compact }) {
+      const children = activeChildren(controller.getBoardTree(card).root);
+      if (!children.length) return null;
+      const open = (nodeId) => openCard(card.id, { cardId: card.id, nodeId });
+      if (compact) return h(
+        "button",
+        { type: "button", className: "cb-child-count", onClick: () => open(card.id) },
+        tr("childCount").replace("{n}", String(children.length))
+      );
+      return h(
+        "div",
+        { className: "cb-note-children", role: "group", "aria-label": tr("treeChild") },
+        h("span", { className: "cb-child-label" }, tr("childCount").replace("{n}", String(children.length))),
+        children.slice(0, 2).map((child) => h("button", {
+          key: child.id,
+          type: "button",
+          className: "cb-child-preview",
+          "data-child-node": child.id,
+          onClick: () => open(child.id),
+          title: child.title
+        }, child.title)),
+        children.length > 2 && h(
+          "button",
+          { type: "button", className: "cb-child-count", onClick: () => open(card.id) },
+          tr("remainingChildren").replace("{n}", String(children.length - 2))
+        )
+      );
+    }
     function NoteCard({ card, threads, busy, canMove, error, timeLabel, localeKey, groupId, groupName, compact = false, canvas = false, current = false }) {
-      const node = cardRoot(card, threads.find((thread) => thread.id === card.id));
       const activeThreads = threads.filter((thread) => thread.sessionId && !thread.archivedAt).length;
       return h(
         "article",
         {
-          "data-cb-card": node.id,
+          "data-cb-card": card.id,
           className: compact ? "cb-note cb-note-compact" : "cb-note",
           "data-current": current || void 0,
           style: { "--cb-kind": kindColor(groupId) },
-          "aria-label": node.title,
+          "aria-label": card.title,
           onClick: (event) => {
             const control = event.target.closest('button, a, input, select, textarea, label, summary, [contenteditable], [role="button"], [role="link"], [tabindex]');
             if (event.defaultPrevented || control && event.currentTarget.contains(control)) return;
-            if (!current) openCard(node.id);
+            if (!current) openCard(card.id);
           }
         },
         h(
@@ -2123,9 +2200,9 @@
               className: "cb-note-open",
               "aria-current": current ? "true" : void 0,
               onClick: () => {
-                if (!current) openCard(node.id);
+                if (!current) openCard(card.id);
               }
-            }, node.title)
+            }, card.title)
           ),
           (!canvas || canMove) && h(DragHandle, {
             canvas,
@@ -2133,6 +2210,7 @@
           })
         ),
         !compact && (card.body || card.blocks?.length) ? h(NotePreview, { body: card.body, blocks: card.blocks, preview: true, localeKey }) : null,
+        !canvas && card.status === "active" && threads.length > 0 && h(ChildPreview, { card, compact }),
         !compact && h(NoteStatusError, { card, error }),
         h(CardOperationStatus, { card, compact: true }),
         h(
@@ -2715,6 +2793,7 @@
       const closeButton = React.useRef(null);
       const cardId = card?.id;
       const outline = s.detailTab === "outline";
+      const selectedNode = React.useRef(cardId);
       const [hasOpenedOutline, setHasOpenedOutline] = React.useState(outline);
       const fromGraph = React.useRef(Boolean(initialTarget));
       function changeTab(tab) {
@@ -2726,11 +2805,14 @@
         if (inline || !panel) return;
         const doc = panel.ownerDocument;
         const board = controller.elements.board;
-        const opener = board?.querySelector('[data-cb-card="' + CSS.escape(cardId) + '"] .cb-note-open');
+        const tile = board?.querySelector('[data-cb-card="' + CSS.escape(cardId) + '"]');
+        const origin = initialTarget?.nodeId;
+        const preview = origin && (tile?.querySelector('[data-child-node="' + CSS.escape(origin) + '"]') || board?.querySelector('[data-canvas-open="' + CSS.escape(cardId + "/" + origin) + '"]') || origin === cardId && tile?.querySelector(".cb-child-count"));
+        const opener = preview || tile?.querySelector(".cb-note-open");
         if (!fromGraph.current) closeButton.current.focus({ preventScroll: true });
         return () => {
           const next = getSnapshot();
-          if (next.section !== "board" || next.view === "split" || next.openCardId !== null || !board?.isConnected) return;
+          if (next.view === "network" || next.view === "split" || next.openCardId !== null || !board?.isConnected) return;
           if (doc.activeElement !== doc.body && !panel.contains(doc.activeElement)) return;
           const nextFocus = opener?.isConnected ? opener : board.querySelector(".cb-note-open") || board.closest(".cb-root")?.querySelector(".cb-search");
           nextFocus?.focus({ preventScroll: true });
@@ -2809,7 +2891,15 @@
               "div",
               { className: "cb-note-tools" },
               h(DetailTabs, { card, outline, onChange: changeTab }),
-              card.status === "active" && h("button", { type: "button", className: "cb-btn", onClick: () => onOpenNetwork(card.id) }, tr("openNetwork")),
+              card.status === "active" && h(
+                "button",
+                {
+                  type: "button",
+                  className: "cb-btn",
+                  onClick: () => onOpenNetwork(card.id, s.networkReturn?.nodeId ?? (outline ? selectedNode.current : card.id))
+                },
+                tr(s.networkReturn ? "backToNetwork" : "openNetwork")
+              ),
               h(CardActions, { key: card.id, card, busy, showStatusAction: !retryInStatus, hasSessions: threads.some((thread) => thread.sessionId) })
             ),
             h(NoteStatusError, { card, error: s.noteErrors[card.id] }),
@@ -2825,7 +2915,7 @@
                 id: "cb-panel-outline-" + card.id,
                 "aria-labelledby": "cb-tab-outline-" + card.id
               },
-              (outline || hasOpenedOutline) && h(IdeaTree, { card, threads: nodes, active: outline, initialTarget, onTargetRead })
+              (outline || hasOpenedOutline) && h(IdeaTree, { key: s.outlineVisit, card, threads: nodes, active: outline, initialTarget, onTargetRead, selectedNode })
             ),
             h(
               "div",
@@ -3352,288 +3442,6 @@
     };
   }
 
-  // src/client/views/free-canvas.js
-  var cardWidth = 244;
-  var cardHeight = 166;
-  var gap = 22;
-  var arrows = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
-  var byCreation = (a, b) => (a.order || 0) - (b.order || 0) || (a.createdAt || "").localeCompare(b.createdAt || "") || a.id.localeCompare(b.id);
-  function layout(cards, positions) {
-    const placed = new Map(positions.map((p) => [p.id, p]));
-    return new Map(cards.slice().sort(byCreation).map((card, i) => [card.id, placed.get(card.id) || {
-      id: card.id,
-      x: gap + i % 3 * (cardWidth + gap),
-      y: gap + Math.floor(i / 3) * (cardHeight + gap),
-      rev: 0,
-      z: 0
-    }]));
-  }
-  function cameraKey(scope) {
-    return "dsh-cardbench.canvas.camera.v1." + scope;
-  }
-  function readCamera(scope) {
-    try {
-      const camera = JSON.parse(window.sessionStorage.getItem(cameraKey(scope)));
-      if (Number.isFinite(camera?.x) && Number.isFinite(camera.y) && camera.scale > 0 && camera.scale <= 3) return camera;
-    } catch {
-    }
-    return { x: 0, y: 0, scale: 1 };
-  }
-  function createFreeCanvas({ React, tr, controller }) {
-    const h = React.createElement;
-    return function FreeCanvas({ cards, visible, renderNote, scope }) {
-      const positions = controller.useStore((state) => state.positions);
-      const places = React.useMemo(() => layout(cards, positions), [cards, positions]);
-      const surface = React.useRef(null);
-      const world = React.useRef(null);
-      const zoomLabel = React.useRef(null);
-      const camera = React.useRef(null);
-      if (!camera.current) camera.current = readCamera(scope);
-      const gesture = React.useRef(null);
-      const keyboardGrip = React.useRef(null);
-      const skipClick = React.useRef(false);
-      const [placing, setPlacing] = React.useState(null);
-      const [pending, setPending] = React.useState(() => /* @__PURE__ */ new Map());
-      const visibleKey = React.useMemo(() => visible.map((card) => card.id).sort().join("|"), [visible]);
-      function saveCamera() {
-        try {
-          window.sessionStorage.setItem(cameraKey(scope), JSON.stringify(camera.current));
-        } catch {
-        }
-      }
-      function displayCamera(next, save2 = false) {
-        camera.current = next;
-        paintCamera(world.current, zoomLabel.current, next);
-        if (save2) saveCamera();
-      }
-      function fit() {
-        const w = surface.current.clientWidth, height = surface.current.clientHeight;
-        let left = Infinity, right = -Infinity, top = Infinity, bottom = -Infinity;
-        for (const card of visible) {
-          const { x, y } = places.get(card.id);
-          left = Math.min(left, x);
-          right = Math.max(right, x + cardWidth);
-          top = Math.min(top, y);
-          bottom = Math.max(bottom, y + cardHeight);
-        }
-        const scale = Math.max(1e-5, Math.min(1, (w - 32) / (right - left), (height - 68) / (bottom - top)));
-        displayCamera({
-          x: (w - (right - left) * scale) / 2 - left * scale,
-          y: (height - 36 - (bottom - top) * scale) / 2 - top * scale,
-          scale
-        }, true);
-      }
-      function zoom(factor, point) {
-        const center = point || { x: surface.current.clientWidth / 2, y: surface.current.clientHeight / 2 };
-        displayCamera(zoomAt(camera.current, center, factor, 0.025), !point);
-      }
-      React.useLayoutEffect(() => {
-        displayCamera(camera.current);
-        const stopWheel = watchCanvasWheel(surface.current, zoom, () => Boolean(gesture.current), saveCamera);
-        return () => {
-          gesture.current?.();
-          stopWheel();
-        };
-      }, [scope]);
-      React.useLayoutEffect(() => {
-        setPlacing(null);
-        const { x, y, scale } = camera.current;
-        const { clientWidth: w, clientHeight: height } = surface.current;
-        if (w && height && !visible.some((card) => {
-          const p = places.get(card.id);
-          return p.x * scale + x < w && (p.x + cardWidth) * scale + x > 0 && p.y * scale + y < height && (p.y + cardHeight) * scale + y > 0;
-        })) fit();
-        return () => gesture.current?.();
-      }, [visibleKey]);
-      React.useEffect(() => {
-        if (scope !== "active") return;
-        function placement() {
-          const { x, y, scale } = camera.current;
-          const stage = surface.current;
-          const left = Math.round((stage.clientWidth / 2 - x) / scale - cardWidth / 2);
-          const top = Math.round((stage.clientHeight / 2 - y) / scale - cardHeight / 2);
-          const all = [...places.values()];
-          for (let i = 0; ; i++) {
-            const px = left + i % 3 * (cardWidth + gap), py = top + Math.floor(i / 3) * (cardHeight + gap);
-            if (!all.some((p) => Math.abs(p.x - px) < cardWidth + 6 && Math.abs(p.y - py) < cardHeight + 6)) return { x: px, y: py };
-          }
-        }
-        controller.elements.canvasPlacement = placement;
-        return () => {
-          if (controller.elements.canvasPlacement === placement) controller.elements.canvasPlacement = null;
-        };
-      }, [places, scope]);
-      async function move(p, x, y) {
-        x = Math.round(x);
-        y = Math.round(y);
-        if (pending.has(p.id) || x === p.x && y === p.y) return;
-        setPending((current) => new Map(current).set(p.id, { x, y, rev: p.rev }));
-        try {
-          await controller.moveCard(p.id, x, y, p.rev);
-        } finally {
-          setPending((current) => {
-            const next = new Map(current);
-            next.delete(p.id);
-            return next;
-          });
-        }
-      }
-      function onPointerDown(e) {
-        keyboardGrip.current = null;
-        skipClick.current = false;
-        if (placing || !e.isPrimary || e.button !== 0) return;
-        const grip = e.target.closest(".cb-drag-handle");
-        if (!grip && !e.target.classList.contains("cb-canvas-ground")) return;
-        const slot = grip?.closest("[data-canvas-id]");
-        const p = slot && places.get(slot.dataset.canvasId);
-        if (p && pending.has(p.id)) return;
-        gesture.current?.();
-        const from = camera.current;
-        const startX = e.clientX, startY = e.clientY;
-        function preview(dx, dy) {
-          if (slot) {
-            slot.dataset.held = "";
-            slot.style.transform = "translate(" + (p.x + dx / from.scale - slot.offsetLeft) + "px," + (p.y + dy / from.scale - slot.offsetTop) + "px)";
-          } else displayCamera({ ...from, x: from.x + dx, y: from.y + dy });
-        }
-        function clear() {
-          gesture.current = null;
-          if (slot) {
-            delete slot.dataset.held;
-            slot.style.removeProperty("transform");
-          }
-        }
-        gesture.current = trackCanvasGesture(e, grip || e.target, {
-          paint: preview,
-          finish(dx, dy, moved) {
-            clear();
-            skipClick.current = Boolean(p) || moved;
-            if (!moved) {
-              if (p) setPlacing(p);
-              return;
-            }
-            if (p) {
-              const bounds = surface.current.getBoundingClientRect();
-              const x = startX + dx, y = startY + dy;
-              if (x >= bounds.left && x <= bounds.right && y >= bounds.top && y <= bounds.bottom) {
-                void move(p, p.x + dx / from.scale, p.y + dy / from.scale);
-              }
-            } else displayCamera({ ...from, x: from.x + dx, y: from.y + dy }, true);
-          },
-          cancel() {
-            clear();
-            if (!slot && world.current) displayCamera(from);
-          }
-        });
-      }
-      function onClick(e) {
-        if (skipClick.current && e.detail) {
-          e.stopPropagation();
-          return;
-        }
-        if (e.target.closest(".cb-canvas-tools, .cb-canvas-prompt")) return;
-        if (placing) {
-          e.stopPropagation();
-          if (e.target.closest(".cb-drag-handle")?.closest("[data-canvas-id]")?.dataset.canvasId !== placing.id) {
-            const target = e.target.getBoundingClientRect();
-            const pointer = e.detail ? e : { clientX: target.left + target.width / 2, clientY: target.top + target.height / 2 };
-            const point = worldPoint(camera.current, viewportPoint(surface.current, pointer));
-            void move(placing, point.x - cardWidth / 2, point.y - 24);
-          }
-          setPlacing(null);
-        } else if (e.target.closest(".cb-drag-handle")) {
-          const id = e.target.closest("[data-canvas-id]").dataset.canvasId;
-          if (!pending.has(id)) setPlacing(places.get(id));
-        }
-      }
-      function reveal(control) {
-        const card = control.closest("[data-canvas-id]");
-        if (!card || gesture.current) return;
-        const clip = surface.current.getBoundingClientRect();
-        const cardBox = card.getBoundingClientRect();
-        const box = cardBox.width <= clip.width - 8 && cardBox.height <= clip.height - 8 ? cardBox : control.getBoundingClientRect();
-        const dx = Math.max(0, clip.left + 4 - box.left) - Math.max(0, box.right - clip.right + 4);
-        const dy = Math.max(0, clip.top + 4 - box.top) - Math.max(0, box.bottom - clip.bottom + 4);
-        if (dx || dy) {
-          const from = camera.current;
-          displayCamera({ ...from, x: from.x + dx, y: from.y + dy }, true);
-        }
-      }
-      React.useLayoutEffect(() => {
-        const grip = keyboardGrip.current;
-        if (!grip) return;
-        if (grip.isConnected && grip === grip.ownerDocument.activeElement) reveal(grip);
-        if (!pending.has(grip.closest("[data-canvas-id]")?.dataset.canvasId)) keyboardGrip.current = null;
-      }, [pending, places]);
-      function onKey(e) {
-        if (e.key === "Escape" && placing) {
-          e.preventDefault();
-          e.stopPropagation();
-          setPlacing(null);
-          return;
-        }
-        const delta = arrows[e.key];
-        const grip = e.target.closest(".cb-drag-handle");
-        if (!delta || !grip && e.target !== surface.current) return;
-        e.preventDefault();
-        const step = e.shiftKey ? 32 : 8;
-        if (grip) {
-          const p = places.get(grip.closest("[data-canvas-id]").dataset.canvasId);
-          keyboardGrip.current = grip;
-          setPlacing(null);
-          void move(p, p.x + delta[0] * step, p.y + delta[1] * step);
-        } else {
-          const from = camera.current;
-          displayCamera({ ...from, x: from.x - delta[0] * step * 3, y: from.y - delta[1] * step * 3 }, true);
-        }
-      }
-      const drawOrder = visible.slice().sort((a, b) => (places.get(a.id).z || 0) - (places.get(b.id).z || 0));
-      return h(
-        "div",
-        {
-          className: "cb-free-canvas",
-          ref: surface,
-          tabIndex: 0,
-          role: "region",
-          "aria-label": tr("canvasView"),
-          onPointerDown,
-          onKeyDown: onKey,
-          onFocusCapture: (e) => {
-            if (e.target.matches(":focus-visible")) reveal(e.target);
-          },
-          onClickCapture: onClick,
-          "data-placing": placing ? "" : void 0
-        },
-        h("div", { className: "cb-canvas-ground", "aria-hidden": true }),
-        h("div", { className: "cb-canvas-world", ref: world }, drawOrder.map((card) => {
-          const saved = places.get(card.id), preview = pending.get(card.id);
-          const p = preview?.rev === saved.rev ? preview : saved;
-          return h("div", {
-            key: card.id,
-            className: "cb-canvas-slot",
-            "data-canvas-id": card.id,
-            style: { left: p.x, top: p.y, width: cardWidth, height: cardHeight }
-          }, renderNote(card));
-        })),
-        placing && h(
-          "div",
-          { className: "cb-canvas-prompt", role: "status", "data-native-wheel": "" },
-          tr("canvasPlace"),
-          " ",
-          h("button", { type: "button", className: "cb-link", onClick: () => setPlacing(null) }, tr("cancel"))
-        ),
-        h(
-          "div",
-          { className: "cb-canvas-tools", "data-native-wheel": "" },
-          h("button", { type: "button", className: "cb-btn", onClick: fit }, tr("canvasFit")),
-          h("button", { type: "button", className: "cb-btn", "aria-label": tr("canvasZoomOut"), onClick: () => zoom(1 / 1.25) }, "−"),
-          h("span", { ref: zoomLabel }),
-          h("button", { type: "button", className: "cb-btn", "aria-label": tr("canvasZoomIn"), onClick: () => zoom(1.25) }, "+")
-        )
-      );
-    };
-  }
-
   // src/client/network-routing.js
   var distance = (a, b) => Math.abs(a.x - b.x) + Math.abs(a.y - b.y);
   var same = (a, b) => a.x === b.x && a.y === b.y;
@@ -3833,24 +3641,27 @@
       }
     }
   }
-  function buildNetwork(cards, threads, edges, folded) {
-    const byCard = /* @__PURE__ */ new Map();
-    for (const thread of threads) {
-      if (!byCard.has(thread.cardId)) byCard.set(thread.cardId, []);
-      byCard.get(thread.cardId).push(thread);
+  function buildNetwork(cards, threads, edges, folded, getTree) {
+    if (!getTree) {
+      const byCard = /* @__PURE__ */ new Map();
+      for (const thread of threads) {
+        if (!byCard.has(thread.cardId)) byCard.set(thread.cardId, []);
+        byCard.get(thread.cardId).push(thread);
+      }
+      getTree = (card) => buildNodeTree(card, byCard.get(card.id) || []);
     }
     const nodes = /* @__PURE__ */ new Map();
     const cardsInOrder = cards.filter((card) => card.status === "active" || card.pendingAction).sort((a, b) => (a.createdAt || "").localeCompare(b.createdAt || "") || a.id.localeCompare(b.id));
     const labels2 = /* @__PURE__ */ new Map();
     markSameNames(cardsInOrder, labels2);
     const boxes = cardsInOrder.map((card) => {
-      const { root } = buildNodeTree(card, byCard.get(card.id) || []);
+      const { root } = getTree(card);
       const rows = [];
-      const stack = [{ node: root, parent: null, visibleParent: null }];
+      const stack = [{ node: root, parent: null, visibleAncestor: null, foldedInto: null }];
       while (stack.length) {
-        const { node, parent, visibleParent } = stack.pop();
+        const { node, parent, visibleAncestor, foldedInto } = stack.pop();
         const pending = pendingThreadAction(node.thread);
-        const archived = Boolean(node.thread?.archivedAt) && !pending;
+        const archived = isArchivedNode(node);
         const endpoint = { cardId: card.id, nodeId: node.id };
         const key = endpointKey(endpoint);
         const title = labels2.get(node === root ? card : node) ?? node.title;
@@ -3859,12 +3670,13 @@
           endpoint,
           node,
           parent,
+          visibleAncestor,
           title,
           depth: node.depth,
           index: rows.length,
           archived,
           writable: card.status === "active" && !card.pendingAction && !archived && !pending,
-          representative: visibleParent || key,
+          representative: foldedInto || key,
           hiddenIn: 0,
           hiddenOut: 0,
           hiddenUndirected: 0,
@@ -3872,20 +3684,16 @@
           connections: [],
           hasChildren: false
         };
-        let nextVisibleParent = visibleParent;
-        if (node === root || !archived) {
+        const included = node === root || !archived;
+        if (included) {
           nodes.set(key, row);
-          if (parent?.endpoint) {
-            let ancestor = parent;
-            while (ancestor && !nodes.has(ancestor.key)) ancestor = ancestor.parent;
-            if (ancestor) ancestor.hasChildren = true;
-          }
-          if (!visibleParent) rows.push(row);
-          if (folded.has(key)) nextVisibleParent ||= key;
+          if (visibleAncestor) visibleAncestor.hasChildren = true;
+          if (!foldedInto) rows.push(row);
         }
+        const nextFold = foldedInto ?? (included && folded.has(key) ? key : null);
         markSameNames(node.children, labels2);
         for (let i = node.children.length - 1; i >= 0; i--) {
-          stack.push({ node: node.children[i], parent: row, visibleParent: nextVisibleParent });
+          stack.push({ node: node.children[i], parent: row, visibleAncestor: included ? row : visibleAncestor, foldedInto: nextFold });
         }
       }
       return { card, rows };
@@ -3932,22 +3740,22 @@
   }
   function layoutNetwork(boxes, width, positions) {
     const narrow = width < 600;
-    const gutter = narrow ? 56 : 44;
-    const boxWidth = Math.min(238, Math.max(120, narrow ? width - gutter - 26 : width * 0.36));
-    const range = Math.max(0, width - 2 * gutter - boxWidth);
+    const gutter2 = narrow ? 56 : 44;
+    const boxWidth = Math.min(238, Math.max(120, narrow ? width - gutter2 - 26 : width * 0.36));
+    const range = Math.max(0, width - 2 * gutter2 - boxWidth);
     const bottoms = [22, narrow ? 22 : 56];
     const result = /* @__PURE__ */ new Map();
     for (const [i, { card, rows }] of boxes.entries()) {
       const col = narrow ? 0 : i % 2;
-      const initial = { x: gutter + (col ? range : 0), y: bottoms[col] };
+      const initial = { x: gutter2 + (col ? range : 0), y: bottoms[col] };
       const saved = positions.get((narrow ? "n/" : "w/") + card.id);
-      const x = saved ? Math.min(gutter + range, Math.max(gutter, saved.x)) : initial.x;
+      const x = saved ? Math.min(gutter2 + range, Math.max(gutter2, saved.x)) : initial.x;
       const y = saved ? Math.max(16, saved.y) : initial.y;
       const height = headerHeight + (rows.length - 1) * rowHeight;
       result.set(card.id, { x, y, width: boxWidth, height, left: narrow || col === 1 });
       bottoms[col] = Math.max(bottoms[col], y + height + 48);
     }
-    return { boxes: result, narrow, gutter, maxX: gutter + range };
+    return { boxes: result, narrow, gutter: gutter2, maxX: gutter2 + range };
   }
   function portPoint(row, layout2) {
     const box = layout2.boxes.get(row.endpoint.cardId);
@@ -3955,6 +3763,691 @@
       x: box.x + (box.left ? 0 : box.width),
       y: box.y + (row.index ? headerHeight + (row.index - 0.5) * rowHeight : headerHeight / 2),
       side: box.left ? -1 : 1
+    };
+  }
+
+  // src/client/canvas-frames.js
+  var frameWidth = 244;
+  var noteHeight = 166;
+  var rowHeight2 = 44;
+  var rootHeader = 148;
+  var gutter = 6;
+  function buildCanvasFrames(cards, threads, edges, getTree, overrides, branch) {
+    const folded = /* @__PURE__ */ new Set();
+    for (const card of cards) {
+      if (card.status !== "active" && !card.pendingAction) continue;
+      const { nodes } = getTree(card);
+      const origin = branch?.cardId === card.id ? nodes.get(branch.nodeId) : null;
+      for (const node of nodes.values()) {
+        if (!node.children.length) continue;
+        const key = endpointKey({ cardId: card.id, nodeId: node.id });
+        if (overrides.get(key) ?? node.depth >= (origin?.depth ?? 0) + 2) folded.add(key);
+      }
+      for (let node = origin?.parent; node; node = node.parent) folded.delete(endpointKey({ cardId: card.id, nodeId: node.id }));
+    }
+    const graph = buildNetwork(cards, threads, edges, folded, getTree);
+    const frames = /* @__PURE__ */ new Map(), byKey = /* @__PURE__ */ new Map();
+    for (const { card, rows } of graph.boxes) {
+      for (const row of rows) {
+        const parent = byKey.get(row.visibleAncestor?.key);
+        const isOrigin = branch?.cardId === card.id && branch.nodeId === row.endpoint.nodeId;
+        if (branch && !parent && !isOrigin) continue;
+        const boardRoot = !branch && !parent;
+        const depth = parent ? parent.depth + 1 : 0;
+        const frame = {
+          row,
+          depth,
+          children: [],
+          top: 0,
+          inset: 0,
+          absTop: 0,
+          absInset: 0,
+          head: boardRoot ? row.hasChildren ? rootHeader : noteHeight : rowHeight2,
+          boardRoot
+        };
+        if (parent) parent.children.push(frame);
+        else frames.set(card.id, frame);
+        byKey.set(row.key, frame);
+      }
+    }
+    const ordered = [...byKey.values()];
+    for (let i = ordered.length - 1; i >= 0; --i) {
+      const frame = ordered[i];
+      let height = frame.head;
+      for (const child of frame.children) {
+        child.top = height;
+        child.inset = child.depth <= 5 ? gutter : 0;
+        height += child.height + gutter;
+      }
+      frame.height = height;
+    }
+    for (const frame of ordered) {
+      for (const child of frame.children) {
+        child.absTop = frame.absTop + child.top;
+        child.absInset = frame.absInset + child.inset;
+      }
+    }
+    return { graph, frames, byKey, folded };
+  }
+  function canvasConnections(model, visibleIds) {
+    const wires = [], hidden = /* @__PURE__ */ new Map();
+    for (const wire of model.graph.wires.values()) {
+      const a = wire.start.endpoint.cardId, b = wire.end.endpoint.cardId;
+      if (a === b || !visibleIds.has(a) || !visibleIds.has(b)) continue;
+      wires.push(wire);
+      for (const link of wire.links) {
+        for (const [actual, shown] of [[link.a, link.start], [link.b, link.end]]) {
+          if (actual === shown) continue;
+          if (!hidden.has(shown.key)) hidden.set(shown.key, []);
+          hidden.get(shown.key).push(link);
+        }
+      }
+    }
+    return { wires, hidden };
+  }
+  function canvasWirePath(wire, frames, places, index) {
+    const a = places.get(wire.start.endpoint.cardId), b = places.get(wire.end.endpoint.cardId);
+    const overlapX = Math.abs(a.x - b.x) < frameWidth;
+    const right = overlapX || a.x < b.x;
+    function anchor(row, place, east) {
+      const frame = frames.get(row.key);
+      return {
+        x: place.x + (east ? frameWidth - frame.absInset : frame.absInset),
+        y: place.y + frame.absTop + (frame.boardRoot ? 27 : rowHeight2 / 2)
+      };
+    }
+    const endRight = overlapX || !right;
+    const start = anchor(wire.start, a, right), end = anchor(wire.end, b, endRight);
+    const p = { x: a.x + (right ? frameWidth : 0), y: start.y, side: right ? 1 : -1 };
+    const q = { x: b.x + (endRight ? frameWidth : 0), y: end.y, side: endRight ? 1 : -1 };
+    const route = wireRoute(p, q, { boxes: places }, index, false, false);
+    if (route) return `M ${start.x} ${start.y} L ${route.d.slice(2)} L ${end.x} ${end.y}`;
+    const arm = (right ? 1 : -1) * Math.max(30, Math.abs(end.x - start.x) / 2);
+    return `M ${start.x} ${start.y} C ${start.x + arm} ${start.y}, ${end.x + (endRight ? 1 : -1) * Math.abs(arm)} ${end.y}, ${end.x} ${end.y}`;
+  }
+
+  // src/client/views/canvas-frames.js
+  function createFrameViews({ React, tr }) {
+    const h = React.createElement;
+    const button = (label, text, props) => h("button", { type: "button", title: label, "aria-label": label, ...props }, text);
+    function Frame({ frame, model, connections, controls, note }) {
+      const { row, children, boardRoot } = frame;
+      const { key, endpoint } = row;
+      const expanded = !model.folded.has(key);
+      const hiddenLinks = connections?.hidden.get(key);
+      const foldLabel = tr(expanded ? "treeCollapse" : "treeExpand").replace("{title}", () => row.title);
+      const focusLabel = tr("canvasFocusBranch").replace("{title}", () => row.title);
+      return h(
+        "div",
+        {
+          className: "cb-frame" + (boardRoot ? " cb-frame-card" : ""),
+          "data-canvas-node": key,
+          style: { height: frame.height, top: frame.top, insetInline: frame.inset }
+        },
+        note && h("div", { className: "cb-frame-note", style: { height: row.hasChildren ? frame.head - 44 : frame.head } }, note),
+        (!boardRoot || row.hasChildren) && h(
+          "div",
+          { className: "cb-frame-head" },
+          row.hasChildren && button(foldLabel, boardRoot ? (expanded ? "▾  " : "▸  ") + tr("treeNodes") : expanded ? "▾" : "▸", {
+            className: "cb-frame-fold",
+            "aria-expanded": expanded,
+            "data-canvas-fold": key,
+            onClick: () => controls.fold(row)
+          }),
+          !boardRoot && button(row.title, row.title, {
+            className: "cb-frame-title",
+            "data-canvas-open": key,
+            onClick: () => controls.open(endpoint)
+          }),
+          hiddenLinks && button(tr("canvasHiddenLinks").replace("{n}", String(hiddenLinks.length)), "↗ " + hiddenLinks.length, {
+            className: "cb-frame-proxy",
+            "data-canvas-proxy": key,
+            "aria-haspopup": "dialog",
+            onClick: () => controls.proxy(key)
+          }),
+          row.hasChildren && controls.branchKey !== key && button(focusLabel, "⛶", {
+            className: "cb-frame-focus",
+            "data-canvas-focus": key,
+            onClick: () => controls.focus(row)
+          })
+        ),
+        children.map((child) => h(Frame, { key: child.row.key, frame: child, model, connections, controls }))
+      );
+    }
+    function WireLayer({ wires, model, places, dragPaint }) {
+      const marker = "cb-frame-arrow-" + React.useId();
+      const svg = React.useRef(null);
+      const paths2 = React.useMemo(() => wires.map((wire, index) => ({
+        wire,
+        d: canvasWirePath(wire, model.byKey, places, index),
+        title: wire.links.map((link) => nodePath2(link.a) + (link.directed ? " → " : " — ") + nodePath2(link.b)).join("\n")
+      })), [wires, model, places]);
+      React.useLayoutEffect(() => {
+        const byCard = /* @__PURE__ */ new Map();
+        const elements = svg.current.querySelectorAll("[data-canvas-wire]");
+        paths2.forEach(({ wire, d }, index) => {
+          const entry = { element: elements[index], wire, d, index };
+          for (const id of [wire.start.endpoint.cardId, wire.end.endpoint.cardId]) {
+            if (!byCard.has(id)) byCard.set(id, []);
+            byCard.get(id).push(entry);
+          }
+        });
+        dragPaint.current = (id, preview) => {
+          const connected = byCard.get(id);
+          if (!connected) return;
+          const next = preview && new Map(places).set(id, { ...places.get(id), ...preview });
+          for (const { element, wire, d, index } of connected) {
+            element.setAttribute("d", next ? canvasWirePath(wire, model.byKey, next, index) : d);
+          }
+        };
+        return () => {
+          dragPaint.current = null;
+        };
+      }, [paths2]);
+      return h(
+        "svg",
+        { className: "cb-frame-wires", ref: svg, "aria-hidden": true },
+        h("defs", null, h("marker", {
+          id: marker,
+          viewBox: "0 0 8 8",
+          refX: 8,
+          refY: 4,
+          markerWidth: 7,
+          markerHeight: 7,
+          markerUnits: "userSpaceOnUse",
+          orient: "auto-start-reverse"
+        }, h("path", { d: "M0,0 L8,4 L0,8 Z" }))),
+        paths2.map(({ wire, d, title }) => h("path", {
+          key: wire.key,
+          d,
+          "data-canvas-wire": wire.key,
+          "data-from": wire.start.key,
+          "data-to": wire.end.key,
+          "data-link-count": wire.links.length,
+          "data-proxy": wire.proxy || void 0,
+          markerStart: wire.arrowStart ? "url(#" + marker + ")" : void 0,
+          markerEnd: wire.arrowEnd ? "url(#" + marker + ")" : void 0
+        }, h("title", null, title)))
+      );
+    }
+    function ProxyList({ links, locate, dismiss }) {
+      const panel = React.useRef(null);
+      React.useLayoutEffect(() => {
+        panel.current.querySelector("button")?.focus({ preventScroll: true });
+      }, []);
+      return h(
+        "section",
+        {
+          className: "cb-canvas-proxies",
+          ref: panel,
+          role: "dialog",
+          "aria-label": tr("canvasCrossLinks"),
+          "data-native-wheel": "",
+          onKeyDown: (e) => {
+            if (e.key === "Escape") {
+              e.preventDefault();
+              e.stopPropagation();
+              dismiss();
+            }
+          }
+        },
+        h(
+          "header",
+          null,
+          h("strong", null, tr("canvasHiddenLinks").replace("{n}", String(links.length))),
+          button(tr("close"), "✕", { className: "cb-icon-btn", onClick: dismiss })
+        ),
+        links.map(({ a, b, edge, directed }) => h(
+          "div",
+          { className: "cb-canvas-pair", key: edge.id },
+          button(nodePath2(a), nodePath2(a), { "data-canvas-locate": a.key, onClick: () => locate(a) }),
+          h("span", { "aria-hidden": true }, directed ? "→" : "—"),
+          button(nodePath2(b), nodePath2(b), { "data-canvas-locate": b.key, onClick: () => locate(b) })
+        ))
+      );
+    }
+    return { Frame, WireLayer, ProxyList };
+  }
+
+  // src/client/views/free-canvas.js
+  var gap = 22;
+  var defaultFolds = /* @__PURE__ */ new Map();
+  var arrows = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
+  var byCreation = (a, b) => (a.order || 0) - (b.order || 0) || (a.createdAt || "").localeCompare(b.createdAt || "") || a.id.localeCompare(b.id);
+  function layout(cards, positions, defaults, frames) {
+    const placed = new Map(positions.map((p) => [p.id, p]));
+    let top = gap, tallest = 0;
+    return new Map(cards.slice().sort(byCreation).map((card, i) => {
+      if (i && i % 3 === 0) {
+        top += tallest + gap;
+        tallest = 0;
+      }
+      const height = frames?.get(card.id)?.height ?? noteHeight;
+      tallest = Math.max(tallest, defaults?.get(card.id)?.height ?? noteHeight);
+      return [card.id, {
+        id: card.id,
+        x: gap + i % 3 * (frameWidth + gap),
+        y: top,
+        rev: 0,
+        z: 0,
+        ...placed.get(card.id),
+        height,
+        width: frameWidth
+      }];
+    }));
+  }
+  function cameraKey(scope) {
+    return "dsh-cardbench.canvas.camera.v1." + scope;
+  }
+  function readCamera(scope) {
+    try {
+      const camera = JSON.parse(window.sessionStorage.getItem(cameraKey(scope)));
+      if (Number.isFinite(camera?.x) && Number.isFinite(camera.y) && camera.scale > 0 && camera.scale <= 3) return camera;
+    } catch {
+    }
+    return { x: 0, y: 0, scale: 1 };
+  }
+  function createFreeCanvas({ React, tr, controller }) {
+    const h = React.createElement;
+    const { Frame, WireLayer, ProxyList } = createFrameViews({ React, tr });
+    return function FreeCanvas({ cards, visible, renderNote, scope, onOpenNode }) {
+      const positions = controller.useStore((state) => state.positions);
+      const threads = controller.useStore((state) => state.threads);
+      const edges = controller.useStore((state) => state.edges);
+      const [folds, setFolds] = React.useState(() => /* @__PURE__ */ new Map());
+      const [branch, setBranch] = React.useState(null);
+      const [branchFolds, setBranchFolds] = React.useState(() => /* @__PURE__ */ new Map());
+      const [linksOn, setLinksOn] = React.useState(true);
+      const [proxy, setProxy] = React.useState(null);
+      const dragPaint = React.useRef(null), focusRequest = React.useRef(null);
+      const defaults = React.useMemo(() => scope === "active" ? buildCanvasFrames(cards, threads, edges, controller.getBoardTree, defaultFolds) : null, [scope, cards, threads, edges]);
+      const frames = React.useMemo(() => defaults && folds.size ? buildCanvasFrames(cards, threads, edges, controller.getBoardTree, folds) : defaults, [defaults, folds]);
+      const visibleIds = React.useMemo(() => new Set(visible.map((card) => card.id)), [visible]);
+      const connections = React.useMemo(() => frames && linksOn ? canvasConnections(frames, visibleIds) : null, [frames, visibleIds, linksOn]);
+      const branchCard = branch && visibleIds.has(branch.cardId) && controller.findCard(branch.cardId);
+      const branchModel = React.useMemo(
+        () => branchCard ? buildCanvasFrames([branchCard], threads, [], controller.getBoardTree, branchFolds, branch) : null,
+        [branchCard, threads, branch, branchFolds]
+      );
+      const branchFrame = branchModel?.frames.get(branch?.cardId);
+      const places = React.useMemo(() => layout(cards, positions, defaults?.frames, frames?.frames), [cards, positions, defaults, frames]);
+      const surface = React.useRef(null);
+      const world = React.useRef(null);
+      const zoomLabel = React.useRef(null);
+      const camera = React.useRef(null);
+      if (!camera.current) camera.current = readCamera(scope);
+      const gesture = React.useRef(null);
+      const keyboardGrip = React.useRef(null);
+      const skipClick = React.useRef(false);
+      const [placing, setPlacing] = React.useState(null);
+      const [pending, setPending] = React.useState(() => /* @__PURE__ */ new Map());
+      const displayPlaces = React.useMemo(() => {
+        if (!pending.size) return places;
+        const next = new Map(places);
+        for (const [id, preview] of pending) {
+          const saved = places.get(id);
+          if (saved?.rev === preview.rev) next.set(id, { ...saved, ...preview });
+        }
+        return next;
+      }, [pending, places]);
+      const wirePlaces = React.useMemo(() => connections?.wires.length ? new Map(visible.map((card) => [card.id, displayPlaces.get(card.id)])) : null, [connections, visible, displayPlaces]);
+      const visibleKey = React.useMemo(() => visible.map((card) => card.id).sort().join("|"), [visible]);
+      function saveCamera() {
+        try {
+          window.sessionStorage.setItem(cameraKey(scope), JSON.stringify(camera.current));
+        } catch {
+        }
+      }
+      function displayCamera(next, save2 = false) {
+        camera.current = next;
+        paintCamera(world.current, zoomLabel.current, next);
+        if (save2) saveCamera();
+      }
+      function fit() {
+        const w = surface.current.clientWidth, height = surface.current.clientHeight;
+        let left = Infinity, right = -Infinity, top = Infinity, bottom = -Infinity;
+        for (const card of visible) {
+          const { x, y, height: height2 } = displayPlaces.get(card.id);
+          left = Math.min(left, x);
+          right = Math.max(right, x + frameWidth);
+          top = Math.min(top, y);
+          bottom = Math.max(bottom, y + height2);
+        }
+        const scale = Math.max(1e-5, Math.min(1, (w - 32) / (right - left), (height - 68) / (bottom - top)));
+        displayCamera({
+          x: (w - (right - left) * scale) / 2 - left * scale,
+          y: (height - 36 - (bottom - top) * scale) / 2 - top * scale,
+          scale
+        }, true);
+      }
+      function zoom(factor, point) {
+        const center = point || { x: surface.current.clientWidth / 2, y: surface.current.clientHeight / 2 };
+        displayCamera(zoomAt(camera.current, center, factor, 0.025), !point);
+      }
+      React.useLayoutEffect(() => {
+        displayCamera(camera.current);
+        const stopWheel = watchCanvasWheel(surface.current, zoom, () => Boolean(gesture.current), saveCamera);
+        return () => {
+          gesture.current?.();
+          stopWheel();
+        };
+      }, [scope]);
+      React.useLayoutEffect(() => {
+        setPlacing(null);
+        const { x, y, scale } = camera.current;
+        const { clientWidth: w, clientHeight: height } = surface.current;
+        if (w && height && !visible.some((card) => {
+          const p = places.get(card.id);
+          return p.x * scale + x < w && (p.x + frameWidth) * scale + x > 0 && p.y * scale + y < height && (p.y + p.height) * scale + y > 0;
+        })) fit();
+        return () => gesture.current?.();
+      }, [visibleKey]);
+      React.useEffect(() => {
+        if (scope !== "active") return;
+        function placement() {
+          const { x, y, scale } = camera.current;
+          const stage = surface.current;
+          const left = Math.round((stage.clientWidth / 2 - x) / scale - frameWidth / 2);
+          const top = Math.round((stage.clientHeight / 2 - y) / scale - noteHeight / 2);
+          const all = [...places.values()];
+          for (let i = 0; ; i++) {
+            const px = left + i % 3 * (frameWidth + gap), py = top + Math.floor(i / 3) * (noteHeight + gap);
+            if (!all.some((p) => Math.abs(p.x - px) < frameWidth + 6 && p.y < py + noteHeight + 6 && py < p.y + p.height + 6)) return { x: px, y: py };
+          }
+        }
+        controller.elements.canvasPlacement = placement;
+        return () => {
+          if (controller.elements.canvasPlacement === placement) controller.elements.canvasPlacement = null;
+        };
+      }, [places, scope]);
+      async function move(p, x, y) {
+        x = Math.round(x);
+        y = Math.round(y);
+        if (pending.has(p.id) || x === p.x && y === p.y) return;
+        setPending((current) => new Map(current).set(p.id, { x, y, rev: p.rev }));
+        try {
+          await controller.moveCard(p.id, x, y, p.rev);
+        } finally {
+          setPending((current) => {
+            const next = new Map(current);
+            next.delete(p.id);
+            return next;
+          });
+        }
+      }
+      function onPointerDown(e) {
+        keyboardGrip.current = null;
+        skipClick.current = false;
+        if (placing || branchFrame || !e.isPrimary || e.button !== 0) return;
+        const grip = e.target.closest(".cb-drag-handle");
+        if (!grip && !e.target.classList.contains("cb-canvas-ground")) return;
+        const slot = grip?.closest("[data-canvas-id]");
+        const p = slot && places.get(slot.dataset.canvasId);
+        if (p && pending.has(p.id)) return;
+        gesture.current?.();
+        const from = camera.current;
+        const startX = e.clientX, startY = e.clientY;
+        function preview(dx, dy) {
+          if (slot) {
+            slot.dataset.held = "";
+            slot.style.transform = "translate(" + (p.x + dx / from.scale - slot.offsetLeft) + "px," + (p.y + dy / from.scale - slot.offsetTop) + "px)";
+            dragPaint.current?.(p.id, { x: p.x + dx / from.scale, y: p.y + dy / from.scale });
+          } else displayCamera({ ...from, x: from.x + dx, y: from.y + dy });
+        }
+        function clear() {
+          gesture.current = null;
+          if (slot) {
+            delete slot.dataset.held;
+            slot.style.removeProperty("transform");
+            dragPaint.current?.(p.id);
+          }
+        }
+        gesture.current = trackCanvasGesture(e, grip || e.target, {
+          paint: preview,
+          finish(dx, dy, moved) {
+            clear();
+            skipClick.current = Boolean(p) || moved;
+            if (!moved) {
+              if (p) setPlacing(p);
+              return;
+            }
+            if (p) {
+              const bounds = surface.current.getBoundingClientRect();
+              const x = startX + dx, y = startY + dy;
+              if (x >= bounds.left && x <= bounds.right && y >= bounds.top && y <= bounds.bottom) {
+                void move(p, p.x + dx / from.scale, p.y + dy / from.scale);
+              }
+            } else displayCamera({ ...from, x: from.x + dx, y: from.y + dy }, true);
+          },
+          cancel() {
+            clear();
+            if (!slot && world.current) displayCamera(from);
+          }
+        });
+      }
+      function onClick(e) {
+        if (skipClick.current && e.detail) {
+          e.stopPropagation();
+          return;
+        }
+        if (e.target.closest(".cb-canvas-tools, .cb-canvas-prompt, .cb-canvas-proxies")) return;
+        if (placing) {
+          e.stopPropagation();
+          if (e.target.closest(".cb-drag-handle")?.closest("[data-canvas-id]")?.dataset.canvasId !== placing.id) {
+            const target = e.target.getBoundingClientRect();
+            const pointer = e.detail ? e : { clientX: target.left + target.width / 2, clientY: target.top + target.height / 2 };
+            const point = worldPoint(camera.current, viewportPoint(surface.current, pointer));
+            void move(placing, point.x - frameWidth / 2, point.y - 24);
+          }
+          setPlacing(null);
+        } else if (e.target.closest(".cb-drag-handle")) {
+          const id = e.target.closest("[data-canvas-id]").dataset.canvasId;
+          if (!pending.has(id)) setPlacing(places.get(id));
+        }
+      }
+      function reveal(control) {
+        const card = control.closest("[data-canvas-id]");
+        if (!card || gesture.current) return;
+        const clip = surface.current.getBoundingClientRect();
+        const cardBox = card.getBoundingClientRect();
+        const box = cardBox.width <= clip.width - 8 && cardBox.height <= clip.height - 8 ? cardBox : control.getBoundingClientRect();
+        const dx = Math.max(0, clip.left + 4 - box.left) - Math.max(0, box.right - clip.right + 4);
+        const dy = Math.max(0, clip.top + 4 - box.top) - Math.max(0, box.bottom - clip.bottom + 4);
+        if (dx || dy) {
+          const from = camera.current;
+          displayCamera({ ...from, x: from.x + dx, y: from.y + dy }, true);
+        }
+      }
+      React.useLayoutEffect(() => {
+        const grip = keyboardGrip.current;
+        if (!grip) return;
+        if (grip.isConnected && grip === grip.ownerDocument.activeElement) reveal(grip);
+        if (!pending.has(grip.closest("[data-canvas-id]")?.dataset.canvasId)) keyboardGrip.current = null;
+      }, [pending, places]);
+      const branchOrigin = React.useRef(null);
+      function requestControl(attribute, key) {
+        focusRequest.current = "[" + attribute + '="' + CSS.escape(key) + '"]';
+      }
+      function focusBranch(row, origin = ["data-canvas-focus", row.key]) {
+        if (!branchFrame) branchOrigin.current = origin;
+        setBranchFolds(/* @__PURE__ */ new Map([[row.key, false]]));
+        setProxy(null);
+        setPlacing(null);
+        setBranch(row.endpoint);
+        requestControl("data-canvas-open", row.key);
+      }
+      function returnToCanvas() {
+        if (branchOrigin.current) requestControl(...branchOrigin.current);
+        setBranch(null);
+      }
+      function locate(row) {
+        if (row.depth > 5) {
+          let parent = row.parent;
+          while (parent && !frames.graph.nodes.has(parent.key)) parent = parent.parent;
+          focusBranch(parent ?? row, ["data-canvas-proxy", proxy]);
+          requestControl("data-canvas-open", row.key);
+          return;
+        }
+        setFolds((previous) => {
+          const next = new Map(previous);
+          for (let parent = row.parent; parent; parent = parent.parent) next.set(parent.key, false);
+          return next;
+        });
+        setProxy(null);
+        focusRequest.current = row.node.depth === 0 ? '[data-canvas-id="' + CSS.escape(row.endpoint.cardId) + '"] .cb-note-open' : '[data-canvas-open="' + CSS.escape(row.key) + '"]';
+      }
+      function dismissProxy() {
+        if (proxy) requestControl("data-canvas-proxy", proxy);
+        setProxy(null);
+      }
+      React.useLayoutEffect(() => {
+        if (!focusRequest.current) return;
+        const control = surface.current.querySelector(focusRequest.current);
+        focusRequest.current = null;
+        if (control) {
+          control.focus({ preventScroll: true });
+          reveal(control);
+        }
+      });
+      React.useEffect(() => {
+        if (branch && !branchFrame) setBranch(null);
+        if (proxy && !connections?.hidden.has(proxy)) setProxy(null);
+      }, [branch, branchFrame, proxy, connections]);
+      const controls = {
+        branchKey: branchFrame?.row.key,
+        focus: focusBranch,
+        open: onOpenNode,
+        proxy: setProxy,
+        fold(row) {
+          const current = branchFrame ? branchModel : frames;
+          const update = branchFrame ? setBranchFolds : setFolds;
+          update((previous) => new Map(previous).set(row.key, !current.folded.has(row.key)));
+          setProxy(null);
+        }
+      };
+      function onKey(e) {
+        if (e.key === "Escape" && placing) {
+          e.preventDefault();
+          e.stopPropagation();
+          setPlacing(null);
+          return;
+        }
+        if (branchFrame) {
+          if (e.key === "Escape") {
+            e.preventDefault();
+            e.stopPropagation();
+            const parent = branchFrame.row.visibleAncestor;
+            if (parent) focusBranch(parent);
+            else returnToCanvas();
+          }
+          return;
+        }
+        const delta = arrows[e.key];
+        const grip = e.target.closest(".cb-drag-handle");
+        if (!delta || !grip && e.target !== surface.current) return;
+        e.preventDefault();
+        const step = e.shiftKey ? 32 : 8;
+        if (grip) {
+          const p = places.get(grip.closest("[data-canvas-id]").dataset.canvasId);
+          keyboardGrip.current = grip;
+          setPlacing(null);
+          void move(p, p.x + delta[0] * step, p.y + delta[1] * step);
+        } else {
+          const from = camera.current;
+          displayCamera({ ...from, x: from.x - delta[0] * step * 3, y: from.y - delta[1] * step * 3 }, true);
+        }
+      }
+      const drawOrder = visible.slice().sort((a, b) => (places.get(a.id).z || 0) - (places.get(b.id).z || 0));
+      const trail = [];
+      for (let row = branchFrame?.row; row; row = row.parent) trail.push(row);
+      trail.reverse();
+      const crumbs = trail.length > 4 ? [trail[0], null, ...trail.slice(-2)] : trail;
+      return h(
+        "div",
+        {
+          className: "cb-free-canvas",
+          ref: surface,
+          tabIndex: 0,
+          role: "region",
+          "aria-label": tr("canvasView"),
+          onPointerDown,
+          onKeyDown: onKey,
+          onFocusCapture: (e) => {
+            if (e.target.matches(":focus-visible")) reveal(e.target);
+          },
+          onClickCapture: onClick,
+          "data-placing": placing ? "" : void 0
+        },
+        h("div", { className: "cb-canvas-ground", "aria-hidden": true }),
+        h("div", { className: "cb-canvas-world", ref: world }, !branchFrame && drawOrder.map((card) => {
+          const p = displayPlaces.get(card.id);
+          const frame = frames?.frames.get(card.id);
+          return h(
+            "div",
+            {
+              key: card.id,
+              className: "cb-canvas-slot",
+              "data-canvas-id": card.id,
+              style: { left: p.x, top: p.y, width: frameWidth, height: p.height }
+            },
+            frame ? h(Frame, { frame, model: frames, connections, controls, note: renderNote(card) }) : renderNote(card)
+          );
+        }), !branchFrame && connections?.wires.length > 0 && h(WireLayer, {
+          model: frames,
+          wires: connections.wires,
+          places: wirePlaces,
+          dragPaint
+        })),
+        branchFrame && h(
+          "div",
+          { className: "cb-canvas-branch", "data-native-wheel": "" },
+          h(
+            "nav",
+            { className: "cb-canvas-trail", "aria-label": tr("treePath") },
+            h("button", { type: "button", className: "cb-link", "data-canvas-home": "", onClick: returnToCanvas }, tr("canvasReturn")),
+            crumbs.map((row) => row === null ? h("span", { key: "ellipsis", "aria-hidden": true }, "…") : h(
+              React.Fragment,
+              { key: row.key },
+              h("span", { "aria-hidden": true }, "›"),
+              row === branchFrame.row || !branchModel.graph.nodes.has(row.key) ? h("span", { "aria-current": row === branchFrame.row ? "location" : void 0 }, row.title) : h("button", { type: "button", className: "cb-link", onClick: () => focusBranch(row) }, row.title)
+            ))
+          ),
+          h(
+            "div",
+            { className: "cb-branch-frame", style: { height: branchFrame.height } },
+            h(Frame, { frame: branchFrame, model: branchModel, controls })
+          )
+        ),
+        proxy && connections?.hidden.has(proxy) && h(ProxyList, {
+          links: connections.hidden.get(proxy),
+          locate,
+          dismiss: dismissProxy
+        }),
+        placing && h(
+          "div",
+          { className: "cb-canvas-prompt", role: "status", "data-native-wheel": "" },
+          tr("canvasPlace"),
+          " ",
+          h("button", { type: "button", className: "cb-link", onClick: () => setPlacing(null) }, tr("cancel"))
+        ),
+        h(
+          "div",
+          { className: "cb-canvas-tools", "data-native-wheel": "", hidden: Boolean(branchFrame) },
+          frames && h("button", {
+            type: "button",
+            className: "cb-btn cb-cross-links",
+            "aria-pressed": linksOn,
+            onClick: () => {
+              setProxy(null);
+              setLinksOn(!linksOn);
+            }
+          }, tr("canvasCrossLinks")),
+          h("button", { type: "button", className: "cb-btn", onClick: fit }, tr("canvasFit")),
+          h("button", { type: "button", className: "cb-btn", "aria-label": tr("canvasZoomOut"), onClick: () => zoom(1 / 1.25) }, "−"),
+          h("span", { ref: zoomLabel }),
+          h("button", { type: "button", className: "cb-btn", "aria-label": tr("canvasZoomIn"), onClick: () => zoom(1.25) }, "+")
+        )
+      );
     };
   }
 
@@ -4126,7 +4619,7 @@
     const action = (text, fn, props) => h("button", { type: "button", className: "cb-btn", onClick: fn, ...props }, text);
     const describe = (a, b, label) => tr(label).replace(/\{(from|to)\}/g, (_, role) => nodePath2(role === "from" ? a : b));
     const direction = (a, b, directed = true) => describe(a, b, directed ? "netDirection" : "netUndirectedPair");
-    return function Network({ initialCardId, focusRoot, onOpen }) {
+    return function Network({ initialTarget, onOpen }) {
       const cards = controller.useStore((s) => s.cards);
       const threads = controller.useStore((s) => s.threads);
       const edges = controller.useStore((s) => s.edges);
@@ -4139,13 +4632,13 @@
       const [positions, setPositions] = useState(readPositions);
       const [motion, setMotion] = useState(null);
       const [width, setWidth] = useState(800);
-      const [picked, setPicked] = useState(() => initialCardId ? endpointKey({ cardId: initialCardId, nodeId: initialCardId }) : null);
+      const [picked, setPicked] = useState(() => initialTarget ? endpointKey(initialTarget) : null);
       const [pending, setPending] = useState(null);
-      const [directed, setDirected] = useState(true);
+      const [directed, setDirected] = useState(initialTarget?.networkView?.directed ?? true);
       const [cursor, setCursor] = useState(null);
       const [selectedEdge, setSelectedEdge] = useState(null);
       const [choices, setChoices] = useState(null);
-      const [showList, setShowList] = useState(false);
+      const [showList, setShowList] = useState(initialTarget?.networkView?.showList ?? false);
       const [notice, setNotice] = useState("");
       const [undo, setUndo] = useState(null);
       const [restoreControl, setRestoreControl] = useState(null);
@@ -4155,8 +4648,8 @@
       const world = useRef(null), zoomLabel = useRef(null), camera = useRef({ x: 0, y: 0, scale: 1 });
       const movingGrip = useRef(null);
       const linksButton = useRef(null), undoButton = useRef(null), lastKeyboardAction = useRef(null);
-      const live = useRef(false), focusAfter = useRef(focusRoot ? { key: picked, block: "center" } : null);
-      const graph = useMemo(() => buildNetwork(cards, threads, edges, folded), [cards, threads, edges, folded]);
+      const live = useRef(false), focusAfter = useRef(initialTarget ? { key: picked, block: "center", networkView: initialTarget.networkView } : null);
+      const graph = useMemo(() => buildNetwork(cards, threads, edges, folded, controller.getBoardTree), [cards, threads, edges, folded]);
       const layout2 = useMemo(() => layoutNetwork(graph.boxes, width, positions), [graph.boxes, width, positions]);
       const scene = useMemo(() => {
         if (!motion || !layout2.boxes.has(motion.id)) return layout2;
@@ -4200,8 +4693,30 @@
       useLayoutEffect(() => {
         const request = focusAfter.current;
         if (!request || !width || width !== map.current.clientWidth) return;
+        const row = graph.nodes.get(request.key);
+        if (row && row.representative !== row.key) {
+          const next = new Set(folded);
+          for (let ancestor = row.parent; ancestor; ancestor = ancestor.parent) next.delete(ancestor.key);
+          setFolded(next);
+          save(foldKey, next);
+          return;
+        }
+        if (!row && initialTarget) {
+          const root = endpointKey({ cardId: initialTarget.cardId, nodeId: initialTarget.cardId });
+          if (root !== request.key && graph.nodes.has(root)) {
+            focusAfter.current = { key: root, block: "center" };
+            setPicked(root);
+            return;
+          }
+        }
         focusAfter.current = null;
         const target = map.current.querySelector('[data-select="' + CSS.escape(request.key) + '"]');
+        if (request.networkView) {
+          target?.focus({ preventScroll: true });
+          displayCamera(request.networkView.camera);
+          map.current.closest(".cb-scroll").scrollTop = request.networkView.scrollTop;
+          return;
+        }
         if (target) reveal(target);
         target?.focus({ preventScroll: true });
         target?.scrollIntoView({ block: request.block, inline: "nearest" });
@@ -4351,6 +4866,14 @@
       function displayCamera(next) {
         camera.current = next;
         paintCamera(world.current, zoomLabel.current, next);
+      }
+      function openSelected(addChild) {
+        onOpen(selected.endpoint, addChild, {
+          camera: { ...camera.current },
+          scrollTop: map.current.closest(".cb-scroll").scrollTop,
+          showList,
+          directed
+        });
       }
       function zoom(factor, point) {
         if (!point) {
@@ -4653,8 +5176,8 @@
           source ? action(tr("cancel"), cancel) : activeLink ? action(tr("netRemove"), (e) => remove(activeLink, e), { disabled: linkBusy(activeLink) }) : selected && h(
             React.Fragment,
             null,
-            action(tr("netOpen"), () => onOpen(selected.endpoint, false)),
-            selected.writable && action(tr("treeAddChild"), () => onOpen(selected.endpoint, true), { disabled: unavailable(selected) })
+            action(tr("netOpen"), () => openSelected(false)),
+            selected.writable && action(tr("treeAddChild"), () => openSelected(true), { disabled: unavailable(selected) })
           ),
           undoA?.writable && undoB?.writable && canUndo && action(
             tr("undo"),
@@ -4948,14 +5471,13 @@
     const boardFields = [
       "cards",
       "threads",
-      "section",
       "view",
       "phase",
       "error",
       "boardStatus",
       "query",
       "openCardId",
-      "networkCardId",
+      "networkTarget",
       "outlineTarget",
       "operations",
       "archiveOperations",
@@ -4971,34 +5493,6 @@
         boardSnapshot = Object.fromEntries(boardFields.map((key) => [key, state[key]]));
       }
       return boardSnapshot;
-    }
-    function SectionTabs({ section, onChange }) {
-      const sections = ["board", "tree"];
-      function onKeyDown(event) {
-        let next;
-        if (event.key === "Home") next = "board";
-        else if (event.key === "End") next = "tree";
-        else if (event.key === "ArrowLeft" || event.key === "ArrowRight") next = section === "board" ? "tree" : "board";
-        else return;
-        event.preventDefault();
-        event.currentTarget.querySelector("#cb-tab-" + next)?.focus();
-        onChange(next);
-      }
-      return h(
-        "div",
-        { className: "cb-tabs", role: "tablist", "aria-label": tr("tabViews"), onKeyDown },
-        sections.map((id) => h("button", {
-          key: id,
-          id: "cb-tab-" + id,
-          type: "button",
-          role: "tab",
-          className: "cb-tab",
-          "aria-selected": id === section,
-          "aria-controls": "cb-tab-panel",
-          tabIndex: id === section ? 0 : -1,
-          onClick: () => onChange(id)
-        }, h(Icon, { name: id }), tr(id === "board" ? "boardTab" : "ideaTreeTab")))
-      );
     }
     function EmptyState({ icon, message, action, onAction }) {
       return h(
@@ -5052,7 +5546,7 @@
       }, []);
       function handlePanelKey(event) {
         if (event.defaultPrevented || event.nativeEvent.isComposing || event.metaKey || event.ctrlKey || event.altKey) return;
-        if (s.section !== "board") return;
+        if (s.view === "network") return;
         const target = event.target;
         if (!event.currentTarget.contains(target)) return;
         const dialog = target.closest('dialog, [role="dialog"], [role="alertdialog"]');
@@ -5071,7 +5565,7 @@
         event.preventDefault();
         event.stopPropagation();
       }
-      const graph = s.section === "tree";
+      const graph = s.view === "network";
       const inArchive = !graph && s.boardStatus === "archived";
       const archiveLabel = tr(inArchive ? "backToBoard" : "archiveBox");
       const split = !graph && s.view === "split";
@@ -5094,7 +5588,7 @@
         return searchText.get(card).includes(query);
       }
       const matches = React.useMemo(() => query ? filtered.filter(matchesQuery) : filtered, [filtered, query, searchText]);
-      const arrangement = useArrangement(listed, matches, graph ? "tree" : s.view);
+      const arrangement = useArrangement(listed, matches, s.view);
       const visible = arrangement.orderedCards;
       const selected = visible.find((card) => card.id === s.openCardId) || visible[0];
       const selectedId = selected?.id ?? null;
@@ -5103,9 +5597,9 @@
         if (selectedId === null) closeDrawer();
         else openCard(selectedId);
       }, [split, selectedId, s.openCardId]);
-      function openNode(node, addChild) {
+      function openNode(node, addChild = false, networkView = null) {
         const card = findCard(node.cardId);
-        if (card) openCard(card.id, { ...node, addChild }, !matchesQuery(card));
+        if (card) openCard(card.id, { ...node, addChild }, !matchesQuery(card), networkView);
       }
       function renderDrawer(card, inline) {
         if (!card) return null;
@@ -5146,7 +5640,7 @@
       } else if ((s.phase === "loading" || s.phase === "idle") && s.cards.length === 0) {
         body = h("div", { className: "cb-empty" }, tr("loading"));
       } else if (graph) {
-        body = s.cards.some((card) => card.status === "active" || card.pendingAction) ? h(Network, { initialCardId: s.networkCardId, focusRoot: Boolean(s.networkCardId), onOpen: openNode }) : h(EmptyState, { icon: "tree", message: tr("treeEmpty") });
+        body = s.cards.some((card) => card.status === "active" || card.pendingAction) ? h(Network, { initialTarget: s.networkTarget, onOpen: openNode }) : h(EmptyState, { icon: "tree", message: tr("treeEmpty") });
       } else if (visible.length === 0 && query) {
         body = h(EmptyState, {
           icon: "search",
@@ -5167,7 +5661,7 @@
       } else if (visible.length === 0) {
         body = inArchive ? h(EmptyState, { icon: "archive", message: tr("archiveEmpty") }) : h(EmptyState, { icon: "note", message: tr("empty"), action: tr("writeFirstNote"), onAction: focusComposer });
       } else if (canvas) {
-        body = h(FreeCanvas, { key: s.boardStatus, cards: s.cards, visible, renderNote, scope: s.boardStatus });
+        body = h(FreeCanvas, { key: s.boardStatus, cards: s.cards, visible, renderNote, scope: s.boardStatus, onOpenNode: openNode });
       } else if (split) {
         body = h(
           "div",
@@ -5190,11 +5684,22 @@
         h(
           "div",
           { className: "cb-topbar" },
-          h(SectionTabs, { section: s.section, onChange: (section) => {
-            if (section === s.section) return;
-            if (section === "tree") openNetwork();
-            else controller.showBoard();
-          } }),
+          h(
+            "div",
+            { className: "cb-views", role: "group", "aria-label": tr("layout") },
+            ["grid", "split", "canvas", "network"].map((view) => h(
+              "button",
+              {
+                key: view,
+                type: "button",
+                className: "cb-view-btn",
+                "aria-pressed": s.view === view,
+                onClick: () => changeView(view)
+              },
+              h(Icon, { name: view === "network" ? "tree" : view, size: 15 }),
+              tr(view === "network" ? "treeNetwork" : view + "View")
+            ))
+          ),
           h(
             "div",
             { className: "cb-tools" },
@@ -5251,30 +5756,14 @@
             "aria-label": tr("search"),
             "aria-keyshortcuts": "/",
             onChange: (event) => set({ query: event.target.value })
-          }), h("kbd", { className: "cb-shortcut", "aria-hidden": true }, "/")),
-          !graph && h(
-            "div",
-            { className: "cb-views", role: "group", "aria-label": tr("layout") },
-            ["grid", "split", "canvas"].map((view) => h(
-              "button",
-              {
-                key: view,
-                type: "button",
-                className: "cb-view-btn",
-                "aria-pressed": s.view === view,
-                onClick: () => changeView(view)
-              },
-              h(Icon, { name: view, size: 15 }),
-              tr(view + "View")
-            ))
-          )
+          }), h("kbd", { className: "cb-shortcut", "aria-hidden": true }, "/"))
         ),
         h(
           "div",
           {
-            id: "cb-tab-panel",
-            role: "tabpanel",
-            "aria-labelledby": "cb-tab-" + s.section,
+            id: "cb-board-content",
+            role: "region",
+            "aria-label": tr(graph ? "treeNetwork" : inArchive ? "archiveBox" : s.view + "View"),
             className: split ? "cb-scroll cb-scroll-split" : canvas ? "cb-scroll cb-scroll-canvas" : "cb-scroll",
             ref: (element) => {
               elements.board = element;
@@ -5494,11 +5983,11 @@
         )
       );
     }
-    function Tree({ card, threads, initialTarget, onTargetRead, active = true }) {
+    function Tree({ card, threads, initialTarget, onTargetRead, selectedNode, active = true }) {
       const archivedSessionIds = controller.useStore((s) => s.archivedSessionIds);
       controller.useStore(() => controller.cardOperation(card.id));
       controller.useStore((s) => s.deletions?.some((plan) => plan.cardId === card.id));
-      const { root, nodes } = useMemo(() => buildNodeTree(card, threads), [card, threads]);
+      const { root, nodes } = controller.getBoardTree(card, threads);
       const targetNode = initialTarget && nodes.get(initialTarget.nodeId);
       const [selectedId, setSelected] = useState(() => {
         if (initialTarget) return targetNode?.id ?? card.id;
@@ -5535,6 +6024,9 @@
         };
       }, []);
       const selected = nodes.get(selectedId) || root;
+      React.useLayoutEffect(() => {
+        if (selectedNode) selectedNode.current = selected.id;
+      }, [selected.id, selectedNode]);
       const currentNodeId = useRef(selected.id);
       currentNodeId.current = selected.id;
       const trail = nodePath(selected);
@@ -6154,9 +6646,16 @@
       turnOtherReason: "其他结束原因（{reason}）",
       turnInheritedOnly: "此会话继承了上级历史，尚无本节点自己的轮次。",
       layout: "白板布局",
+      childCount: "{n} 个子节点",
+      remainingChildren: "还有 {n} 个 · 查看大纲",
+      backToNetwork: "返回关系图",
       resizePanes: "调整主窗宽度",
       gridView: "网格",
       canvasView: "自由画布",
+      canvasCrossLinks: "跨卡关联",
+      canvasFocusBranch: "聚焦「{title}」",
+      canvasHiddenLinks: "{n} 条折叠关联",
+      canvasReturn: "返回自由画布",
       canvasMove: "移动「{title}」。拖动手柄、按方向键，或先点手柄再点落点。",
       canvasPlace: "点选卡片的落点，或按 Esc 取消。",
       canvasFit: "适应画布",
@@ -6441,9 +6940,16 @@
       turnOtherReason: "Other end reason ({reason})",
       turnInheritedOnly: "This session has inherited history and no turns of its own yet.",
       layout: "Board layout",
+      childCount: "Child nodes · {n}",
+      remainingChildren: "{n} more · View outline",
+      backToNetwork: "Back to network",
       resizePanes: "Resize main pane",
       gridView: "Grid",
       canvasView: "Free canvas",
+      canvasCrossLinks: "Cross-card connections",
+      canvasFocusBranch: "Focus on “{title}”",
+      canvasHiddenLinks: "{n} hidden connections",
+      canvasReturn: "Return to free canvas",
       canvasMove: "Move “{title}”. Drag, use the arrow keys, or click the handle and then a destination.",
       canvasPlace: "Choose a position for the card, or press Escape to cancel.",
       canvasFit: "Fit cards",
@@ -6590,7 +7096,7 @@
   border-bottom: 1px solid var(--dsw-alias-border-l1);
   background: var(--cb-surface);
 }
-.cb-tabs, .cb-tools, .cb-views { display: flex; align-items: center; gap: 4px; }
+.cb-tools, .cb-views { display: flex; align-items: center; gap: 4px; }
 .cb-tools { margin-inline-start: auto; }
 .cb-tab, .cb-tool-btn, .cb-view-btn {
   display: inline-flex;
@@ -6746,6 +7252,15 @@
 .cb-note-title { min-width: 0; margin: 0; font-size: 17px; font-weight: 600; line-height: 1.4; overflow-wrap: anywhere; }
 .cb-note-open { padding: 0; border: 0; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
 .cb-note-open:focus-visible { outline: 2px solid var(--dsw-alias-border-selected); }
+.cb-note-children { display: grid; gap: 3px; margin: 8px 0 4px; padding-inline-start: 9px; border-inline-start: 2px solid var(--dsw-alias-border-l1); }
+.cb-child-label { padding-inline-start: 4px; color: var(--dsw-alias-label-secondary); font-size: 12px; }
+.cb-child-preview, .cb-child-count {
+  justify-self: start; align-self: flex-start; min-height: 24px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  padding: 2px 4px; border: 0; border-radius: 4px; background: transparent; color: var(--cb-action); text-align: start;
+  font: inherit; font-size: 12px; cursor: pointer;
+}
+.cb-child-preview:hover, .cb-child-count:hover { background: var(--dsw-alias-interactive-bg-hover); }
+.cb-child-count { color: var(--dsw-alias-label-secondary); }
 .cb-drag-handle {
   display: inline-grid;
   flex: none;
@@ -7276,11 +7791,15 @@
   .cb-rail { position: sticky; top: 0; align-self: start; max-height: 100cqh; }
 }
 @container cardbench (max-width: 400px) {
+  .cb-topbar { gap: 3px 6px; padding-inline: 8px; }
+  .cb-view-btn { padding-inline: 7px; }
+  .cb-view-btn .cb-glyph { display: none; }
   .cb-tab, .cb-tool-btn { padding-inline: 10px; }
   .cb-archive-link span { display: none; }
   .cb-refresh, .cb-archive-link { padding-inline: 0; }
 }
 @media (pointer: coarse) {
+  .cb-child-preview, .cb-child-count { min-width: 44px; min-height: 44px; }
   .cb-title-trigger, .cb-title-editor input { min-height: 44px; }
   .cb-tab, .cb-tool-btn, .cb-view-btn, .cb-chip, .cb-btn, .cb-drag-handle, .cb-icon-btn { min-height: 44px; min-width: 44px; }
   .cb-search-box { min-height: 44px; }
@@ -7291,7 +7810,7 @@
   var split_resizer_default = '.cb-split-resizer { display: none; }\n@container cardbench (width > 660px) {\n  .cb-split {\n    grid-template-columns: minmax(0, var(--cb-primary-width, 65%)) 12px minmax(0, 1fr);\n    grid-template-areas: "detail resizer rail";\n    column-gap: 0;\n  }\n  .cb-split-resizer {\n    grid-area: resizer;\n    display: grid;\n    place-items: center;\n    cursor: col-resize;\n    touch-action: none;\n    user-select: none;\n    outline-offset: -2px;\n  }\n  .cb-split-resizer::after {\n    content: "";\n    width: 3px;\n    height: 32px;\n    border-radius: 3px;\n    background: var(--dsw-alias-border-l1);\n  }\n  .cb-split-resizer:is(:hover, :focus-visible, [data-dragging])::after {\n    background: var(--cb-accent);\n  }\n  .cb-split-resizer:focus-visible { outline: 2px solid var(--dsw-alias-border-selected); }\n}\n';
 
   // src/client/free-canvas.css
-  var free_canvas_default = ".cb-scroll-canvas { display:flex; flex-direction:column; padding:0 var(--cb-gutter) 8px; }\n.cb-free-canvas {\n  flex:1 0 170px; min-width:0; position:relative; isolation:isolate; overflow:clip;\n  border:1px solid var(--dsw-alias-border-l1); border-radius:var(--cb-radius);\n  background:var(--dsw-alias-bg-base);\n}\n.cb-canvas-ground {\n  position:absolute; inset:0; cursor:grab; touch-action:none;\n  background-image:radial-gradient(circle,var(--dsw-alias-border-l2) 1px,transparent 1.1px);\n  background-size:18px 18px;\n}\n.cb-canvas-ground:active { cursor:grabbing; }\n.cb-canvas-world { position:absolute; inset:0; transform-origin:0 0; pointer-events:none; }\n.cb-canvas-slot { position:absolute; pointer-events:auto; }\n.cb-canvas-slot[data-held] { z-index:2; pointer-events:none; }\n.cb-canvas-slot:focus-within { z-index:1; }\n.cb-canvas-slot .cb-note { height:100%; overflow:hidden; }\n.cb-canvas-slot .cb-note-open { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; overflow:hidden; }\n.cb-canvas-slot .cb-note-body, .cb-canvas-slot .cb-blocks { min-height:0; overflow:hidden; }\n.cb-canvas-slot .cb-note-foot { margin-top:auto; flex-shrink:0; }\n.cb-canvas-tools, .cb-canvas-prompt {\n  position:absolute; padding:4px; display:flex; align-items:center; gap:4px;\n  color:var(--dsw-alias-label-primary); background:var(--dsw-alias-bg-layer-1);\n  border:1px solid var(--dsw-alias-border-l1); border-radius:10px;\n}\n.cb-canvas-tools { bottom:8px; inset-inline-end:8px; }\n.cb-canvas-tools .cb-btn { min-width:32px; padding:4px 8px; border:0; }\n.cb-canvas-tools span { min-width:36px; text-align:center; font-size:12px; font-variant-numeric:tabular-nums; }\n.cb-canvas-prompt { inset-block-start:8px; inset-inline-start:8px; max-width:calc(100% - 24px); }\n.cb-free-canvas[data-placing] .cb-canvas-ground { cursor:crosshair; }\n@media (pointer:coarse) { .cb-canvas-tools .cb-btn { min-width:44px; min-height:44px; } }\n";
+  var free_canvas_default = ".cb-scroll-canvas { display:flex; flex-direction:column; padding:0 var(--cb-gutter) 8px; }\n.cb-free-canvas {\n  flex:1 0 170px; min-width:0; position:relative; isolation:isolate; overflow:clip;\n  border:1px solid var(--dsw-alias-border-l1); border-radius:var(--cb-radius);\n  background:var(--dsw-alias-bg-base);\n}\n.cb-canvas-ground {\n  position:absolute; inset:0; cursor:grab; touch-action:none;\n  background-image:radial-gradient(circle,var(--dsw-alias-border-l2) 1px,transparent 1.1px);\n  background-size:18px 18px;\n}\n.cb-canvas-ground:active { cursor:grabbing; }\n.cb-canvas-world { position:absolute; inset:0; transform-origin:0 0; pointer-events:none; }\n.cb-canvas-slot { position:absolute; pointer-events:auto; }\n.cb-canvas-slot[data-held] { z-index:2; pointer-events:none; }\n.cb-canvas-slot:focus-within { z-index:1; }\n.cb-canvas-slot .cb-note { height:100%; overflow:hidden; }\n.cb-canvas-slot .cb-note-open { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; overflow:hidden; }\n.cb-canvas-slot .cb-note-body, .cb-canvas-slot .cb-blocks { min-height:0; overflow:hidden; }\n.cb-canvas-slot .cb-note-foot { margin-top:auto; flex-shrink:0; }\n.cb-canvas-tools, .cb-canvas-prompt {\n  position:absolute; padding:4px; display:flex; align-items:center; gap:4px;\n  color:var(--dsw-alias-label-primary); background:var(--dsw-alias-bg-layer-1);\n  border:1px solid var(--dsw-alias-border-l1); border-radius:10px;\n}\n.cb-canvas-tools { bottom:8px; inset-inline-end:8px; }\n.cb-canvas-tools .cb-btn { min-width:32px; padding:4px 8px; border:0; }\n.cb-canvas-tools span { min-width:36px; text-align:center; font-size:12px; font-variant-numeric:tabular-nums; }\n.cb-canvas-prompt { inset-block-start:8px; inset-inline-start:8px; max-width:calc(100% - 24px); }\n.cb-free-canvas[data-placing] .cb-canvas-ground { cursor:crosshair; }\n@media (pointer:coarse) { .cb-canvas-tools .cb-btn { min-width:44px; min-height:44px; } }\n\n.cb-frame {\n  position:absolute; box-sizing:border-box; min-width:0; border-radius:8px;\n  color:var(--dsw-alias-label-primary); background:var(--dsw-alias-bg-layer-1);\n  box-shadow:inset 0 0 0 1px var(--dsw-alias-border-l2);\n}\n.cb-frame:has(> .cb-frame) {\n  background:color-mix(in srgb,var(--cb-tonal) 48%,var(--dsw-alias-bg-layer-1));\n}\n.cb-frame-card { border-radius:var(--cb-radius); }\n.cb-frame-note > .cb-note { height:100%; min-height:0; }\n.cb-frame-card:has(> .cb-frame-head) > .cb-frame-note .cb-note {\n  border-radius:var(--cb-radius) var(--cb-radius) 0 0; padding:9px 12px 6px;\n}\n.cb-frame-card:has(> .cb-frame-head) > .cb-frame-note .cb-note-open,\n.cb-frame-card:has(> .cb-frame-head) > .cb-frame-note .cb-note-body {\n  display:block; max-width:100%; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;\n}\n.cb-frame-card:has(> .cb-frame-head) > .cb-frame-note .cb-note-body { flex:none; line-height:18px; }\n.cb-frame-note .cb-note-title { flex:1; }\n.cb-frame-note .cb-note-foot { flex-wrap:nowrap; white-space:nowrap; overflow:hidden; }\n.cb-frame-note .cb-kind { min-width:0; overflow:hidden; }\n.cb-frame-note .cb-note-foot { padding-top:3px; }\n.cb-frame-head {\n  box-sizing:border-box; height:44px; display:flex; gap:3px; align-items:center;\n  padding:0 5px; min-width:0; overflow:hidden;\n}\n.cb-frame-head button {\n  height:36px; min-width:32px; margin:0; padding:0 4px; border:0;\n  border-radius:5px; cursor:pointer; color:var(--dsw-alias-label-secondary); background:transparent; font:inherit;\n}\n.cb-frame-head button:hover, .cb-frame-head button:focus-visible { background:var(--dsw-alias-bg-layer-2); color:var(--cb-ink); }\n.cb-frame-head .cb-frame-title {\n  min-width:0; flex:1 1 70px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;\n  text-align:start; color:var(--cb-ink); font-weight:550;\n}\n.cb-frame-head .cb-frame-focus { margin-inline-start:auto; }\n.cb-frame-head .cb-frame-proxy { min-width:36px; color:var(--cb-action); white-space:nowrap; font-size:12px; }\n.cb-frame-card > .cb-frame-head .cb-frame-fold { flex:1; text-align:start; padding-inline-start:8px; font-size:12px; }\n.cb-frame-wires { position:absolute; top:0; left:0; width:1px; height:1px; overflow:visible; z-index:3; pointer-events:none; }\n.cb-frame-wires > path { fill:none; stroke:var(--cb-accent); stroke-width:1.8; }\n.cb-frame-wires > path[data-proxy] { stroke-dasharray:5 4; }\n.cb-frame-wires marker path { fill:var(--cb-accent); }\n.cb-canvas-tools[hidden] { display:none; }\n.cb-canvas-tools .cb-cross-links { font-size:12px; }\n.cb-cross-links[aria-pressed=true] { color:var(--cb-on-tonal); background:var(--cb-tonal); }\n.cb-canvas-branch {\n  position:absolute; inset:0; padding:12px; box-sizing:border-box; overflow:auto;\n  background:var(--dsw-alias-bg-base); color:var(--cb-ink);\n}\n.cb-canvas-trail {\n  display:flex; gap:5px 8px; align-items:center; flex-wrap:wrap; margin-bottom:12px;\n  color:var(--dsw-alias-label-secondary); overflow-wrap:anywhere;\n}\n.cb-canvas-trail .cb-link { margin:0; }\n.cb-branch-frame { position:relative; max-width:640px; margin-inline:auto; }\n.cb-canvas-proxies {\n  position:absolute; top:8px; inset-inline-end:8px; z-index:4; box-sizing:border-box;\n  width:min(360px,calc(100% - 16px)); max-height:calc(100% - 64px); overflow:auto;\n  padding:10px; border:1px solid var(--dsw-alias-border-l2); border-radius:10px;\n  color:var(--cb-ink); background:var(--dsw-alias-bg-layer-1);\n}\n.cb-canvas-proxies header, .cb-canvas-pair { display:flex; align-items:center; gap:6px; }\n.cb-canvas-proxies header { justify-content:space-between; }\n.cb-canvas-pair { margin-top:5px; border-top:1px solid var(--dsw-alias-border-l1); padding-top:5px; flex-wrap:wrap; }\n.cb-canvas-pair button {\n  min-width:0; padding:3px; background:transparent; cursor:pointer; text-align:start;\n  color:var(--cb-action); border:none; font:inherit; overflow-wrap:anywhere;\n}\n@media (pointer:coarse) {\n  .cb-frame-head { gap:2px; padding-inline:2px; }\n  .cb-frame-head button, .cb-canvas-trail button, .cb-canvas-proxies button { min-height:44px; min-width:44px; }\n  .cb-frame-head .cb-frame-proxy { min-width:44px; }\n  .cb-frame-note .cb-drag-handle { min-width:44px; min-height:44px; }\n}\n";
 
   // src/client/idea-tree.css
   var idea_tree_default = ".cb-outline {\n  container: cardbench-outline / inline-size;\n  min-width: 0;\n}\n.cb-idea-tree {\n  display: grid;\n  grid-template-columns: minmax(188px, .85fr) minmax(0, 1.65fr);\n  align-items: start;\n  gap: clamp(12px, 1.6cqi, 24px);\n  min-width: 0;\n}\n.cb-tree-map, .cb-tree-detail {\n  min-width: 0;\n  box-sizing: border-box;\n  border: 1px solid var(--dsw-alias-border-l1);\n  border-radius: 16px;\n  background: var(--dsw-alias-bg-layer-1);\n}\n.cb-tree-map { overflow: hidden; background: var(--dsw-alias-bg-base); }\n.cb-tree-heading {\n  margin: 0;\n  padding: 16px 18px 6px;\n  font-size: 14px;\n  font-weight: 600;\n}\n.cb-tree-rows { padding: 6px; max-height: 65vh; overflow: auto; }\n.cb-tree-row {\n  position: relative;\n  display: flex;\n  align-items: center;\n  min-height: 40px;\n  padding-inline-start: calc(4px + var(--cb-tree-indent) * clamp(6px, .85cqi, 13px));\n  border-radius: 12px;\n}\n.cb-tree-row:hover { background: var(--dsw-alias-bg-layer-2); }\n.cb-tree-row[data-selected] {\n  background: var(--cb-tonal);\n  color: var(--cb-on-tonal);\n}\n.cb-tree-row button, .cb-tree-path button {\n  color: inherit; font: inherit; background: transparent; border: 0; cursor: pointer;\n}\n.cb-tree-row button:focus-visible, .cb-tree-path button:focus-visible,\n.cb-tree-form :is(textarea, input):focus-visible {\n  outline: 2px solid var(--dsw-alias-border-selected); outline-offset: -1px;\n}\n.cb-tree-toggle, .cb-tree-leaf {\n  display: grid;\n  place-items: center;\n  width: 28px;\n  flex: 0 0 28px;\n  height: 32px;\n  box-sizing: border-box;\n}\n.cb-tree-toggle { padding: 0; border-radius: 50%; }\n.cb-tree-toggle:hover { background: var(--dsw-alias-bg-layer-2); }\n.cb-tree-chevron {\n  width: 7px; height: 7px;\n  border: solid currentColor;\n  border-width: 0 1.5px 1.5px 0;\n  transform: rotate(-45deg);\n}\n.cb-tree-chevron[data-expanded] { transform: rotate(45deg) translate(-1px, -1px); }\n.cb-tree-leaf::before {\n  content: '';\n  width: 6px; height: 9px;\n  border-inline-start: 1px solid var(--dsw-alias-border-l2);\n  border-bottom: 1px solid var(--dsw-alias-border-l2);\n  transform: translateY(-2px);\n}\n.cb-tree-select {\n  flex: 1; min-width: 0;\n  display: flex; align-items: center; gap: 7px;\n  text-align: start; padding: 7px 10px 7px 2px; min-height: 36px;\n  border-radius: 8px;\n}\n.cb-tree-row-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n.cb-tree-row[data-selected] .cb-tree-row-title { font-weight: 600; }\n.cb-tree-tag {\n  flex: none; padding: 1px 7px; color: var(--dsw-alias-label-secondary); font-size: 12px;\n  border-radius: 999px; border: 1px solid var(--dsw-alias-border-l1);\n}\n.cb-tree-session-icon {\n  position: relative; flex: none; width: 10px; height: 7px; border-radius: 3px;\n  border: 1px solid var(--dsw-alias-label-secondary); margin-inline-start: auto;\n}\n.cb-tree-session-icon::after {\n  content: ''; position: absolute; left: 2px; bottom: -3px; height: 3px;\n  border-inline-start: 1px solid var(--dsw-alias-label-secondary); transform: skew(-25deg);\n}\n.cb-tree-detail { padding: clamp(16px, 2.2cqi, 32px); }\n.cb-tree-path { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 16px; }\n.cb-tree-path, .cb-tree-meta { color: var(--dsw-alias-label-secondary); font-size: 12px; }\n.cb-tree-path button { padding: 4px; border-radius: 6px; text-align: start; }\n.cb-tree-path button:hover { background: var(--dsw-alias-bg-layer-2); }\n.cb-tree-path > * { max-width: 100%; overflow-wrap: anywhere; }\n.cb-tree-meta { display: flex; gap: 8px; align-items: center; }\n.cb-tree-node-title { margin: 4px 0 16px; line-height: 1.3; font-size: clamp(20px, 2.2cqi, 26px); font-weight: 550; overflow-wrap: anywhere; }\n.cb-tree-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }\n.cb-tree-actions .cb-link { margin: 0; }\n.cb-tree-form {\n  display: grid; gap: 12px; margin-top: 16px; padding: 14px;\n  border-radius: 12px; background: var(--dsw-alias-bg-base);\n}\n.cb-tree-form label { display: grid; min-width: 0; gap: 4px; color: var(--dsw-alias-label-secondary); font-size: 12px; }\n.cb-tree-context { margin: 0; color: var(--dsw-alias-label-secondary); font-size: 12px; overflow-wrap: anywhere; }\n.cb-tree-form :is(input, textarea) {\n  box-sizing: border-box; min-width: 0; width: 100%; padding: 10px 12px;\n  border: 1px solid var(--dsw-alias-border-l2); border-radius: 10px;\n  background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); font: inherit; font-size: 14px;\n}\n.cb-tree-form textarea { resize: vertical; min-height: 68px; }\n.cb-tree-detail .cb-drawer-error { margin: 10px 0 0; overflow-wrap: anywhere; }\n.cb-turn-history { margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--dsw-alias-border-l1); }\n.cb-turn-history header { display: flex; align-items: baseline; flex-wrap: wrap; gap: 10px; }\n.cb-turn-history h3 { margin: 0; font-size: 14px; font-weight: 600; }\n.cb-turn-history .cb-link { margin: 0; }\n.cb-turn-content { margin-top: 9px; }\n.cb-turn-meta { display: flex; flex-wrap: wrap; gap: 4px 9px; color: var(--dsw-alias-label-secondary); font-size: 12px; }\n.cb-turn-meta strong { color: var(--dsw-alias-label-primary); }\n.cb-turn-records h4 { margin: 12px 0 4px; font-size: 12px; color: var(--dsw-alias-label-secondary); }\n.cb-turn-text {\n  white-space: pre-wrap;\n  overflow-wrap: anywhere;\n  margin: 3px 0 7px;\n  padding-inline-start: 8px;\n  border-inline-start: 2px solid var(--dsw-alias-border-l2);\n}\n.cb-turn-empty { margin: 4px 0; font-size: 12px; color: var(--dsw-alias-label-secondary); }\n.cb-turn-error { margin: 5px 0; color: var(--dsw-alias-state-error-primary); overflow-wrap: anywhere; }\n.cb-turn-content > .cb-btn { margin-top: 5px; }\n@container cardbench-outline (max-width: 650px) {\n  .cb-idea-tree { grid-template-columns: minmax(0, 1fr); align-content: start; gap: 8px; }\n  .cb-tree-rows { max-height: 34vh; }\n  .cb-tree-detail { padding: 16px; }\n  .cb-tree-path { margin-bottom: 9px; }\n}\n@media (pointer: coarse) {\n  .cb-tree-toggle, .cb-tree-leaf { width: 44px; flex-basis: 44px; height: 44px; }\n  .cb-tree-select, .cb-tree-path button { min-height: 44px; }\n}\n";

@@ -1,5 +1,6 @@
 import { pendingThreadAction } from '../shared/thread-status.js'
 import { buildNodeTree } from '../shared/node-tree.js'
+import { isArchivedNode } from './board-tree.js'
 
 // Storage IDs permit letters, digits, underscores and hyphens. A slash is an
 // unambiguous separator, including when a root and its card have the same ID.
@@ -32,11 +33,14 @@ function markSameNames(siblings, labels) {
 
 /** Project the normalized outline into active graph endpoints. Archived nodes
  * may have active descendants. Keep their names in the path to those nodes. */
-export function buildNetwork(cards, threads, edges, folded) {
-  const byCard = new Map()
-  for (const thread of threads) {
-    if (!byCard.has(thread.cardId)) byCard.set(thread.cardId, [])
-    byCard.get(thread.cardId).push(thread)
+export function buildNetwork(cards, threads, edges, folded, getTree) {
+  if (!getTree) {
+    const byCard = new Map()
+    for (const thread of threads) {
+      if (!byCard.has(thread.cardId)) byCard.set(thread.cardId, [])
+      byCard.get(thread.cardId).push(thread)
+    }
+    getTree = card => buildNodeTree(card, byCard.get(card.id) || [])
   }
   const nodes = new Map()
   const cardsInOrder = cards.filter(card => card.status === 'active' || card.pendingAction)
@@ -44,33 +48,31 @@ export function buildNetwork(cards, threads, edges, folded) {
   const labels = new Map()
   markSameNames(cardsInOrder, labels)
   const boxes = cardsInOrder.map(card => {
-    const { root } = buildNodeTree(card, byCard.get(card.id) || [])
+    const { root } = getTree(card)
     const rows = []
-    const stack = [{ node: root, parent: null, visibleParent: null }]
+    const stack = [{ node: root, parent: null, visibleAncestor: null, foldedInto: null }]
     while (stack.length) {
-      const { node, parent, visibleParent } = stack.pop()
+      const { node, parent, visibleAncestor, foldedInto } = stack.pop()
       const pending = pendingThreadAction(node.thread)
-      const archived = Boolean(node.thread?.archivedAt) && !pending
+      const archived = isArchivedNode(node)
       const endpoint = { cardId: card.id, nodeId: node.id }
       const key = endpointKey(endpoint)
       const title = labels.get(node === root ? card : node) ?? node.title
-      const row = { key, endpoint, node, parent, title, depth: node.depth, index: rows.length, archived,
+      // parent retains the full path. visibleAncestor skips archived containers;
+      // foldedInto tracks the displayed endpoint without changing either parent.
+      const row = { key, endpoint, node, parent, visibleAncestor, title, depth: node.depth, index: rows.length, archived,
         writable: card.status === 'active' && !card.pendingAction && !archived && !pending,
-        representative: visibleParent || key, hiddenIn: 0, hiddenOut: 0, hiddenUndirected: 0, hiddenInside: 0, connections: [], hasChildren: false }
-      let nextVisibleParent = visibleParent
-      if (node === root || !archived) {
+        representative: foldedInto || key, hiddenIn: 0, hiddenOut: 0, hiddenUndirected: 0, hiddenInside: 0, connections: [], hasChildren: false }
+      const included = node === root || !archived
+      if (included) {
         nodes.set(key, row)
-        if (parent?.endpoint) {
-          let ancestor = parent
-          while (ancestor && !nodes.has(ancestor.key)) ancestor = ancestor.parent
-          if (ancestor) ancestor.hasChildren = true
-        }
-        if (!visibleParent) rows.push(row)
-        if (folded.has(key)) nextVisibleParent ||= key
+        if (visibleAncestor) visibleAncestor.hasChildren = true
+        if (!foldedInto) rows.push(row)
       }
+      const nextFold = foldedInto ?? (included && folded.has(key) ? key : null)
       markSameNames(node.children, labels)
       for (let i = node.children.length - 1; i >= 0; i--) {
-        stack.push({ node: node.children[i], parent: row, visibleParent: nextVisibleParent })
+        stack.push({ node: node.children[i], parent: row, visibleAncestor: included ? row : visibleAncestor, foldedInto: nextFold })
       }
     }
     return { card, rows }

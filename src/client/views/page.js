@@ -20,34 +20,14 @@ export function createBoardViews({ React, controller, tr, format, notes, Drawer,
 
   // The editor, composer and toast subscribe independently. Typing in any of
   // them should not invalidate the board's card collection.
-  const boardFields = ['cards', 'threads', 'section', 'view', 'phase', 'error', 'boardStatus',
-    'query', 'openCardId', 'networkCardId', 'outlineTarget', 'operations', 'archiveOperations', 'archiveChecks', 'deletions', 'noteErrors', 'groups', 'groupFilter']
+  const boardFields = ['cards', 'threads', 'view', 'phase', 'error', 'boardStatus',
+    'query', 'openCardId', 'networkTarget', 'outlineTarget', 'operations', 'archiveOperations', 'archiveChecks', 'deletions', 'noteErrors', 'groups', 'groupFilter']
   let boardSnapshot
   function selectBoard(state) {
     if (!boardSnapshot || boardFields.some(key => state[key] !== boardSnapshot[key])) {
       boardSnapshot = Object.fromEntries(boardFields.map(key => [key, state[key]]))
     }
     return boardSnapshot
-  }
-
-  function SectionTabs({ section, onChange }) {
-    const sections = ['board', 'tree']
-    function onKeyDown(event) {
-      let next
-      if (event.key === 'Home') next = 'board'
-      else if (event.key === 'End') next = 'tree'
-      else if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') next = section === 'board' ? 'tree' : 'board'
-      else return
-      event.preventDefault()
-      event.currentTarget.querySelector('#cb-tab-' + next)?.focus()
-      onChange(next)
-    }
-    return h('div', { className: 'cb-tabs', role: 'tablist', 'aria-label': tr('tabViews'), onKeyDown },
-      sections.map((id) => h('button', {
-        key: id, id: 'cb-tab-' + id, type: 'button', role: 'tab', className: 'cb-tab',
-        'aria-selected': id === section, 'aria-controls': 'cb-tab-panel', tabIndex: id === section ? 0 : -1,
-        onClick: () => onChange(id),
-      }, h(Icon, { name: id }), tr(id === 'board' ? 'boardTab' : 'ideaTreeTab'))))
   }
 
   function EmptyState({ icon, message, action, onAction }) {
@@ -102,7 +82,7 @@ export function createBoardViews({ React, controller, tr, format, notes, Drawer,
 
     function handlePanelKey(event) {
       if (event.defaultPrevented || event.nativeEvent.isComposing || event.metaKey || event.ctrlKey || event.altKey) return
-      if (s.section !== 'board') return
+      if (s.view === 'network') return
       const target = event.target
       if (!event.currentTarget.contains(target)) return
       const dialog = target.closest('dialog, [role="dialog"], [role="alertdialog"]')
@@ -122,7 +102,7 @@ export function createBoardViews({ React, controller, tr, format, notes, Drawer,
       event.stopPropagation()
     }
 
-    const graph = s.section === 'tree'
+    const graph = s.view === 'network'
     const inArchive = !graph && s.boardStatus === 'archived'
     const archiveLabel = tr(inArchive ? 'backToBoard' : 'archiveBox')
     const split = !graph && s.view === 'split'
@@ -144,7 +124,7 @@ export function createBoardViews({ React, controller, tr, format, notes, Drawer,
       return searchText.get(card).includes(query)
     }
     const matches = React.useMemo(() => query ? filtered.filter(matchesQuery) : filtered, [filtered, query, searchText])
-    const arrangement = useArrangement(listed, matches, graph ? 'tree' : s.view)
+    const arrangement = useArrangement(listed, matches, s.view)
     const visible = arrangement.orderedCards
     const selected = visible.find((card) => card.id === s.openCardId) || visible[0]
     const selectedId = selected?.id ?? null
@@ -154,9 +134,9 @@ export function createBoardViews({ React, controller, tr, format, notes, Drawer,
       else openCard(selectedId)
     }, [split, selectedId, s.openCardId])
 
-    function openNode(node, addChild) {
+    function openNode(node, addChild = false, networkView = null) {
       const card = findCard(node.cardId)
-      if (card) openCard(card.id, { ...node, addChild }, !matchesQuery(card))
+      if (card) openCard(card.id, { ...node, addChild }, !matchesQuery(card), networkView)
     }
 
     function renderDrawer(card, inline) {
@@ -187,7 +167,7 @@ export function createBoardViews({ React, controller, tr, format, notes, Drawer,
       body = h('div', { className: 'cb-empty' }, tr('loading'))
     } else if (graph) {
       body = s.cards.some(card => card.status === 'active' || card.pendingAction)
-        ? h(Network, { initialCardId: s.networkCardId, focusRoot: Boolean(s.networkCardId), onOpen: openNode })
+        ? h(Network, { initialTarget: s.networkTarget, onOpen: openNode })
         : h(EmptyState, { icon: 'tree', message: tr('treeEmpty') })
     } else if (visible.length === 0 && query) {
       body = h(EmptyState, {
@@ -205,7 +185,7 @@ export function createBoardViews({ React, controller, tr, format, notes, Drawer,
         ? h(EmptyState, { icon: 'archive', message: tr('archiveEmpty') })
         : h(EmptyState, { icon: 'note', message: tr('empty'), action: tr('writeFirstNote'), onAction: focusComposer })
     } else if (canvas) {
-      body = h(FreeCanvas, {key: s.boardStatus, cards: s.cards, visible, renderNote, scope: s.boardStatus})
+      body = h(FreeCanvas, {key: s.boardStatus, cards: s.cards, visible, renderNote, scope: s.boardStatus, onOpenNode: openNode})
     } else if (split) {
       body = h('div', { className: 'cb-split' },
         renderDrawer(selected, true),
@@ -219,11 +199,12 @@ export function createBoardViews({ React, controller, tr, format, notes, Drawer,
     return h('div', { className: 'cb-root', ref: panelRef, tabIndex: -1, onKeyDown: handlePanelKey },
       h('style', null, stylesheet),
       h('div', { className: 'cb-topbar' },
-        h(SectionTabs, { section: s.section, onChange: (section) => {
-          if (section === s.section) return
-          if (section === 'tree') openNetwork()
-          else controller.showBoard()
-        } }),
+        h('div', { className: 'cb-views', role: 'group', 'aria-label': tr('layout') },
+          ['grid', 'split', 'canvas', 'network'].map(view => h('button', {
+            key: view, type: 'button', className: 'cb-view-btn', 'aria-pressed': s.view === view,
+            onClick: () => changeView(view),
+          }, h(Icon, { name: view === 'network' ? 'tree' : view, size: 15 }),
+          tr(view === 'network' ? 'treeNetwork' : view + 'View')))),
         h('div', { className: 'cb-tools' },
           h('button', { type: 'button', className: 'cb-tool-btn cb-refresh', disabled: s.phase === 'loading',
             title: tr('refreshBoard'), 'aria-label': tr('refreshBoard'), onClick: () => void load() },
@@ -254,19 +235,9 @@ export function createBoardViews({ React, controller, tr, format, notes, Drawer,
           'aria-keyshortcuts': '/',
           onChange: (event) => set({ query: event.target.value }),
         }), h('kbd', { className: 'cb-shortcut', 'aria-hidden': true }, '/')),
-        !graph && h('div', { className: 'cb-views', role: 'group', 'aria-label': tr('layout') },
-          ['grid', 'split', 'canvas'].map((view) => h('button', {
-            key: view,
-            type: 'button',
-            className: 'cb-view-btn',
-            'aria-pressed': s.view === view,
-            onClick: () => changeView(view),
-          },
-          h(Icon, { name: view, size: 15 }),
-          tr(view + 'View')))),
       ),
       h('div', {
-        id: 'cb-tab-panel', role: 'tabpanel', 'aria-labelledby': 'cb-tab-' + s.section,
+        id: 'cb-board-content', role: 'region', 'aria-label': tr(graph ? 'treeNetwork' : inArchive ? 'archiveBox' : s.view + 'View'),
         className: split ? 'cb-scroll cb-scroll-split' : canvas ? 'cb-scroll cb-scroll-canvas' : 'cb-scroll',
         ref: (element) => {
           elements.board = element

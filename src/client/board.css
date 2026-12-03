@@ -33,7 +33,7 @@
   border-bottom: 1px solid var(--dsw-alias-border-l1);
   background: var(--cb-surface);
 }
-.cb-tabs, .cb-tools, .cb-views { display: flex; align-items: center; gap: 4px; }
+.cb-tools, .cb-views { display: flex; align-items: center; gap: 4px; }
 .cb-tools { margin-inline-start: auto; }
 .cb-tab, .cb-tool-btn, .cb-view-btn {
   display: inline-flex;
@@ -189,6 +189,15 @@
 .cb-note-title { min-width: 0; margin: 0; font-size: 17px; font-weight: 600; line-height: 1.4; overflow-wrap: anywhere; }
 .cb-note-open { padding: 0; border: 0; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
 .cb-note-open:focus-visible { outline: 2px solid var(--dsw-alias-border-selected); }
+.cb-note-children { display: grid; gap: 3px; margin: 8px 0 4px; padding-inline-start: 9px; border-inline-start: 2px solid var(--dsw-alias-border-l1); }
+.cb-child-label { padding-inline-start: 4px; color: var(--dsw-alias-label-secondary); font-size: 12px; }
+.cb-child-preview, .cb-child-count {
+  justify-self: start; align-self: flex-start; min-height: 24px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  padding: 2px 4px; border: 0; border-radius: 4px; background: transparent; color: var(--cb-action); text-align: start;
+  font: inherit; font-size: 12px; cursor: pointer;
+}
+.cb-child-preview:hover, .cb-child-count:hover { background: var(--dsw-alias-interactive-bg-hover); }
+.cb-child-count { color: var(--dsw-alias-label-secondary); }
 .cb-drag-handle {
   display: inline-grid;
   flex: none;
@@ -719,11 +728,15 @@
   .cb-rail { position: sticky; top: 0; align-self: start; max-height: 100cqh; }
 }
 @container cardbench (max-width: 400px) {
+  .cb-topbar { gap: 3px 6px; padding-inline: 8px; }
+  .cb-view-btn { padding-inline: 7px; }
+  .cb-view-btn .cb-glyph { display: none; }
   .cb-tab, .cb-tool-btn { padding-inline: 10px; }
   .cb-archive-link span { display: none; }
   .cb-refresh, .cb-archive-link { padding-inline: 0; }
 }
 @media (pointer: coarse) {
+  .cb-child-preview, .cb-child-count { min-width: 44px; min-height: 44px; }
   .cb-title-trigger, .cb-title-editor input { min-height: 44px; }
   .cb-tab, .cb-tool-btn, .cb-view-btn, .cb-chip, .cb-btn, .cb-drag-handle, .cb-icon-btn { min-height: 44px; min-width: 44px; }
   .cb-search-box { min-height: 44px; }

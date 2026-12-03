@@ -7,23 +7,11 @@ import { createOperations } from './operations.js'
 import { KINDS as KIND_ORDER, MAX_BODY, MAX_TITLE, ROUTES as API } from '../shared/protocol.js'
 import { ALL_GROUPS, DEFAULT_GROUPS, cardGroupId } from '../shared/groups.js'
 import { pendingThreadAction } from '../shared/thread-status.js'
+import { buildNodeTree } from '../shared/node-tree.js'
+import { reconcileRead } from './board-read.js'
 
 const boardTables = ['cards', 'threads', 'groups', 'positions', 'edges', 'deletions']
-const closedDetail = { openCardId: null, detailTab: 'overview', outlineTarget: null, drawerEdit: null, drawerError: null }
-
-/** Keep local writes confirmed after a board read began, unless the read has a newer revision. */
-function reconcileRead(records, initial, current) {
-  if (initial === current) return records
-  const original = new Map(initial.map(record => [record.id, record]))
-  const result = new Map(records.map(record => [record.id, record]))
-  for (const record of current) {
-    const fromRead = result.get(record.id)
-    if (record !== original.get(record.id) && (!fromRead || record.rev > fromRead.rev)) {
-      result.set(record.id, record)
-    }
-  }
-  return [...result.values()]
-}
+const closedDetail = { openCardId: null, detailTab: 'overview', outlineTarget: null, networkReturn: null, drawerEdit: null, drawerError: null }
 
 /** Own the panel state and transport for one loaded DSH client. */
 export function createBoardController(React, tr, clientServices) {
@@ -42,10 +30,13 @@ export function createBoardController(React, tr, clientServices) {
     }
   }
 
+  let cardView = readView()
   function changeView(view) {
     if (view === state.view) return
-    if (view !== 'split') closeDrawer()
-    set({ view })
+    if (view === 'network') { openNetwork(); return }
+    if (!['grid', 'split', 'canvas'].includes(view)) return
+    cardView = view
+    navigate({ view, networkTarget: null, ...(view !== 'split' ? closedDetail : { networkReturn: null }) })
     try {
       window.localStorage.setItem(viewKey, view)
     } catch {
@@ -74,9 +65,9 @@ export function createBoardController(React, tr, clientServices) {
     groups: DEFAULT_GROUPS,
     groupFilter: ALL_GROUPS,
     boardStatus: navigation?.boardStatus === 'archived' ? 'archived' : 'active',
-    section: navigation?.section === 'tree' ? 'tree' : 'board',
-    networkCardId: null,
-    view: readView(),
+    networkTarget: null,
+    outlineVisit: 0,
+    view: navigation?.view === 'network' || navigation?.section === 'tree' ? 'network' : cardView,
     noteErrors: {},
     query: '',
     composer: '',
@@ -206,29 +197,27 @@ export function createBoardController(React, tr, clientServices) {
   }
 
   function isCurrentDetail(version, cardId) {
-    return version === navigationVersion && state.section === 'board' && state.openCardId === cardId
+    return version === navigationVersion && state.view !== 'network' && state.openCardId === cardId
   }
 
   function navigate(patch) {
     navigationVersion++
     set({ drawerError: null, ...patch })
-    const { section, boardStatus } = state
+    const { view, boardStatus } = state
     try {
-      window.sessionStorage.setItem(navigationKey, JSON.stringify({ section, boardStatus }))
+      window.sessionStorage.setItem(navigationKey, JSON.stringify({ view, boardStatus }))
     } catch { /* Navigation remains available in memory. */ }
   }
 
-  function openNetwork(cardId = null) {
-    navigate({ section: 'tree', networkCardId: cardId,
-      openCardId: state.view === 'split' ? state.openCardId : null, drawerEdit: null, outlineTarget: null })
+  function openNetwork(cardId = null, nodeId = cardId) {
+    const previous = state.networkReturn
+    const target = cardId ? { cardId, nodeId } : null
+    navigate({ view: 'network', networkTarget: previous && previous.cardId === cardId && previous.nodeId === nodeId ? previous : target,
+      openCardId: state.view === 'split' ? state.openCardId : null, drawerEdit: null, outlineTarget: null, networkReturn: null })
   }
 
   function changeBoardStatus(boardStatus) {
-    navigate({ section: 'board', boardStatus, query: '', ...closedDetail })
-  }
-
-  function showBoard() {
-    navigate({ section: 'board' })
+    navigate({ view: cardView, boardStatus, query: '', networkTarget: null, ...closedDetail })
   }
 
   let toastTimer = null
@@ -321,7 +310,8 @@ export function createBoardController(React, tr, clientServices) {
     if (order < lastAcceptedRead) return
     lastAcceptedRead = order
     archiveFacts = { archiveOperations: data.archiveOperations, nativeArchiveStatus: data.nativeArchiveStatus }
-    const cards = sortCards(reconcileRead(data.cards, initial.cards, state.cards))
+    const mergedCards = reconcileRead(data.cards, initial.cards, state.cards)
+    const cards = mergedCards === state.cards ? mergedCards : sortCards(mergedCards)
     const canCacheSnapshot = boardTables.every(key => initial[key] === state[key])
     const lostOpenCard = state.openCardId && !cards.some(card => card.id === state.openCardId)
     if (lostOpenCard) navigationVersion++
@@ -560,8 +550,10 @@ export function createBoardController(React, tr, clientServices) {
   let indexedThreads
   let threadsByCard
   let sessionsByCard
+  const trees = new WeakMap()
   function indexThreads() {
     if (indexedThreads !== state.threads) {
+      const previous = threadsByCard
       threadsByCard = new Map()
       sessionsByCard = new Map()
       for (const thread of state.threads) {
@@ -572,6 +564,10 @@ export function createBoardController(React, tr, clientServices) {
           sessionsByCard.get(thread.cardId).push(thread)
         }
       }
+      for (const [cardId, rows] of threadsByCard) {
+        const old = previous?.get(cardId)
+        if (old?.length === rows.length && rows.every((row, i) => row === old[i])) threadsByCard.set(cardId, old)
+      }
       indexedThreads = state.threads
     }
   }
@@ -581,21 +577,30 @@ export function createBoardController(React, tr, clientServices) {
     indexThreads()
     return threadsByCard.get(cardId) ?? emptyThreads
   }
+  function getBoardTree(card, rows = getNodesFor(card.id)) {
+    const cached = trees.get(card)
+    if (cached?.rows === rows) return cached.tree
+    const tree = buildNodeTree(card, rows)
+    trees.set(card, { rows, tree })
+    return tree
+  }
   function getThreadsFor(cardId) {
     indexThreads()
     return sessionsByCard.get(cardId) ?? emptyThreads
   }
 
-  function openCard(cardId, outlineTarget = null, clearQuery = false) {
+  function openCard(cardId, outlineTarget = null, clearQuery = false, networkView = null) {
     const card = findCard(cardId)
     if (!card) return
     navigate({
-      section: 'board', boardStatus: card.status,
+      view: cardView, boardStatus: card.status, networkTarget: null,
+      networkReturn: state.view === 'network' && outlineTarget ? { cardId, nodeId: outlineTarget.nodeId, networkView } : null,
       ...(clearQuery ? { query: '' } : {}),
       ...(outlineTarget && state.groupFilter !== ALL_GROUPS && state.groupFilter !== cardGroupId(card, state.groups)
         ? groupFilterState(ALL_GROUPS) : {}),
       openCardId: cardId,
       outlineTarget,
+      outlineVisit: outlineTarget ? state.outlineVisit + 1 : state.outlineVisit,
       detailTab: outlineTarget || (state.view === 'split' && state.detailTab === 'outline') ? 'outline' : 'overview',
       drawerEdit: null,
       discussDraft: '',
@@ -1030,8 +1035,8 @@ export function createBoardController(React, tr, clientServices) {
     stopArchiveNavigation(clientServices)
   }
   return {
-    getSnapshot, useStore, set, load, getNodesFor, getThreadsFor, findCard, readLatestTurn,
-    changeView, changeBoardStatus, showBoard, openNetwork, leavePage, openCard, closeDrawer, changeDetailTab,
+    getSnapshot, useStore, set, load, getNodesFor, getThreadsFor, getBoardTree, findCard, readLatestTurn,
+    changeView, changeBoardStatus, openNetwork, leavePage, openCard, closeDrawer, changeDetailTab,
     openSession, openProject, followSessionArchives, isSessionArchived, filterGroup,
     elements, KIND_ORDER, splitNote, focusComposer, beginDrawerEdit, changeDrawerEdit, cancelDrawerEdit,
     startFork, cancelFork, startRename, cancelRename, planNodeDeletion,
