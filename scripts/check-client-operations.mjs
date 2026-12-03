@@ -19,8 +19,8 @@ async function nextCall() {
   assert(calls.length, 'expected an HTTP operation')
   return calls.shift()
 }
-function open() {
-  const ui = createBoardController(null, key => key, {})
+function open(services = {}) {
+  const ui = createBoardController(null, key => key, services)
   ui.set({ ...source, supportsEdgeTypes: true })
   return ui
 }
@@ -163,6 +163,49 @@ try {
   await retry
   assert.equal(recovery.getSnapshot().archiveChecks.a, undefined)
   recovery.disposeOperations()
+
+  const openedSessions = []
+  const detail = open({ uiWorkspace: { openSession: id => openedSessions.push(id) } })
+  detail.changeView('split')
+  detail.openNetwork()
+  detail.openCard(a.id, { cardId: a.id, nodeId: child.id, addChild: true })
+  assert.equal(detail.getSnapshot().detailTab, 'outline')
+  detail.openCard(b.id)
+  assert.equal(detail.getSnapshot().detailTab, 'outline')
+  assert.equal(detail.getSnapshot().outlineTarget, null)
+  detail.changeView('grid')
+  detail.openCard(a.id)
+  assert.equal(detail.getSnapshot().detailTab, 'overview')
+  detail.set({ discussDraft: 'Question from the overview' })
+  const overviewChat = detail.submitDiscussion(), overviewReply = await nextCall()
+  detail.changeDetailTab('outline')
+  overviewReply.reply({ ok: true, sessionId: 'overview-session' })
+  await overviewChat
+  assert.deepEqual(openedSessions, [])
+  assert.equal(detail.getSnapshot().toast.actionLabel, 'openDiscussion')
+  assert.equal(detail.getSnapshot().discussDraft, '')
+  const nodeChat = detail.chatWithNode(a.id, child.id, 'First question'), nodeReply = await nextCall()
+  detail.openNetwork(a.id)
+  detail.openCard(a.id, { cardId: a.id, nodeId: child.id })
+  nodeReply.reply({ ok: true, sessionId: 'late-node-session' })
+  await nodeChat
+  assert.deepEqual(openedSessions, [])
+  const switchedChat = detail.chatWithNode(a.id, child.id, 'Another question'), switchedReply = await nextCall()
+  detail.changeDetailTab('overview')
+  detail.changeDetailTab('outline')
+  switchedReply.reply({ ok: true, sessionId: 'switched-session' })
+  await switchedChat
+  assert.deepEqual(openedSessions, [])
+  const currentChat = detail.chatWithNode(a.id, sibling.id, 'Current question'), currentReply = await nextCall()
+  currentReply.reply({ ok: true, sessionId: 'current-node-session' })
+  await currentChat
+  assert.deepEqual(openedSessions, ['current-node-session'])
+  const archiveOpenCard = detail.changeNoteStatus(a, 'archive'), archiveReply = await nextCall()
+  detail.changeDetailTab('overview')
+  archiveReply.reply({ ok: true, card: finished })
+  await archiveOpenCard
+  assert.equal(detail.getSnapshot().openCardId, null)
+  detail.disposeOperations()
 
   const left = open()
   const pending = left.archiveThread(child), late = await nextCall()

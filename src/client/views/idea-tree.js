@@ -3,22 +3,18 @@ import { pendingThreadAction } from '../../shared/thread-status.js'
 import { buildNodeTree, nodePath, walkSubtree } from '../../shared/node-tree.js'
 import { newRequestId } from '../request-id.js'
 import { forkBlockReason } from '../format.js'
-import { createDiscussionRecovery } from './discussion-recovery.js'
 import { createThreadRecovery } from './thread-recovery.js'
-import { createCardOperationStatus } from './operation-status.js'
 import { createTurnHistoryView } from './turn-history.js'
 
 export { buildNodeTree as buildIdeaTree }
 
 function selectionKey(cardId) { return 'dsh-cardbench.tree.selection.v1.' + cardId }
 
-export function createIdeaTreeView({ React, tr, controller, CardBody }) {
-  const Recovery = createDiscussionRecovery({ React, tr, controller })
+export function createIdeaTreeView({ React, tr, controller }) {
   const ThreadRecovery = createThreadRecovery({ React, tr })
   const h = React.createElement
   const { useState, useMemo, useRef } = React
   const TurnHistory = createTurnHistoryView({ React, tr, controller })
-  const CardOperationStatus = createCardOperationStatus({ React, tr, controller })
 
   // The draft belongs to this form. Typing needn't reconcile the tree's navigation rows.
   function NodeForm({ chat, sourceTitle, sourceBlocked, busy, onSave, onCancel }) {
@@ -36,11 +32,7 @@ export function createIdeaTreeView({ React, tr, controller, CardBody }) {
           maxLength: chat ? MAX_MESSAGE : MAX_THREAD_TITLE,
           onChange: event => setText(event.target.value), onKeyDown: event => {
             if (event.nativeEvent?.isComposing) return
-            if (event.key === 'Escape') {
-              event.preventDefault()
-              event.stopPropagation()
-              onCancel()
-            } else if (chat && event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
+            if (chat && event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
               submit(event)
             }
           } })),
@@ -50,24 +42,29 @@ export function createIdeaTreeView({ React, tr, controller, CardBody }) {
         h('button', { type: 'button', className: 'cb-btn', disabled: busy, onClick: onCancel }, tr('cancel'))))
   }
 
-  function Tree({ card, threads, initialTarget, onTargetRead }) {
-    const { drawerError, archivedSessionIds } = controller.useStore()
+  function Tree({ card, threads, initialTarget, onTargetRead, active = true }) {
+    const archivedSessionIds = controller.useStore(s => s.archivedSessionIds)
+    controller.useStore(() => controller.cardOperation(card.id))
+    controller.useStore(s => s.deletions?.some(plan => plan.cardId === card.id))
     const { root, nodes } = useMemo(() => buildNodeTree(card, threads), [card, threads])
+    const targetNode = initialTarget && nodes.get(initialTarget.nodeId)
     const [selectedId, setSelected] = useState(() => {
-      if (initialTarget && nodes.has(initialTarget.nodeId)) return initialTarget.nodeId
+      if (initialTarget) return targetNode?.id ?? card.id
       try { return window.sessionStorage.getItem(selectionKey(card.id)) || card.id } catch { return card.id }
     })
     const [collapsed, setCollapsed] = useState(() => new Set())
-    const [form, setForm] = useState(initialTarget?.addChild ? 'child' : null)
-    const [error, setError] = useState('')
+    const [form, setForm] = useState(targetNode && initialTarget.addChild ? 'child' : null)
+    const [error, setError] = useState(() => initialTarget && !targetNode ? tr('deleteTargetGone') : '')
     const [operation, setOperation] = useState(null)
     const busy = operation !== null || !controller.mayWriteCard(card.id, 'createNode')
     const lock = useRef(false)
     const attempt = useRef(null)
     const navigation = useRef(null)
-    const keyboardTarget = useRef(null)
+    const keyboardTarget = useRef(initialTarget && !form ? selectedId : null)
     const formTrigger = useRef(null)
     const mounted = useRef(false)
+    const visible = useRef(active)
+    visible.current = active
     React.useEffect(() => {
       mounted.current = true
       if (initialTarget) {
@@ -82,13 +79,13 @@ export function createIdeaTreeView({ React, tr, controller, CardBody }) {
     const trail = nodePath(selected)
     const rows = useMemo(() => [...walkSubtree(root, collapsed)], [root, collapsed])
     React.useEffect(() => {
-      if (keyboardTarget.current !== selected.id) return
+      if (!active || keyboardTarget.current !== selected.id) return
       const item = navigation.current?.querySelector('[data-node-id="' + CSS.escape(selected.id) + '"]')
       if (item) {
         keyboardTarget.current = null
         item.focus()
       }
-    }, [selected, rows])
+    }, [active, selected, rows])
     const cardLocked = card.status !== 'active' || Boolean(card.pendingAction)
     const archived = Boolean(selected.thread?.archivedAt)
     const pending = pendingThreadAction(selected.thread)
@@ -101,7 +98,7 @@ export function createIdeaTreeView({ React, tr, controller, CardBody }) {
 
     function clearError() {
       setError('')
-      if (controller.getSnapshot().drawerError) controller.set({ drawerError: null })
+      if (visible.current && controller.getSnapshot().drawerError) controller.set({ drawerError: null })
     }
 
     function select(node, focus = false) {
@@ -155,10 +152,25 @@ export function createIdeaTreeView({ React, tr, controller, CardBody }) {
     function editForm(next, trigger) {
       if (form === next || (next && busy)) return
       if (trigger) formTrigger.current = trigger
-      else formTrigger.current?.focus()
+      else {
+        const opener = formTrigger.current ?? navigation.current?.querySelector('[aria-selected="true"]')
+        opener?.focus()
+      }
       setForm(next)
       attempt.current = null
       clearError()
+    }
+
+    function handleOutlineKey(event) {
+      if (event.nativeEvent?.isComposing || event.metaKey || event.ctrlKey || event.altKey) return
+      if (event.key === 'Escape' && showForm) {
+        event.preventDefault()
+        event.stopPropagation()
+        if (!busy) editForm(null)
+      } else if (event.key.toLowerCase() === 'n' || event.key === '/') {
+        // Keep the board's composer/search shortcuts outside the outline.
+        event.stopPropagation()
+      }
     }
 
     async function run(action, name = 'edit') {
@@ -185,12 +197,12 @@ export function createIdeaTreeView({ React, tr, controller, CardBody }) {
           }
           return controller.createIdeaNode(card.id, selected.id, value, attempt.current.id)
         })
-        if (created && mounted.current && currentNodeId.current === selected.id) select({ id: created.id, parent: selected }, true)
+        if (created && mounted.current && currentNodeId.current === selected.id) select({ id: created.id, parent: selected }, visible.current)
       } else if (form === 'chat' && !hasSession) {
         const sourceSession = source?.thread?.sessionId
         if (sourceSession && controller.isSessionArchived(sourceSession)) return
         await run(() => controller.chatWithNode(card.id, selected.id, value,
-          () => mounted.current && currentNodeId.current === selected.id))
+          () => mounted.current && visible.current && currentNodeId.current === selected.id))
       }
     }
 
@@ -223,9 +235,9 @@ export function createIdeaTreeView({ React, tr, controller, CardBody }) {
     const opening = hasSession && !sessionArchived && !archived && !pending && card.status === 'active'
     const restoring = operation?.name === 'restore' && operation.nodeId === selected.id
     const nodeBusy = verb => operation !== null || !controller.mayWriteCard(card.id, verb, undefined, selected.id)
-    return h('div', { className: 'cb-idea-tree' },
+    return h('div', { className: 'cb-idea-tree', onKeyDown: handleOutlineKey },
       h('section', { className: 'cb-tree-map' },
-        h('h2', { className: 'cb-tree-heading' }, tr('treeNodes')),
+        h('h3', { className: 'cb-tree-heading' }, tr('treeNodes')),
         h('div', { className: 'cb-tree-rows', role: 'tree', 'aria-label': tr('treeView'), ref: navigation }, rows.map(renderRow))),
       h('section', { className: 'cb-tree-detail', 'aria-label': selected.title },
         h('nav', { className: 'cb-tree-path', 'aria-label': tr('treePath') },
@@ -237,11 +249,7 @@ export function createIdeaTreeView({ React, tr, controller, CardBody }) {
           tr(selected.kind === 'root' ? 'treeRoot' : selected.kind === 'discussion' ? 'treeDiscussion' : 'treeChild'),
           !pending && (archived || card.status === 'archived' || sessionArchived) && h('span', { className: 'cb-tree-tag', role: 'status' },
             tr(archived || card.status === 'archived' ? 'treeArchived' : 'nativeSessionArchived'))),
-        h('h2', { className: 'cb-tree-node-title' }, selected.title),
-        h(CardOperationStatus, { card }),
-        card.pendingDiscussion && h(Recovery, { key: card.pendingDiscussion.operationId, card }),
-        selected.card && (selected.card.body || selected.card.blocks?.length) ? h('div', { className: 'cb-tree-content' },
-          h(CardBody, { body: selected.card.body, blocks: selected.card.blocks })) : null,
+        h('h3', { className: 'cb-tree-node-title' }, selected.title),
         !cardLocked && pending && h(ThreadRecovery, { action: pending, busy: nodeBusy('archiveThread'),
           onArchive: () => run(() => controller.archiveThread(selected.thread)),
           onRestore: () => run(() => controller.restoreThread(selected.thread)) }),
@@ -258,21 +266,21 @@ export function createIdeaTreeView({ React, tr, controller, CardBody }) {
             disabled: nodeBusy(archived ? 'restoreThread' : 'archiveThread'),
             onClick: () => run(() => archived ? controller.restoreThread(selected.thread) : controller.archiveThread(selected.thread)) },
             tr(archived ? 'treeRestoreNode' : hasSession ? 'archiveNodeSession' : 'treeArchiveNode')),
-          h('button', { type: 'button', className: 'cb-link cb-delete-trigger', disabled: !controller.mayWriteCard(card.id, 'deleteNode') || Boolean(pending),
+          selected !== root && h('button', { type: 'button', className: 'cb-link cb-delete-trigger', disabled: !controller.mayWriteCard(card.id, 'deleteNode') || Boolean(pending),
             'aria-haspopup': 'dialog', onClick: () => controller.set({ deleteTarget: { cardId: card.id,
               nodeId: selected.id, title: selected.title, parentId: selected.parent?.id,
-              path: selected === root ? undefined : trail.map(node => node.title).join(' › ') } }) }, tr('permanentDelete'))),
+              path: trail.map(node => node.title).join(' › ') } }) }, tr('permanentDelete'))),
         showForm && h(NodeForm, { key: selected.id + ':' + form, chat: inputIsChat, sourceTitle: source?.title,
           sourceBlocked: forkBlockReason(source?.thread, archivedSessionIds?.has(source?.thread?.sessionId)),
           busy, onSave: submit, onCancel: () => editForm(null) }),
-        (error || drawerError) && h('p', { className: 'cb-drawer-error', role: 'alert' }, error || drawerError),
-        h(TurnHistory, {
+        error && h('p', { className: 'cb-drawer-error', role: 'alert' }, error),
+        active && h(TurnHistory, {
           key: selected.id + ':' + (selected.thread?.sessionId ?? ''),
           cardId: card.id, nodeId: selected.id, hasSession,
         })))
   }
 
-  return function IdeaTree(props) {
-    return h(Tree, { ...props, key: props.card.id })
-  }
+  return React.memo(function IdeaTree(props) {
+    return h('div', { className: 'cb-outline' }, h(Tree, { ...props, key: props.card.id }))
+  })
 }

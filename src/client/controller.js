@@ -9,6 +9,7 @@ import { ALL_GROUPS, DEFAULT_GROUPS, cardGroupId } from '../shared/groups.js'
 import { pendingThreadAction } from '../shared/thread-status.js'
 
 const boardTables = ['cards', 'threads', 'groups', 'positions', 'edges', 'deletions']
+const closedDetail = { openCardId: null, detailTab: 'overview', outlineTarget: null, drawerEdit: null, drawerError: null }
 
 /** Keep local writes confirmed after a board read began, unless the read has a newer revision. */
 function reconcileRead(records, initial, current) {
@@ -74,14 +75,13 @@ export function createBoardController(React, tr, clientServices) {
     groupFilter: ALL_GROUPS,
     boardStatus: navigation?.boardStatus === 'archived' ? 'archived' : 'active',
     section: navigation?.section === 'tree' ? 'tree' : 'board',
-    treeCardId: typeof navigation?.treeCardId === 'string' ? navigation.treeCardId : null,
+    networkCardId: null,
     view: readView(),
     noteErrors: {},
     query: '',
     composer: '',
     composerKind: 'idea',
-    openCardId: null,
-    drawerEdit: null,
+    ...closedDetail,
     discussDraft: '',
     operations: Object.freeze({}),
     archiveOperations: [],
@@ -90,7 +90,6 @@ export function createBoardController(React, tr, clientServices) {
     forkThreadId: null,
     renamingThread: null,
     renameDraft: '',
-    drawerError: null,
     showArchivedThreads: false,
     error: null,
     toast: null,
@@ -198,6 +197,7 @@ export function createBoardController(React, tr, clientServices) {
   }
 
   let navigationVersion = 0
+  let detailTabVersion = 0
   // The host unmounts the panel on navigation but keeps this controller and its drafts.
   function leavePage() {
     navigationVersion++
@@ -206,34 +206,28 @@ export function createBoardController(React, tr, clientServices) {
   }
 
   function isCurrentDetail(version, cardId) {
-    const currentCard = state.section === 'tree' ? state.treeCardId : state.openCardId
-    return version === navigationVersion && currentCard === cardId
+    return version === navigationVersion && state.section === 'board' && state.openCardId === cardId
   }
 
   function navigate(patch) {
     navigationVersion++
     set({ drawerError: null, ...patch })
-    const { section, boardStatus, treeCardId } = state
+    const { section, boardStatus } = state
     try {
-      window.sessionStorage.setItem(navigationKey, JSON.stringify({ section, boardStatus, treeCardId }))
+      window.sessionStorage.setItem(navigationKey, JSON.stringify({ section, boardStatus }))
     } catch { /* Navigation remains available in memory. */ }
   }
 
-  function openIdeaTree(cardId) {
-    const available = state.cards.filter((card) => card.status === state.boardStatus)
-    const root = available.find((card) => card.id === cardId)
-      ?? available.find((card) => card.id === state.treeCardId) ?? available[0]
-    navigate({ section: 'tree', treeCardId: root?.id ?? null, openCardId: null, drawerEdit: null })
+  function openNetwork(cardId = null) {
+    navigate({ section: 'tree', networkCardId: cardId,
+      openCardId: state.view === 'split' ? state.openCardId : null, drawerEdit: null, outlineTarget: null })
   }
 
   function changeBoardStatus(boardStatus) {
-    closeDrawer()
-    const root = state.cards.find((card) => card.status === boardStatus)
-    navigate({ boardStatus, query: '', treeCardId: root?.id ?? null })
+    navigate({ section: 'board', boardStatus, query: '', ...closedDetail })
   }
 
   function showBoard() {
-    if (state.view === 'split' && state.treeCardId) openCard(state.treeCardId)
     navigate({ section: 'board' })
   }
 
@@ -271,9 +265,13 @@ export function createBoardController(React, tr, clientServices) {
     }
   }
 
-  function filterGroup(id) {
+  function groupFilterState(id) {
     const composerKind = id === ALL_GROUPS ? cardGroupId({ kind: 'idea' }, state.groups) : id
-    set({ groupFilter: id, ...(state.composer.trim() ? {} : { composerKind }) })
+    return { groupFilter: id, ...(state.composer.trim() ? {} : { composerKind }) }
+  }
+
+  function filterGroup(id) {
+    set(groupFilterState(id))
   }
 
   async function writeGroup(verb, payload, ifRev) {
@@ -330,7 +328,7 @@ export function createBoardController(React, tr, clientServices) {
     set({
       phase: 'ready',
       ...(state.phase === 'error' ? { error: null } : {}),
-      ...(lostOpenCard ? { openCardId: null, drawerEdit: null, drawerError: null } : {}),
+      ...(lostOpenCard ? closedDetail : {}),
       cards,
       threads: reconcileRead(data.threads ?? [], initial.threads, state.threads),
       positions: reconcileRead(data.positions ?? [], initial.positions, state.positions),
@@ -588,12 +586,18 @@ export function createBoardController(React, tr, clientServices) {
     return sessionsByCard.get(cardId) ?? emptyThreads
   }
 
-  function openCard(cardId) {
-    navigationVersion++
-    set({
+  function openCard(cardId, outlineTarget = null, clearQuery = false) {
+    const card = findCard(cardId)
+    if (!card) return
+    navigate({
+      section: 'board', boardStatus: card.status,
+      ...(clearQuery ? { query: '' } : {}),
+      ...(outlineTarget && state.groupFilter !== ALL_GROUPS && state.groupFilter !== cardGroupId(card, state.groups)
+        ? groupFilterState(ALL_GROUPS) : {}),
       openCardId: cardId,
+      outlineTarget,
+      detailTab: outlineTarget || (state.view === 'split' && state.detailTab === 'outline') ? 'outline' : 'overview',
       drawerEdit: null,
-      drawerError: null,
       discussDraft: '',
       discussMode: 'new',
       forkThreadId: null,
@@ -605,7 +609,13 @@ export function createBoardController(React, tr, clientServices) {
 
   function closeDrawer() {
     navigationVersion++
-    set({ openCardId: null, drawerEdit: null, drawerError: null })
+    set(closedDetail)
+  }
+
+  function changeDetailTab(tab) {
+    if (tab === state.detailTab || (tab !== 'overview' && tab !== 'outline')) return
+    detailTabVersion++
+    set({ detailTab: tab })
   }
 
   function beginDrawerEdit(card, field) {
@@ -674,6 +684,8 @@ export function createBoardController(React, tr, clientServices) {
   }
 
   async function chatWithNode(cardId, nodeId, message, isCurrent = () => true) {
+    const version = navigationVersion
+    const tabVersion = detailTabVersion
     let data
     try {
       data = await post(API.discuss, { cardId, nodeId, message })
@@ -683,7 +695,7 @@ export function createBoardController(React, tr, clientServices) {
       throw error
     }
     applyBinding(data)
-    if (state.section === 'tree' && state.treeCardId === cardId && isCurrent()) {
+    if (isCurrentDetail(version, cardId) && tabVersion === detailTabVersion && isCurrent()) {
       if (!openSession(data.sessionId)) throw new Error(state.drawerError)
     } else {
       showToast(tr('discussionStarted'), tr('openDiscussion'), () => openSession(data.sessionId))
@@ -948,6 +960,7 @@ export function createBoardController(React, tr, clientServices) {
     const draft = state.discussDraft
     const message = draft.trim()
     const version = navigationVersion
+    const tabVersion = detailTabVersion
     const sourceThreadId = state.forkThreadId
     if (!card || !message) return
     const forking = state.discussMode === 'fork' && sourceThreadId !== null
@@ -970,10 +983,12 @@ export function createBoardController(React, tr, clientServices) {
       forgetAttempt(operationId)
       if (isCurrentDetail(version, card.id) && state.discussDraft === draft && state.forkThreadId === sourceThreadId) {
         set({ discussDraft: '', discussMode: 'new', forkThreadId: null })
-        openSession(data.sessionId)
-      } else {
-        showToast(tr('discussionStarted'), tr('openDiscussion'), () => openSession(data.sessionId))
+        if (detailTabVersion === tabVersion) {
+          openSession(data.sessionId)
+          return
+        }
       }
+      showToast(tr('discussionStarted'), tr('openDiscussion'), () => openSession(data.sessionId))
     } catch (error) {
       applyBinding(error.data)
       if (isCurrentDetail(version, card.id)) set({ drawerError: messageOf(error) })
@@ -1016,7 +1031,7 @@ export function createBoardController(React, tr, clientServices) {
   }
   return {
     getSnapshot, useStore, set, load, getNodesFor, getThreadsFor, findCard, readLatestTurn,
-    changeView, changeBoardStatus, showBoard, openIdeaTree, leavePage, openCard, closeDrawer,
+    changeView, changeBoardStatus, showBoard, openNetwork, leavePage, openCard, closeDrawer, changeDetailTab,
     openSession, openProject, followSessionArchives, isSessionArchived, filterGroup,
     elements, KIND_ORDER, splitNote, focusComposer, beginDrawerEdit, changeDrawerEdit, cancelDrawerEdit,
     startFork, cancelFork, startRename, cancelRename, planNodeDeletion,
