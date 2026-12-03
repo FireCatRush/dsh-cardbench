@@ -46,14 +46,14 @@ window.__ModuleLoader__.load({
         const notes = createNoteViews({
           React, controller, tr, format, CardBody, DragHandle, GroupPicker,
         })
+        const IdeaTree = createIdeaTreeView({ React, tr, controller })
         const Drawer = createDetailView({
-          React, controller, tr, format, CardBody, notes,
+          React, controller, tr, format, CardBody, notes, IdeaTree,
         })
         const SplitResizer = createSplitResizer(React)
-        const IdeaTree = createIdeaTreeView({ React, tr, controller, CardBody })
         const stylesheet = [boardStyles, resizerStyles, treeStyles, canvasStyles, groupStyles].join('\n')
         const { WhiteboardPage, SidebarIcon } = createBoardViews({
-          React, controller, tr, format, notes, Drawer, IdeaTree, useArrangement, stylesheet, SplitResizer,
+          React, controller, tr, format, notes, Drawer, useArrangement, stylesheet, SplitResizer,
         })
 
         globalThis.__CARD_BENCH__ = { phase: 'apply', at: new Date().toISOString(), seats: {} }

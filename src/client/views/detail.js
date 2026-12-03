@@ -6,7 +6,7 @@ import { pendingThreadAction } from '../../shared/thread-status.js'
 import { forkBlockReason } from '../format.js'
 import { MAX_BODY, MAX_TITLE } from '../../shared/protocol.js'
 
-export function createDetailView({ React, controller, tr, format, CardBody, notes }) {
+export function createDetailView({ React, controller, tr, format, CardBody, notes, IdeaTree }) {
   const h = React.createElement
   const {
     getSnapshot, set, useStore, closeDrawer, beginDrawerEdit,
@@ -330,18 +330,46 @@ export function createDetailView({ React, controller, tr, format, CardBody, note
       sessionArchived && restoreError && h('p', { className: 'cb-drawer-error', role: 'alert' }, restoreError))
   }
 
-  function Drawer({ card, inline = false, onOpenNetwork }) {
+  function DetailTabs({ card, outline, onChange }) {
+    const current = outline ? 'outline' : 'overview'
+    function handleKey(event) {
+      let next
+      if (event.key === 'Home') next = 'overview'
+      else if (event.key === 'End') next = 'outline'
+      else if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') next = outline ? 'overview' : 'outline'
+      else return
+      event.preventDefault()
+      event.currentTarget.querySelector('[data-detail-tab="' + next + '"]').focus()
+      onChange(next)
+    }
+    return h('div', { className: 'cb-detail-tabs', role: 'tablist', 'aria-label': card.title, onKeyDown: handleKey },
+      ['overview', 'outline'].map(tab => h('button', {
+        key: tab, type: 'button', role: 'tab', className: 'cb-tab', 'data-detail-tab': tab,
+        id: 'cb-tab-' + tab + '-' + card.id, 'aria-controls': 'cb-panel-' + tab + '-' + card.id,
+        'aria-selected': tab === current, tabIndex: tab === current ? 0 : -1, onClick: () => onChange(tab),
+      }, tr(tab === 'outline' ? 'treeOutline' : 'cardOverview'))))
+  }
+
+  function Drawer({ card, inline = false, onOpenNetwork, initialTarget, onTargetRead }) {
     const s = useStore()
     const sheet = React.useRef(null)
     const closeButton = React.useRef(null)
     const cardId = card?.id
+    const outline = s.detailTab === 'outline'
+    // Build the tree on first use, then keep its form mounted until the user leaves this card.
+    const [hasOpenedOutline, setHasOpenedOutline] = React.useState(outline)
+    const fromGraph = React.useRef(Boolean(initialTarget))
+    function changeTab(tab) {
+      if (tab === 'outline') setHasOpenedOutline(true)
+      controller.changeDetailTab(tab)
+    }
     React.useEffect(() => {
       const panel = sheet.current
       if (inline || !panel) return
       const doc = panel.ownerDocument
       const board = controller.elements.board
       const opener = board?.querySelector('[data-cb-card="' + CSS.escape(cardId) + '"] .cb-note-open')
-      closeButton.current.focus({ preventScroll: true })
+      if (!fromGraph.current) closeButton.current.focus({ preventScroll: true })
       return () => {
         const next = getSnapshot()
         if (next.section !== 'board' || next.view === 'split' || next.openCardId !== null || !board?.isConnected) return
@@ -373,7 +401,8 @@ export function createDetailView({ React, controller, tr, format, CardBody, note
     const readOnly = card.status !== 'active' || Boolean(card.pendingAction)
     const busyEdit = !controller.mayWriteCard(card.id, 'update')
     const edit = s.drawerEdit?.card.id === card.id && !readOnly ? s.drawerEdit : null
-    const threads = getNodesFor(card.id).filter(thread => thread.sessionId || pendingThreadAction(thread))
+    const nodes = getNodesFor(card.id)
+    const threads = nodes.filter(thread => thread.sessionId || pendingThreadAction(thread))
     const activeThreads = threads.filter(thread => !thread.archivedAt || pendingThreadAction(thread))
     const archivedThreads = threads.filter(thread => thread.archivedAt && !pendingThreadAction(thread))
     const forkSource = s.discussMode === 'fork' ? threads.find(thread => thread.id === s.forkThreadId) : null
@@ -411,13 +440,19 @@ export function createDetailView({ React, controller, tr, format, CardBody, note
           }, '✕')),
         h('div', { className: 'cb-drawer-body' },
           edit?.field !== 'body' && h('div', { className: 'cb-note-tools' },
-            h('button', { type: 'button', className: 'cb-btn', onClick: () => controller.openIdeaTree(card.id) }, tr('treeOpen')),
+            h(DetailTabs, { card, outline, onChange: changeTab }),
             card.status === 'active' && h('button', { type: 'button', className: 'cb-btn', onClick: () => onOpenNetwork(card.id) }, tr('openNetwork')),
             h(CardActions, { key: card.id, card, busy, showStatusAction: !retryInStatus, hasSessions: threads.some(thread => thread.sessionId) })),
-          h(Description, { key: card.id, card, editing: edit?.field === 'body', editable: !readOnly, busy: busyEdit }),
           h(NoteStatusError, { card, error: s.noteErrors[card.id] }),
           h(CardOperationStatus, { card }),
           card.pendingDiscussion && h(Recovery, { key: card.pendingDiscussion.operationId, card }),
+          s.drawerError && edit?.field !== 'title' && h('div', { className: 'cb-drawer-error', role: 'alert' }, s.drawerError),
+          h('div', { className: 'cb-outline-panel', role: 'tabpanel', hidden: !outline,
+            id: 'cb-panel-outline-' + card.id, 'aria-labelledby': 'cb-tab-outline-' + card.id },
+            (outline || hasOpenedOutline) && h(IdeaTree, { card, threads: nodes, active: outline, initialTarget, onTargetRead })),
+          h('div', { className: 'cb-overview-panel', role: 'tabpanel', hidden: outline,
+            id: 'cb-panel-overview-' + card.id, 'aria-label': tr('cardOverview') },
+          h(Description, { key: card.id, card, editing: edit?.field === 'body', editable: !readOnly, busy: busyEdit }),
           threads.length > 0 && h('section', { className: 'cb-detail-threads' },
             h('h3', { className: 'cb-section-title' }, tr('discussions')),
             activeThreads.map((thread) => h(ThreadRow, { key: thread.id, thread, readOnly, allowOpen: card.status === 'active' })),
@@ -438,9 +473,8 @@ export function createDetailView({ React, controller, tr, format, CardBody, note
             h('details', { key: card.id, className: 'cb-project-details' },
               h('summary', null, tr('projectPath')),
               h('div', { className: 'cb-project-path' }, card.projectPath)),
-            !readOnly && h('button', { type: 'button', className: 'cb-link', onClick: () => void openProject(card) }, tr('openProject'))),
-          s.drawerError && edit?.field !== 'title' ? h('div', { className: 'cb-drawer-error', role: 'alert' }, s.drawerError) : null),
-        !readOnly && !card.pendingDiscussion && h('footer', { className: 'cb-drawer-foot' },
+            !readOnly && h('button', { type: 'button', className: 'cb-link', onClick: () => void openProject(card) }, tr('openProject'))))),
+        !outline && !readOnly && !card.pendingDiscussion && h('footer', { className: 'cb-drawer-foot' },
           s.discussMode === 'fork' && s.forkThreadId !== null
             ? h('div', { className: 'cb-fork-chip' },
               h('span', { className: 'cb-fork-chip-text' }, tr('forkFrom').replace('{title}', () => forkSource?.title ?? '')),

@@ -47,7 +47,7 @@ export function createNetworkView({ React, controller, tr, format }) {
     const [positions, setPositions] = useState(readPositions)
     const [motion, setMotion] = useState(null)
     const [width, setWidth] = useState(800)
-    const [picked, setPicked] = useState(() => endpointKey({ cardId: initialCardId, nodeId: initialCardId }))
+    const [picked, setPicked] = useState(() => initialCardId ? endpointKey({ cardId: initialCardId, nodeId: initialCardId }) : null)
     const [pending, setPending] = useState(null)
     const [directed, setDirected] = useState(true)
     const [cursor, setCursor] = useState(null)

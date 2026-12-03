@@ -711,6 +711,7 @@
 
   // src/client/controller.js
   var boardTables = ["cards", "threads", "groups", "positions", "edges", "deletions"];
+  var closedDetail = { openCardId: null, detailTab: "overview", outlineTarget: null, drawerEdit: null, drawerError: null };
   function reconcileRead(records, initial, current) {
     if (initial === current) return records;
     const original = new Map(initial.map((record) => [record.id, record]));
@@ -767,14 +768,13 @@
       groupFilter: ALL_GROUPS,
       boardStatus: navigation?.boardStatus === "archived" ? "archived" : "active",
       section: navigation?.section === "tree" ? "tree" : "board",
-      treeCardId: typeof navigation?.treeCardId === "string" ? navigation.treeCardId : null,
+      networkCardId: null,
       view: readView(),
       noteErrors: {},
       query: "",
       composer: "",
       composerKind: "idea",
-      openCardId: null,
-      drawerEdit: null,
+      ...closedDetail,
       discussDraft: "",
       operations: Object.freeze({}),
       archiveOperations: [],
@@ -783,7 +783,6 @@
       forkThreadId: null,
       renamingThread: null,
       renameDraft: "",
-      drawerError: null,
       showArchivedThreads: false,
       error: null,
       toast: null
@@ -873,36 +872,37 @@
       return state.archivedSessionIds.has(sessionId);
     }
     let navigationVersion = 0;
+    let detailTabVersion = 0;
     function leavePage() {
       navigationVersion++;
       stopArchiveNavigation(clientServices);
       if (state.deleteTarget) set({ deleteTarget: null });
     }
     function isCurrentDetail(version, cardId) {
-      const currentCard = state.section === "tree" ? state.treeCardId : state.openCardId;
-      return version === navigationVersion && currentCard === cardId;
+      return version === navigationVersion && state.section === "board" && state.openCardId === cardId;
     }
     function navigate(patch) {
       navigationVersion++;
       set({ drawerError: null, ...patch });
-      const { section, boardStatus, treeCardId } = state;
+      const { section, boardStatus } = state;
       try {
-        window.sessionStorage.setItem(navigationKey, JSON.stringify({ section, boardStatus, treeCardId }));
+        window.sessionStorage.setItem(navigationKey, JSON.stringify({ section, boardStatus }));
       } catch {
       }
     }
-    function openIdeaTree(cardId) {
-      const available = state.cards.filter((card) => card.status === state.boardStatus);
-      const root = available.find((card) => card.id === cardId) ?? available.find((card) => card.id === state.treeCardId) ?? available[0];
-      navigate({ section: "tree", treeCardId: root?.id ?? null, openCardId: null, drawerEdit: null });
+    function openNetwork(cardId = null) {
+      navigate({
+        section: "tree",
+        networkCardId: cardId,
+        openCardId: state.view === "split" ? state.openCardId : null,
+        drawerEdit: null,
+        outlineTarget: null
+      });
     }
     function changeBoardStatus(boardStatus) {
-      closeDrawer();
-      const root = state.cards.find((card) => card.status === boardStatus);
-      navigate({ boardStatus, query: "", treeCardId: root?.id ?? null });
+      navigate({ section: "board", boardStatus, query: "", ...closedDetail });
     }
     function showBoard() {
-      if (state.view === "split" && state.treeCardId) openCard(state.treeCardId);
       navigate({ section: "board" });
     }
     let toastTimer = null;
@@ -934,9 +934,12 @@
         composerKind: active(state.composerKind) ? state.composerKind : null
       };
     }
-    function filterGroup(id) {
+    function groupFilterState(id) {
       const composerKind = id === ALL_GROUPS ? cardGroupId({ kind: "idea" }, state.groups) : id;
-      set({ groupFilter: id, ...state.composer.trim() ? {} : { composerKind } });
+      return { groupFilter: id, ...state.composer.trim() ? {} : { composerKind } };
+    }
+    function filterGroup(id) {
+      set(groupFilterState(id));
     }
     async function writeGroup(verb, payload, ifRev) {
       function accept(group) {
@@ -987,7 +990,7 @@
       set({
         phase: "ready",
         ...state.phase === "error" ? { error: null } : {},
-        ...lostOpenCard ? { openCardId: null, drawerEdit: null, drawerError: null } : {},
+        ...lostOpenCard ? closedDetail : {},
         cards,
         threads: reconcileRead(data.threads ?? [], initial.threads, state.threads),
         positions: reconcileRead(data.positions ?? [], initial.positions, state.positions),
@@ -1217,12 +1220,18 @@
       indexThreads();
       return sessionsByCard.get(cardId) ?? emptyThreads;
     }
-    function openCard(cardId) {
-      navigationVersion++;
-      set({
+    function openCard(cardId, outlineTarget = null, clearQuery = false) {
+      const card = findCard(cardId);
+      if (!card) return;
+      navigate({
+        section: "board",
+        boardStatus: card.status,
+        ...clearQuery ? { query: "" } : {},
+        ...outlineTarget && state.groupFilter !== ALL_GROUPS && state.groupFilter !== cardGroupId(card, state.groups) ? groupFilterState(ALL_GROUPS) : {},
         openCardId: cardId,
+        outlineTarget,
+        detailTab: outlineTarget || state.view === "split" && state.detailTab === "outline" ? "outline" : "overview",
         drawerEdit: null,
-        drawerError: null,
         discussDraft: "",
         discussMode: "new",
         forkThreadId: null,
@@ -1233,7 +1242,12 @@
     }
     function closeDrawer() {
       navigationVersion++;
-      set({ openCardId: null, drawerEdit: null, drawerError: null });
+      set(closedDetail);
+    }
+    function changeDetailTab(tab) {
+      if (tab === state.detailTab || tab !== "overview" && tab !== "outline") return;
+      detailTabVersion++;
+      set({ detailTab: tab });
     }
     function beginDrawerEdit(card, field) {
       const kind = cardGroupId(card, state.groups);
@@ -1293,6 +1307,8 @@
       if (data?.thread) setThread(data.thread, true);
     }
     async function chatWithNode(cardId, nodeId, message, isCurrent = () => true) {
+      const version = navigationVersion;
+      const tabVersion = detailTabVersion;
       let data;
       try {
         data = await post(ROUTES.discuss, { cardId, nodeId, message });
@@ -1301,7 +1317,7 @@
         throw error;
       }
       applyBinding(data);
-      if (state.section === "tree" && state.treeCardId === cardId && isCurrent()) {
+      if (isCurrentDetail(version, cardId) && tabVersion === detailTabVersion && isCurrent()) {
         if (!openSession(data.sessionId)) throw new Error(state.drawerError);
       } else {
         showToast(tr("discussionStarted"), tr("openDiscussion"), () => openSession(data.sessionId));
@@ -1546,6 +1562,7 @@
       const draft = state.discussDraft;
       const message = draft.trim();
       const version = navigationVersion;
+      const tabVersion = detailTabVersion;
       const sourceThreadId = state.forkThreadId;
       if (!card || !message) return;
       const forking = state.discussMode === "fork" && sourceThreadId !== null;
@@ -1568,10 +1585,12 @@
         forgetAttempt(operationId);
         if (isCurrentDetail(version, card.id) && state.discussDraft === draft && state.forkThreadId === sourceThreadId) {
           set({ discussDraft: "", discussMode: "new", forkThreadId: null });
-          openSession(data.sessionId);
-        } else {
-          showToast(tr("discussionStarted"), tr("openDiscussion"), () => openSession(data.sessionId));
+          if (detailTabVersion === tabVersion) {
+            openSession(data.sessionId);
+            return;
+          }
         }
+        showToast(tr("discussionStarted"), tr("openDiscussion"), () => openSession(data.sessionId));
       } catch (error) {
         applyBinding(error.data);
         if (isCurrentDetail(version, card.id)) set({ drawerError: messageOf(error) });
@@ -1622,10 +1641,11 @@
       changeView,
       changeBoardStatus,
       showBoard,
-      openIdeaTree,
+      openNetwork,
       leavePage,
       openCard,
       closeDrawer,
+      changeDetailTab,
       openSession,
       openProject,
       followSessionArchives,
@@ -2227,7 +2247,7 @@
   }
 
   // src/client/views/detail.js
-  function createDetailView({ React, controller, tr, format, CardBody, notes }) {
+  function createDetailView({ React, controller, tr, format, CardBody, notes, IdeaTree }) {
     const h = React.createElement;
     const {
       getSnapshot,
@@ -2660,18 +2680,54 @@
         sessionArchived && restoreError && h("p", { className: "cb-drawer-error", role: "alert" }, restoreError)
       );
     }
-    function Drawer({ card, inline = false, onOpenNetwork }) {
+    function DetailTabs({ card, outline, onChange }) {
+      const current = outline ? "outline" : "overview";
+      function handleKey(event) {
+        let next;
+        if (event.key === "Home") next = "overview";
+        else if (event.key === "End") next = "outline";
+        else if (event.key === "ArrowLeft" || event.key === "ArrowRight") next = outline ? "overview" : "outline";
+        else return;
+        event.preventDefault();
+        event.currentTarget.querySelector('[data-detail-tab="' + next + '"]').focus();
+        onChange(next);
+      }
+      return h(
+        "div",
+        { className: "cb-detail-tabs", role: "tablist", "aria-label": card.title, onKeyDown: handleKey },
+        ["overview", "outline"].map((tab) => h("button", {
+          key: tab,
+          type: "button",
+          role: "tab",
+          className: "cb-tab",
+          "data-detail-tab": tab,
+          id: "cb-tab-" + tab + "-" + card.id,
+          "aria-controls": "cb-panel-" + tab + "-" + card.id,
+          "aria-selected": tab === current,
+          tabIndex: tab === current ? 0 : -1,
+          onClick: () => onChange(tab)
+        }, tr(tab === "outline" ? "treeOutline" : "cardOverview")))
+      );
+    }
+    function Drawer({ card, inline = false, onOpenNetwork, initialTarget, onTargetRead }) {
       const s = useStore();
       const sheet = React.useRef(null);
       const closeButton = React.useRef(null);
       const cardId = card?.id;
+      const outline = s.detailTab === "outline";
+      const [hasOpenedOutline, setHasOpenedOutline] = React.useState(outline);
+      const fromGraph = React.useRef(Boolean(initialTarget));
+      function changeTab(tab) {
+        if (tab === "outline") setHasOpenedOutline(true);
+        controller.changeDetailTab(tab);
+      }
       React.useEffect(() => {
         const panel = sheet.current;
         if (inline || !panel) return;
         const doc = panel.ownerDocument;
         const board = controller.elements.board;
         const opener = board?.querySelector('[data-cb-card="' + CSS.escape(cardId) + '"] .cb-note-open');
-        closeButton.current.focus({ preventScroll: true });
+        if (!fromGraph.current) closeButton.current.focus({ preventScroll: true });
         return () => {
           const next = getSnapshot();
           if (next.section !== "board" || next.view === "split" || next.openCardId !== null || !board?.isConnected) return;
@@ -2700,7 +2756,8 @@
       const readOnly = card.status !== "active" || Boolean(card.pendingAction);
       const busyEdit = !controller.mayWriteCard(card.id, "update");
       const edit = s.drawerEdit?.card.id === card.id && !readOnly ? s.drawerEdit : null;
-      const threads = getNodesFor(card.id).filter((thread) => thread.sessionId || pendingThreadAction(thread));
+      const nodes = getNodesFor(card.id);
+      const threads = nodes.filter((thread) => thread.sessionId || pendingThreadAction(thread));
       const activeThreads = threads.filter((thread) => !thread.archivedAt || pendingThreadAction(thread));
       const archivedThreads = threads.filter((thread) => thread.archivedAt && !pendingThreadAction(thread));
       const forkSource = s.discussMode === "fork" ? threads.find((thread) => thread.id === s.forkThreadId) : null;
@@ -2751,41 +2808,62 @@
             edit?.field !== "body" && h(
               "div",
               { className: "cb-note-tools" },
-              h("button", { type: "button", className: "cb-btn", onClick: () => controller.openIdeaTree(card.id) }, tr("treeOpen")),
+              h(DetailTabs, { card, outline, onChange: changeTab }),
               card.status === "active" && h("button", { type: "button", className: "cb-btn", onClick: () => onOpenNetwork(card.id) }, tr("openNetwork")),
               h(CardActions, { key: card.id, card, busy, showStatusAction: !retryInStatus, hasSessions: threads.some((thread) => thread.sessionId) })
             ),
-            h(Description, { key: card.id, card, editing: edit?.field === "body", editable: !readOnly, busy: busyEdit }),
             h(NoteStatusError, { card, error: s.noteErrors[card.id] }),
             h(CardOperationStatus, { card }),
             card.pendingDiscussion && h(Recovery, { key: card.pendingDiscussion.operationId, card }),
-            threads.length > 0 && h(
-              "section",
-              { className: "cb-detail-threads" },
-              h("h3", { className: "cb-section-title" }, tr("discussions")),
-              activeThreads.map((thread) => h(ThreadRow, { key: thread.id, thread, readOnly, allowOpen: card.status === "active" })),
-              archivedThreads.length > 0 ? h("button", {
-                type: "button",
-                className: "cb-link",
-                "aria-expanded": s.showArchivedThreads,
-                onClick: () => set({ showArchivedThreads: !getSnapshot().showArchivedThreads })
-              }, s.showArchivedThreads ? tr("hideArchived") : tr("showArchived").replace("{n}", String(archivedThreads.length))) : null,
-              s.showArchivedThreads ? archivedThreads.map((thread) => h(ThreadRow, { key: thread.id, thread, archived: true, readOnly })) : null
-            ),
-            card.projectPath && h(
+            s.drawerError && edit?.field !== "title" && h("div", { className: "cb-drawer-error", role: "alert" }, s.drawerError),
+            h(
               "div",
-              { className: "cb-project-actions" },
-              h(
-                "details",
-                { key: card.id, className: "cb-project-details" },
-                h("summary", null, tr("projectPath")),
-                h("div", { className: "cb-project-path" }, card.projectPath)
-              ),
-              !readOnly && h("button", { type: "button", className: "cb-link", onClick: () => void openProject(card) }, tr("openProject"))
+              {
+                className: "cb-outline-panel",
+                role: "tabpanel",
+                hidden: !outline,
+                id: "cb-panel-outline-" + card.id,
+                "aria-labelledby": "cb-tab-outline-" + card.id
+              },
+              (outline || hasOpenedOutline) && h(IdeaTree, { card, threads: nodes, active: outline, initialTarget, onTargetRead })
             ),
-            s.drawerError && edit?.field !== "title" ? h("div", { className: "cb-drawer-error", role: "alert" }, s.drawerError) : null
+            h(
+              "div",
+              {
+                className: "cb-overview-panel",
+                role: "tabpanel",
+                hidden: outline,
+                id: "cb-panel-overview-" + card.id,
+                "aria-label": tr("cardOverview")
+              },
+              h(Description, { key: card.id, card, editing: edit?.field === "body", editable: !readOnly, busy: busyEdit }),
+              threads.length > 0 && h(
+                "section",
+                { className: "cb-detail-threads" },
+                h("h3", { className: "cb-section-title" }, tr("discussions")),
+                activeThreads.map((thread) => h(ThreadRow, { key: thread.id, thread, readOnly, allowOpen: card.status === "active" })),
+                archivedThreads.length > 0 ? h("button", {
+                  type: "button",
+                  className: "cb-link",
+                  "aria-expanded": s.showArchivedThreads,
+                  onClick: () => set({ showArchivedThreads: !getSnapshot().showArchivedThreads })
+                }, s.showArchivedThreads ? tr("hideArchived") : tr("showArchived").replace("{n}", String(archivedThreads.length))) : null,
+                s.showArchivedThreads ? archivedThreads.map((thread) => h(ThreadRow, { key: thread.id, thread, archived: true, readOnly })) : null
+              ),
+              card.projectPath && h(
+                "div",
+                { className: "cb-project-actions" },
+                h(
+                  "details",
+                  { key: card.id, className: "cb-project-details" },
+                  h("summary", null, tr("projectPath")),
+                  h("div", { className: "cb-project-path" }, card.projectPath)
+                ),
+                !readOnly && h("button", { type: "button", className: "cb-link", onClick: () => void openProject(card) }, tr("openProject"))
+              )
+            )
           ),
-          !readOnly && !card.pendingDiscussion && h(
+          !outline && !readOnly && !card.pendingDiscussion && h(
             "footer",
             { className: "cb-drawer-foot" },
             s.discussMode === "fork" && s.forkThreadId !== null ? h(
@@ -4061,7 +4139,7 @@
       const [positions, setPositions] = useState(readPositions);
       const [motion, setMotion] = useState(null);
       const [width, setWidth] = useState(800);
-      const [picked, setPicked] = useState(() => endpointKey({ cardId: initialCardId, nodeId: initialCardId }));
+      const [picked, setPicked] = useState(() => initialCardId ? endpointKey({ cardId: initialCardId, nodeId: initialCardId }) : null);
       const [pending, setPending] = useState(null);
       const [directed, setDirected] = useState(true);
       const [cursor, setCursor] = useState(null);
@@ -4703,7 +4781,7 @@
           close();
           requestAnimationFrame(() => {
             if (!panel?.isConnected || !panel.ownerDocument.hasFocus()) return;
-            const tree = panel.querySelector(".cb-tree-rows");
+            const tree = panel.querySelector(".cb-outline-panel:not([hidden]) .cb-tree-rows");
             const parent = target.parentId && tree?.querySelector('[data-node-id="' + CSS.escape(target.parentId) + '"]');
             if (parent) {
               parent.click();
@@ -4846,8 +4924,7 @@
   }
 
   // src/client/views/page.js
-  var outlineView = { mode: "outline" };
-  function createBoardViews({ React, controller, tr, format, notes, Drawer, IdeaTree, useArrangement, stylesheet, SplitResizer }) {
+  function createBoardViews({ React, controller, tr, format, notes, Drawer, useArrangement, stylesheet, SplitResizer }) {
     const h = React.createElement;
     const Icon = createBoardIcon(React);
     const FreeCanvas = createFreeCanvas({ React, tr, controller });
@@ -4862,6 +4939,7 @@
       focusComposer,
       findCard,
       openCard,
+      openNetwork,
       closeDrawer,
       elements
     } = controller;
@@ -4877,7 +4955,8 @@
       "boardStatus",
       "query",
       "openCardId",
-      "treeCardId",
+      "networkCardId",
+      "outlineTarget",
       "operations",
       "archiveOperations",
       "archiveChecks",
@@ -4954,10 +5033,6 @@
       const s = useStore(selectBoard);
       const panelRef = React.useRef(null);
       const searchRef = React.useRef(null);
-      const [nodeView, setNodeView] = React.useState(outlineView);
-      React.useEffect(() => {
-        if (s.section === "board") setNodeView(outlineView);
-      }, [s.section]);
       const [, setMinute] = React.useState(() => Math.floor(Date.now() / 6e4));
       React.useEffect(() => {
         const stop = globalThis.document ? watchBoard((options) => {
@@ -4996,12 +5071,11 @@
         event.preventDefault();
         event.stopPropagation();
       }
-      const inArchive = s.boardStatus === "archived";
-      const tree = s.section === "tree";
-      const graph = tree && !inArchive && nodeView.mode === "network";
-      const archiveLabel = inArchive ? tr(tree ? "backToActiveCards" : "backToBoard") : tr("archiveBox");
-      const split = !tree && s.view === "split";
-      const canvas = !tree && s.view === "canvas";
+      const graph = s.section === "tree";
+      const inArchive = !graph && s.boardStatus === "archived";
+      const archiveLabel = tr(inArchive ? "backToBoard" : "archiveBox");
+      const split = !graph && s.view === "split";
+      const canvas = !graph && s.view === "canvas";
       const listed = React.useMemo(
         () => s.cards.filter((card) => card.status === s.boardStatus),
         [s.cards, s.boardStatus]
@@ -5009,32 +5083,43 @@
       const query = s.query.trim().toLowerCase();
       const localeKey = tr("title");
       const searchText = React.useMemo(() => /* @__PURE__ */ new WeakMap(), [localeKey, s.groups]);
-      const filtered = React.useMemo(() => tree || s.groupFilter === ALL_GROUPS ? listed : listed.filter((card) => cardGroupId(card, s.groups) === s.groupFilter), [listed, tree, s.groups, s.groupFilter]);
-      const matches = React.useMemo(() => query ? filtered.filter((card) => {
+      const filtered = React.useMemo(() => s.groupFilter === ALL_GROUPS ? listed : listed.filter((card) => cardGroupId(card, s.groups) === s.groupFilter), [listed, s.groups, s.groupFilter]);
+      function matchesQuery(card) {
+        if (!query) return true;
         if (!searchText.has(card)) {
           const fields = [card.title, card.body, groupLabel(cardGroupId(card, s.groups), s.groups)];
           for (const block of card.blocks ?? []) fields.push(block.type, block.source?.provider, block.source?.label, block.source?.externalId);
           searchText.set(card, fields.join("\n").toLowerCase());
         }
         return searchText.get(card).includes(query);
-      }) : filtered, [filtered, query, searchText]);
-      const arrangement = useArrangement(listed, matches, tree ? "tree" : s.view);
+      }
+      const matches = React.useMemo(() => query ? filtered.filter(matchesQuery) : filtered, [filtered, query, searchText]);
+      const arrangement = useArrangement(listed, matches, graph ? "tree" : s.view);
       const visible = arrangement.orderedCards;
       const selected = visible.find((card) => card.id === s.openCardId) || visible[0];
       const selectedId = selected?.id ?? null;
-      const root = listed.find((card) => card.id === s.treeCardId) ?? listed[0];
-      const networkRoot = root ?? s.cards.find((card) => card.pendingAction);
-      React.useEffect(() => {
-        if (tree && root && root.id !== s.treeCardId) controller.openIdeaTree(root.id);
-      }, [tree, root?.id, s.treeCardId]);
       React.useEffect(() => {
         if (!split || selectedId === getSnapshot().openCardId) return;
         if (selectedId === null) closeDrawer();
         else openCard(selectedId);
       }, [split, selectedId, s.openCardId]);
-      function openNetwork(cardId) {
-        setNodeView({ mode: "network", focusCardId: cardId });
-        controller.openIdeaTree(cardId);
+      function openNode(node, addChild) {
+        const card = findCard(node.cardId);
+        if (card) openCard(card.id, { ...node, addChild }, !matchesQuery(card));
+      }
+      function renderDrawer(card, inline) {
+        if (!card) return null;
+        const target = s.outlineTarget;
+        return h(Drawer, {
+          key: card.id,
+          card,
+          inline,
+          onOpenNetwork: openNetwork,
+          initialTarget: target?.cardId === card.id ? target : null,
+          onTargetRead: () => {
+            if (getSnapshot().outlineTarget === target) set({ outlineTarget: null });
+          }
+        });
       }
       function renderNote(card) {
         const groupId = cardGroupId(card, s.groups);
@@ -5060,21 +5145,8 @@
         body = null;
       } else if ((s.phase === "loading" || s.phase === "idle") && s.cards.length === 0) {
         body = h("div", { className: "cb-empty" }, tr("loading"));
-      } else if (graph && networkRoot) {
-        body = h(Network, { initialCardId: networkRoot.id, focusRoot: nodeView.focusCardId === networkRoot.id, onOpen(node, addChild) {
-          const status = findCard(node.cardId)?.status;
-          if (status && status !== s.boardStatus) controller.changeBoardStatus(status);
-          setNodeView({ mode: "outline", target: { ...node, addChild } });
-          controller.openIdeaTree(node.cardId);
-        } });
-      } else if (tree) {
-        body = root ? h(IdeaTree, {
-          key: root.id,
-          card: root,
-          threads: controller.getNodesFor(root.id),
-          initialTarget: nodeView.target?.cardId === root.id ? nodeView.target : null,
-          onTargetRead: () => setNodeView(outlineView)
-        }) : h(EmptyState, { icon: inArchive ? "archive" : "tree", message: tr(inArchive ? "archiveEmpty" : "treeEmpty") });
+      } else if (graph) {
+        body = s.cards.some((card) => card.status === "active" || card.pendingAction) ? h(Network, { initialCardId: s.networkCardId, focusRoot: Boolean(s.networkCardId), onOpen: openNode }) : h(EmptyState, { icon: "tree", message: tr("treeEmpty") });
       } else if (visible.length === 0 && query) {
         body = h(EmptyState, {
           icon: "search",
@@ -5100,7 +5172,7 @@
         body = h(
           "div",
           { className: "cb-split" },
-          h(Drawer, { key: selected.id, card: selected, inline: true, onOpenNetwork: openNetwork }),
+          renderDrawer(selected, true),
           h(SplitResizer, { label: tr("resizePanes"), controls: "cb-main-detail" }),
           h(
             "nav",
@@ -5120,7 +5192,7 @@
           { className: "cb-topbar" },
           h(SectionTabs, { section: s.section, onChange: (section) => {
             if (section === s.section) return;
-            if (section === "tree") controller.openIdeaTree(s.openCardId);
+            if (section === "tree") openNetwork();
             else controller.showBoard();
           } }),
           h(
@@ -5162,36 +5234,15 @@
           h(
             "div",
             { className: "cb-heading" },
-            h("h1", { className: "cb-title" }, tr(inArchive ? "archiveBox" : graph ? "treeNetwork" : tree ? "treeView" : "title")),
-            !tree && listed.length > 0 && h(
+            h("h1", { className: "cb-title" }, tr(inArchive ? "archiveBox" : graph ? "treeNetwork" : "title")),
+            !graph && listed.length > 0 && h(
               "span",
               { className: "cb-count" },
               query || s.groupFilter !== ALL_GROUPS ? tr("matchedCount").replace("{n}", String(matches.length)).replace("{total}", String(listed.length)) : listed.length
             )
           ),
-          tree && !inArchive && networkRoot && h(
-            "div",
-            { className: "cb-views", role: "group", "aria-label": tr("ideaTreeTab") },
-            ["outline", "network"].map((mode) => h("button", {
-              key: mode,
-              type: "button",
-              className: "cb-view-btn",
-              "aria-pressed": mode === nodeView.mode,
-              onClick: () => setNodeView({ mode })
-            }, tr(mode === "outline" ? "treeOutline" : "treeNetwork")))
-          ),
-          tree && !graph && root && h(
-            "label",
-            { className: "cb-root-picker" },
-            tr("treeCardPicker"),
-            h(
-              "select",
-              { value: root.id, onChange: (event) => controller.openIdeaTree(event.target.value) },
-              listed.map((card) => h("option", { key: card.id, value: card.id }, card.title))
-            )
-          ),
-          !tree && h(GroupPicker, { mode: "filter", value: s.groupFilter, onChange: controller.filterGroup }),
-          !tree && h("label", { className: "cb-search-box" }, h(Icon, { name: "search" }), h("input", {
+          !graph && h(GroupPicker, { mode: "filter", value: s.groupFilter, onChange: controller.filterGroup }),
+          !graph && h("label", { className: "cb-search-box" }, h(Icon, { name: "search" }), h("input", {
             ref: searchRef,
             className: "cb-search",
             type: "search",
@@ -5201,7 +5252,7 @@
             "aria-keyshortcuts": "/",
             onChange: (event) => set({ query: event.target.value })
           }), h("kbd", { className: "cb-shortcut", "aria-hidden": true }, "/")),
-          !tree && h(
+          !graph && h(
             "div",
             { className: "cb-views", role: "group", "aria-label": tr("layout") },
             ["grid", "split", "canvas"].map((view) => h(
@@ -5246,11 +5297,11 @@
         ),
         h(
           "div",
-          { className: inArchive || tree ? "cb-toast-host" : split ? "cb-dock cb-dock-split" : "cb-dock" },
+          { className: inArchive || graph ? "cb-toast-host" : split ? "cb-dock cb-dock-split" : "cb-dock" },
           h(Toast),
-          !inArchive && !tree && h(Composer)
+          !inArchive && !graph && h(Composer)
         ),
-        !tree && !split && s.openCardId !== null ? h(Drawer, { card: findCard(s.openCardId), onOpenNetwork: openNetwork }) : null
+        !graph && !split && s.openCardId !== null ? renderDrawer(findCard(s.openCardId), false) : null
       );
     }
     function SidebarIcon({ size = 16, active }) {
@@ -5397,13 +5448,11 @@
   function selectionKey(cardId) {
     return "dsh-cardbench.tree.selection.v1." + cardId;
   }
-  function createIdeaTreeView({ React, tr, controller, CardBody }) {
-    const Recovery = createDiscussionRecovery({ React, tr, controller });
+  function createIdeaTreeView({ React, tr, controller }) {
     const ThreadRecovery = createThreadRecovery({ React, tr });
     const h = React.createElement;
     const { useState, useMemo, useRef } = React;
     const TurnHistory = createTurnHistoryView({ React, tr, controller });
-    const CardOperationStatus = createCardOperationStatus({ React, tr, controller });
     function NodeForm({ chat, sourceTitle, sourceBlocked, busy, onSave, onCancel }) {
       const [text, setText] = useState("");
       function submit(event) {
@@ -5427,11 +5476,7 @@
             onChange: (event) => setText(event.target.value),
             onKeyDown: (event) => {
               if (event.nativeEvent?.isComposing) return;
-              if (event.key === "Escape") {
-                event.preventDefault();
-                event.stopPropagation();
-                onCancel();
-              } else if (chat && event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+              if (chat && event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
                 submit(event);
               }
             }
@@ -5449,11 +5494,14 @@
         )
       );
     }
-    function Tree({ card, threads, initialTarget, onTargetRead }) {
-      const { drawerError, archivedSessionIds } = controller.useStore();
+    function Tree({ card, threads, initialTarget, onTargetRead, active = true }) {
+      const archivedSessionIds = controller.useStore((s) => s.archivedSessionIds);
+      controller.useStore(() => controller.cardOperation(card.id));
+      controller.useStore((s) => s.deletions?.some((plan) => plan.cardId === card.id));
       const { root, nodes } = useMemo(() => buildNodeTree(card, threads), [card, threads]);
+      const targetNode = initialTarget && nodes.get(initialTarget.nodeId);
       const [selectedId, setSelected] = useState(() => {
-        if (initialTarget && nodes.has(initialTarget.nodeId)) return initialTarget.nodeId;
+        if (initialTarget) return targetNode?.id ?? card.id;
         try {
           return window.sessionStorage.getItem(selectionKey(card.id)) || card.id;
         } catch {
@@ -5461,16 +5509,18 @@
         }
       });
       const [collapsed, setCollapsed] = useState(() => /* @__PURE__ */ new Set());
-      const [form, setForm] = useState(initialTarget?.addChild ? "child" : null);
-      const [error, setError] = useState("");
+      const [form, setForm] = useState(targetNode && initialTarget.addChild ? "child" : null);
+      const [error, setError] = useState(() => initialTarget && !targetNode ? tr("deleteTargetGone") : "");
       const [operation, setOperation] = useState(null);
       const busy = operation !== null || !controller.mayWriteCard(card.id, "createNode");
       const lock = useRef(false);
       const attempt = useRef(null);
       const navigation = useRef(null);
-      const keyboardTarget = useRef(null);
+      const keyboardTarget = useRef(initialTarget && !form ? selectedId : null);
       const formTrigger = useRef(null);
       const mounted = useRef(false);
+      const visible = useRef(active);
+      visible.current = active;
       React.useEffect(() => {
         mounted.current = true;
         if (initialTarget) {
@@ -5490,13 +5540,13 @@
       const trail = nodePath(selected);
       const rows = useMemo(() => [...walkSubtree(root, collapsed)], [root, collapsed]);
       React.useEffect(() => {
-        if (keyboardTarget.current !== selected.id) return;
+        if (!active || keyboardTarget.current !== selected.id) return;
         const item = navigation.current?.querySelector('[data-node-id="' + CSS.escape(selected.id) + '"]');
         if (item) {
           keyboardTarget.current = null;
           item.focus();
         }
-      }, [selected, rows]);
+      }, [active, selected, rows]);
       const cardLocked = card.status !== "active" || Boolean(card.pendingAction);
       const archived = Boolean(selected.thread?.archivedAt);
       const pending = pendingThreadAction(selected.thread);
@@ -5508,7 +5558,7 @@
       while (source && !source.thread?.sessionId) source = source.parent;
       function clearError() {
         setError("");
-        if (controller.getSnapshot().drawerError) controller.set({ drawerError: null });
+        if (visible.current && controller.getSnapshot().drawerError) controller.set({ drawerError: null });
       }
       function select(node, focus = false) {
         keyboardTarget.current = focus ? node.id : null;
@@ -5570,10 +5620,23 @@
       function editForm(next, trigger) {
         if (form === next || next && busy) return;
         if (trigger) formTrigger.current = trigger;
-        else formTrigger.current?.focus();
+        else {
+          const opener = formTrigger.current ?? navigation.current?.querySelector('[aria-selected="true"]');
+          opener?.focus();
+        }
         setForm(next);
         attempt.current = null;
         clearError();
+      }
+      function handleOutlineKey(event) {
+        if (event.nativeEvent?.isComposing || event.metaKey || event.ctrlKey || event.altKey) return;
+        if (event.key === "Escape" && showForm) {
+          event.preventDefault();
+          event.stopPropagation();
+          if (!busy) editForm(null);
+        } else if (event.key.toLowerCase() === "n" || event.key === "/") {
+          event.stopPropagation();
+        }
       }
       async function run(action, name = "edit") {
         if (lock.current || controller.isCardBusy(card.id)) return;
@@ -5599,7 +5662,7 @@
             }
             return controller.createIdeaNode(card.id, selected.id, value, attempt.current.id);
           });
-          if (created && mounted.current && currentNodeId.current === selected.id) select({ id: created.id, parent: selected }, true);
+          if (created && mounted.current && currentNodeId.current === selected.id) select({ id: created.id, parent: selected }, visible.current);
         } else if (form === "chat" && !hasSession) {
           const sourceSession = source?.thread?.sessionId;
           if (sourceSession && controller.isSessionArchived(sourceSession)) return;
@@ -5607,12 +5670,12 @@
             card.id,
             selected.id,
             value,
-            () => mounted.current && currentNodeId.current === selected.id
+            () => mounted.current && visible.current && currentNodeId.current === selected.id
           ));
         }
       }
       function renderRow(node, index) {
-        const active = node === selected;
+        const active2 = node === selected;
         const branch = node.children.length > 0;
         const expanded = branch && !collapsed.has(node.id);
         const action = pendingThreadAction(node.thread);
@@ -5623,7 +5686,7 @@
             key: node.id,
             role: "none",
             className: "cb-tree-row",
-            "data-selected": active || void 0,
+            "data-selected": active2 || void 0,
             style: { "--cb-tree-indent": Math.min(node.depth, 8) }
           },
           branch ? h(
@@ -5649,10 +5712,10 @@
               title: node.title,
               "aria-level": node.depth + 1,
               "aria-expanded": branch ? expanded : void 0,
-              "aria-selected": active,
-              tabIndex: active ? 0 : -1,
+              "aria-selected": active2,
+              tabIndex: active2 ? 0 : -1,
               onClick: () => {
-                if (!active) select(node);
+                if (!active2) select(node);
               },
               onKeyDown: (event) => onTreeKey(event, index)
             },
@@ -5669,11 +5732,11 @@
       const nodeBusy = (verb) => operation !== null || !controller.mayWriteCard(card.id, verb, void 0, selected.id);
       return h(
         "div",
-        { className: "cb-idea-tree" },
+        { className: "cb-idea-tree", onKeyDown: handleOutlineKey },
         h(
           "section",
           { className: "cb-tree-map" },
-          h("h2", { className: "cb-tree-heading" }, tr("treeNodes")),
+          h("h3", { className: "cb-tree-heading" }, tr("treeNodes")),
           h("div", { className: "cb-tree-rows", role: "tree", "aria-label": tr("treeView"), ref: navigation }, rows.map(renderRow))
         ),
         h(
@@ -5699,14 +5762,7 @@
               tr(archived || card.status === "archived" ? "treeArchived" : "nativeSessionArchived")
             )
           ),
-          h("h2", { className: "cb-tree-node-title" }, selected.title),
-          h(CardOperationStatus, { card }),
-          card.pendingDiscussion && h(Recovery, { key: card.pendingDiscussion.operationId, card }),
-          selected.card && (selected.card.body || selected.card.blocks?.length) ? h(
-            "div",
-            { className: "cb-tree-content" },
-            h(CardBody, { body: selected.card.body, blocks: selected.card.blocks })
-          ) : null,
+          h("h3", { className: "cb-tree-node-title" }, selected.title),
           !cardLocked && pending && h(ThreadRecovery, {
             action: pending,
             busy: nodeBusy("archiveThread"),
@@ -5740,7 +5796,7 @@
               },
               tr(archived ? "treeRestoreNode" : hasSession ? "archiveNodeSession" : "treeArchiveNode")
             ),
-            h("button", {
+            selected !== root && h("button", {
               type: "button",
               className: "cb-link cb-delete-trigger",
               disabled: !controller.mayWriteCard(card.id, "deleteNode") || Boolean(pending),
@@ -5750,7 +5806,7 @@
                 nodeId: selected.id,
                 title: selected.title,
                 parentId: selected.parent?.id,
-                path: selected === root ? void 0 : trail.map((node) => node.title).join(" › ")
+                path: trail.map((node) => node.title).join(" › ")
               } })
             }, tr("permanentDelete"))
           ),
@@ -5763,8 +5819,8 @@
             onSave: submit,
             onCancel: () => editForm(null)
           }),
-          (error || drawerError) && h("p", { className: "cb-drawer-error", role: "alert" }, error || drawerError),
-          h(TurnHistory, {
+          error && h("p", { className: "cb-drawer-error", role: "alert" }, error),
+          active && h(TurnHistory, {
             key: selected.id + ":" + (selected.thread?.sessionId ?? ""),
             cardId: card.id,
             nodeId: selected.id,
@@ -5773,9 +5829,9 @@
         )
       );
     }
-    return function IdeaTree(props) {
-      return h(Tree, { ...props, key: props.card.id });
-    };
+    return React.memo(function IdeaTree(props) {
+      return h("div", { className: "cb-outline" }, h(Tree, { ...props, key: props.card.id }));
+    });
   }
 
   // src/client/split-resizer.js
@@ -5959,7 +6015,8 @@
       nodeDeleted: "已永久删除「{title}」",
       netAlreadyRemoved: "这条关联已被解除。",
       netUndoExpired: "这条关联已再次更改，先前的撤销已失效。",
-      treeOutline: "大纲",
+      cardOverview: "卡片概览",
+      treeOutline: "节点大纲",
       treeNetwork: "关系图",
       netLinks: "关联列表",
       netOpen: "打开节点",
@@ -6029,11 +6086,8 @@
       boardTab: "白板",
       ideaTreeTab: "节点",
       tabViews: "工作台视图",
-      treeCardPicker: "根卡片",
-      backToActiveCards: "返回活动卡片",
-      treeOpen: "查看节点树",
       openNetwork: "查看关系图",
-      treeEmpty: "这里还没有根卡片",
+      treeEmpty: "暂无可显示的活动卡片",
       treeView: "节点树",
       treeNodes: "节点",
       treePath: "节点路径",
@@ -6248,7 +6302,8 @@
       nodeDeleted: "Permanently deleted “{title}”",
       netAlreadyRemoved: "This connection was already removed.",
       netUndoExpired: "The connection changed again. The earlier removal can no longer be undone.",
-      treeOutline: "Outline",
+      cardOverview: "Card overview",
+      treeOutline: "Node outline",
       treeNetwork: "Network",
       netLinks: "Connections",
       netOpen: "Open node",
@@ -6316,13 +6371,10 @@
       panel: "Whiteboard",
       title: "Notes",
       boardTab: "Board",
-      backToActiveCards: "Back to active cards",
       ideaTreeTab: "Nodes",
       tabViews: "Workbench views",
-      treeCardPicker: "Root note",
-      treeOpen: "View node tree",
       openNetwork: "View network",
-      treeEmpty: "No root notes yet",
+      treeEmpty: "No active cards to display",
       treeView: "Node tree",
       treeNodes: "Nodes",
       treePath: "Node path",
@@ -6577,19 +6629,6 @@
 .cb-heading { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; margin-inline-end: auto; min-width: 0; }
 .cb-title { margin: 0; font-size: 24px; font-weight: 550; letter-spacing: -.035em; line-height: 1.25; }
 .cb-count { color: var(--dsw-alias-label-secondary); font-size: 12px; font-variant-numeric: tabular-nums; }
-.cb-root-picker { display: flex; align-items: center; gap: 8px; min-width: 0; color: var(--dsw-alias-label-secondary); }
-.cb-root-picker select {
-  min-width: 0;
-  max-width: min(55cqw, 32rem);
-  min-height: 36px;
-  padding: 5px 10px;
-  border: 1px solid var(--dsw-alias-border-l1);
-  border-radius: 10px;
-  background: var(--cb-surface);
-  color: var(--dsw-alias-label-primary);
-  font: inherit;
-  text-overflow: ellipsis;
-}
 .cb-search-box {
   display: flex;
   align-items: center;
@@ -6972,6 +7011,10 @@
   padding-bottom: 8px;
   border-bottom: 1px solid var(--dsw-alias-border-l1);
 }
+.cb-detail-tabs { display: flex; align-items: center; gap: 2px; }
+.cb-detail-tabs .cb-tab { min-height: 32px; padding: 5px 9px; border-radius: 6px; }
+.cb-overview-panel:not([hidden]) { display: flex; flex-direction: column; gap: inherit; }
+.cb-outline-panel, .cb-overview-panel { flex: none; min-width: 0; }
 .cb-note-tools > .cb-btn, .cb-more-trigger {
   padding-inline: 8px;
   background: transparent;
@@ -7046,7 +7089,7 @@
 .cb-delete-notices { flex: none; overflow-y: auto; max-height: min(25vh, 180px); }
 .cb-delete-pending { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; padding: 8px var(--cb-gutter); background: var(--cb-surface); border-bottom: 1px solid var(--dsw-alias-border-l1); }
 .cb-delete-pending span { min-width: 0; overflow-wrap: anywhere; }
-.cb-detail-threads, .cb-drawer-body > .cb-project-actions { border-top: 1px solid var(--dsw-alias-border-l1); padding-top: 14px; }
+.cb-detail-threads, .cb-overview-panel > .cb-project-actions { border-top: 1px solid var(--dsw-alias-border-l1); padding-top: 14px; }
 .cb-section-title {
   margin: 0 0 8px;
   font-size: 15px;
@@ -7222,8 +7265,6 @@
   .cb-grid { grid-template-columns: 1fr; }
   .cb-drawer { width: 100%; border-left: 0; border-radius: 0; }
   .cb-drawer-backdrop { display: none; }
-  .cb-root-picker { flex: 1; }
-  .cb-root-picker select { flex: 1; max-width: none; }
 }
 /* If the dock and toolbar leave little reading room, let the whole detail
    scroll with the panel. Its title and discussion box move with the body. */
@@ -7242,7 +7283,7 @@
 @media (pointer: coarse) {
   .cb-title-trigger, .cb-title-editor input { min-height: 44px; }
   .cb-tab, .cb-tool-btn, .cb-view-btn, .cb-chip, .cb-btn, .cb-drag-handle, .cb-icon-btn { min-height: 44px; min-width: 44px; }
-  .cb-search-box, .cb-root-picker select { min-height: 44px; }
+  .cb-search-box { min-height: 44px; }
 }
 `;
 
@@ -7253,7 +7294,7 @@
   var free_canvas_default = ".cb-scroll-canvas { display:flex; flex-direction:column; padding:0 var(--cb-gutter) 8px; }\n.cb-free-canvas {\n  flex:1 0 170px; min-width:0; position:relative; isolation:isolate; overflow:clip;\n  border:1px solid var(--dsw-alias-border-l1); border-radius:var(--cb-radius);\n  background:var(--dsw-alias-bg-base);\n}\n.cb-canvas-ground {\n  position:absolute; inset:0; cursor:grab; touch-action:none;\n  background-image:radial-gradient(circle,var(--dsw-alias-border-l2) 1px,transparent 1.1px);\n  background-size:18px 18px;\n}\n.cb-canvas-ground:active { cursor:grabbing; }\n.cb-canvas-world { position:absolute; inset:0; transform-origin:0 0; pointer-events:none; }\n.cb-canvas-slot { position:absolute; pointer-events:auto; }\n.cb-canvas-slot[data-held] { z-index:2; pointer-events:none; }\n.cb-canvas-slot:focus-within { z-index:1; }\n.cb-canvas-slot .cb-note { height:100%; overflow:hidden; }\n.cb-canvas-slot .cb-note-open { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; overflow:hidden; }\n.cb-canvas-slot .cb-note-body, .cb-canvas-slot .cb-blocks { min-height:0; overflow:hidden; }\n.cb-canvas-slot .cb-note-foot { margin-top:auto; flex-shrink:0; }\n.cb-canvas-tools, .cb-canvas-prompt {\n  position:absolute; padding:4px; display:flex; align-items:center; gap:4px;\n  color:var(--dsw-alias-label-primary); background:var(--dsw-alias-bg-layer-1);\n  border:1px solid var(--dsw-alias-border-l1); border-radius:10px;\n}\n.cb-canvas-tools { bottom:8px; inset-inline-end:8px; }\n.cb-canvas-tools .cb-btn { min-width:32px; padding:4px 8px; border:0; }\n.cb-canvas-tools span { min-width:36px; text-align:center; font-size:12px; font-variant-numeric:tabular-nums; }\n.cb-canvas-prompt { inset-block-start:8px; inset-inline-start:8px; max-width:calc(100% - 24px); }\n.cb-free-canvas[data-placing] .cb-canvas-ground { cursor:crosshair; }\n@media (pointer:coarse) { .cb-canvas-tools .cb-btn { min-width:44px; min-height:44px; } }\n";
 
   // src/client/idea-tree.css
-  var idea_tree_default = ".cb-idea-tree {\n  display: grid;\n  grid-template-columns: minmax(188px, .85fr) minmax(0, 1.65fr);\n  align-items: start;\n  gap: clamp(12px, 1.6cqi, 24px);\n  min-width: 0;\n}\n.cb-tree-map, .cb-tree-detail {\n  min-width: 0;\n  box-sizing: border-box;\n  border: 1px solid var(--dsw-alias-border-l1);\n  border-radius: 16px;\n  background: var(--dsw-alias-bg-layer-1);\n}\n.cb-tree-map { overflow: hidden; background: var(--dsw-alias-bg-base); }\n.cb-tree-heading {\n  margin: 0;\n  padding: 16px 18px 6px;\n  font-size: 14px;\n  font-weight: 600;\n}\n.cb-tree-rows { padding: 6px; max-height: 65vh; overflow: auto; }\n.cb-tree-row {\n  position: relative;\n  display: flex;\n  align-items: center;\n  min-height: 40px;\n  padding-inline-start: calc(4px + var(--cb-tree-indent) * clamp(6px, .85cqi, 13px));\n  border-radius: 12px;\n}\n.cb-tree-row:hover { background: var(--dsw-alias-bg-layer-2); }\n.cb-tree-row[data-selected] {\n  background: var(--cb-tonal);\n  color: var(--cb-on-tonal);\n}\n.cb-tree-row button, .cb-tree-path button {\n  color: inherit; font: inherit; background: transparent; border: 0; cursor: pointer;\n}\n.cb-tree-row button:focus-visible, .cb-tree-path button:focus-visible,\n.cb-tree-form :is(textarea, input):focus-visible {\n  outline: 2px solid var(--dsw-alias-border-selected); outline-offset: -1px;\n}\n.cb-tree-toggle, .cb-tree-leaf {\n  display: grid;\n  place-items: center;\n  width: 28px;\n  flex: 0 0 28px;\n  height: 32px;\n  box-sizing: border-box;\n}\n.cb-tree-toggle { padding: 0; border-radius: 50%; }\n.cb-tree-toggle:hover { background: var(--dsw-alias-bg-layer-2); }\n.cb-tree-chevron {\n  width: 7px; height: 7px;\n  border: solid currentColor;\n  border-width: 0 1.5px 1.5px 0;\n  transform: rotate(-45deg);\n}\n.cb-tree-chevron[data-expanded] { transform: rotate(45deg) translate(-1px, -1px); }\n.cb-tree-leaf::before {\n  content: '';\n  width: 6px; height: 9px;\n  border-inline-start: 1px solid var(--dsw-alias-border-l2);\n  border-bottom: 1px solid var(--dsw-alias-border-l2);\n  transform: translateY(-2px);\n}\n.cb-tree-select {\n  flex: 1; min-width: 0;\n  display: flex; align-items: center; gap: 7px;\n  text-align: start; padding: 7px 10px 7px 2px; min-height: 36px;\n  border-radius: 8px;\n}\n.cb-tree-row-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n.cb-tree-row[data-selected] .cb-tree-row-title { font-weight: 600; }\n.cb-tree-tag {\n  flex: none; padding: 1px 7px; color: var(--dsw-alias-label-secondary); font-size: 12px;\n  border-radius: 999px; border: 1px solid var(--dsw-alias-border-l1);\n}\n.cb-tree-session-icon {\n  position: relative; flex: none; width: 10px; height: 7px; border-radius: 3px;\n  border: 1px solid var(--dsw-alias-label-secondary); margin-inline-start: auto;\n}\n.cb-tree-session-icon::after {\n  content: ''; position: absolute; left: 2px; bottom: -3px; height: 3px;\n  border-inline-start: 1px solid var(--dsw-alias-label-secondary); transform: skew(-25deg);\n}\n.cb-tree-detail { padding: clamp(16px, 2.2cqi, 32px); }\n.cb-tree-path { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 16px; }\n.cb-tree-path, .cb-tree-meta { color: var(--dsw-alias-label-secondary); font-size: 12px; }\n.cb-tree-path button { padding: 4px; border-radius: 6px; text-align: start; }\n.cb-tree-path button:hover { background: var(--dsw-alias-bg-layer-2); }\n.cb-tree-path > * { max-width: 100%; overflow-wrap: anywhere; }\n.cb-tree-meta { display: flex; gap: 8px; align-items: center; }\n.cb-tree-node-title { margin: 4px 0 16px; line-height: 1.3; font-size: clamp(20px, 2.2cqi, 26px); font-weight: 550; overflow-wrap: anywhere; }\n.cb-tree-content { margin: 12px 0 20px; }\n.cb-tree-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }\n.cb-tree-actions .cb-link { margin: 0; }\n.cb-tree-form {\n  display: grid; gap: 12px; margin-top: 16px; padding: 14px;\n  border-radius: 12px; background: var(--dsw-alias-bg-base);\n}\n.cb-tree-form label { display: grid; gap: 4px; color: var(--dsw-alias-label-secondary); font-size: 12px; }\n.cb-tree-context { margin: 0; color: var(--dsw-alias-label-secondary); font-size: 12px; overflow-wrap: anywhere; }\n.cb-tree-form :is(input, textarea) {\n  box-sizing: border-box; width: 100%; padding: 10px 12px;\n  border: 1px solid var(--dsw-alias-border-l2); border-radius: 10px;\n  background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); font: inherit; font-size: 14px;\n}\n.cb-tree-form textarea { resize: vertical; min-height: 68px; }\n.cb-tree-detail .cb-drawer-error { margin: 10px 0 0; overflow-wrap: anywhere; }\n.cb-turn-history { margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--dsw-alias-border-l1); }\n.cb-turn-history header { display: flex; align-items: baseline; flex-wrap: wrap; gap: 10px; }\n.cb-turn-history h3 { margin: 0; font-size: 14px; font-weight: 600; }\n.cb-turn-history .cb-link { margin: 0; }\n.cb-turn-content { margin-top: 9px; }\n.cb-turn-meta { display: flex; flex-wrap: wrap; gap: 4px 9px; color: var(--dsw-alias-label-secondary); font-size: 12px; }\n.cb-turn-meta strong { color: var(--dsw-alias-label-primary); }\n.cb-turn-records h4 { margin: 12px 0 4px; font-size: 12px; color: var(--dsw-alias-label-secondary); }\n.cb-turn-text {\n  white-space: pre-wrap;\n  overflow-wrap: anywhere;\n  margin: 3px 0 7px;\n  padding-inline-start: 8px;\n  border-inline-start: 2px solid var(--dsw-alias-border-l2);\n}\n.cb-turn-empty { margin: 4px 0; font-size: 12px; color: var(--dsw-alias-label-secondary); }\n.cb-turn-error { margin: 5px 0; color: var(--dsw-alias-state-error-primary); overflow-wrap: anywhere; }\n.cb-turn-content > .cb-btn { margin-top: 5px; }\n@container cardbench (max-width: 650px) {\n  .cb-idea-tree { grid-template-columns: minmax(0, 1fr); align-content: start; gap: 8px; }\n  .cb-tree-rows { max-height: 34vh; }\n  .cb-tree-detail { padding: 16px; }\n  .cb-tree-path { margin-bottom: 9px; }\n}\n@media (pointer: coarse) {\n  .cb-tree-toggle, .cb-tree-leaf { width: 44px; flex-basis: 44px; height: 44px; }\n  .cb-tree-select, .cb-tree-path button { min-height: 44px; }\n}\n";
+  var idea_tree_default = ".cb-outline {\n  container: cardbench-outline / inline-size;\n  min-width: 0;\n}\n.cb-idea-tree {\n  display: grid;\n  grid-template-columns: minmax(188px, .85fr) minmax(0, 1.65fr);\n  align-items: start;\n  gap: clamp(12px, 1.6cqi, 24px);\n  min-width: 0;\n}\n.cb-tree-map, .cb-tree-detail {\n  min-width: 0;\n  box-sizing: border-box;\n  border: 1px solid var(--dsw-alias-border-l1);\n  border-radius: 16px;\n  background: var(--dsw-alias-bg-layer-1);\n}\n.cb-tree-map { overflow: hidden; background: var(--dsw-alias-bg-base); }\n.cb-tree-heading {\n  margin: 0;\n  padding: 16px 18px 6px;\n  font-size: 14px;\n  font-weight: 600;\n}\n.cb-tree-rows { padding: 6px; max-height: 65vh; overflow: auto; }\n.cb-tree-row {\n  position: relative;\n  display: flex;\n  align-items: center;\n  min-height: 40px;\n  padding-inline-start: calc(4px + var(--cb-tree-indent) * clamp(6px, .85cqi, 13px));\n  border-radius: 12px;\n}\n.cb-tree-row:hover { background: var(--dsw-alias-bg-layer-2); }\n.cb-tree-row[data-selected] {\n  background: var(--cb-tonal);\n  color: var(--cb-on-tonal);\n}\n.cb-tree-row button, .cb-tree-path button {\n  color: inherit; font: inherit; background: transparent; border: 0; cursor: pointer;\n}\n.cb-tree-row button:focus-visible, .cb-tree-path button:focus-visible,\n.cb-tree-form :is(textarea, input):focus-visible {\n  outline: 2px solid var(--dsw-alias-border-selected); outline-offset: -1px;\n}\n.cb-tree-toggle, .cb-tree-leaf {\n  display: grid;\n  place-items: center;\n  width: 28px;\n  flex: 0 0 28px;\n  height: 32px;\n  box-sizing: border-box;\n}\n.cb-tree-toggle { padding: 0; border-radius: 50%; }\n.cb-tree-toggle:hover { background: var(--dsw-alias-bg-layer-2); }\n.cb-tree-chevron {\n  width: 7px; height: 7px;\n  border: solid currentColor;\n  border-width: 0 1.5px 1.5px 0;\n  transform: rotate(-45deg);\n}\n.cb-tree-chevron[data-expanded] { transform: rotate(45deg) translate(-1px, -1px); }\n.cb-tree-leaf::before {\n  content: '';\n  width: 6px; height: 9px;\n  border-inline-start: 1px solid var(--dsw-alias-border-l2);\n  border-bottom: 1px solid var(--dsw-alias-border-l2);\n  transform: translateY(-2px);\n}\n.cb-tree-select {\n  flex: 1; min-width: 0;\n  display: flex; align-items: center; gap: 7px;\n  text-align: start; padding: 7px 10px 7px 2px; min-height: 36px;\n  border-radius: 8px;\n}\n.cb-tree-row-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n.cb-tree-row[data-selected] .cb-tree-row-title { font-weight: 600; }\n.cb-tree-tag {\n  flex: none; padding: 1px 7px; color: var(--dsw-alias-label-secondary); font-size: 12px;\n  border-radius: 999px; border: 1px solid var(--dsw-alias-border-l1);\n}\n.cb-tree-session-icon {\n  position: relative; flex: none; width: 10px; height: 7px; border-radius: 3px;\n  border: 1px solid var(--dsw-alias-label-secondary); margin-inline-start: auto;\n}\n.cb-tree-session-icon::after {\n  content: ''; position: absolute; left: 2px; bottom: -3px; height: 3px;\n  border-inline-start: 1px solid var(--dsw-alias-label-secondary); transform: skew(-25deg);\n}\n.cb-tree-detail { padding: clamp(16px, 2.2cqi, 32px); }\n.cb-tree-path { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 16px; }\n.cb-tree-path, .cb-tree-meta { color: var(--dsw-alias-label-secondary); font-size: 12px; }\n.cb-tree-path button { padding: 4px; border-radius: 6px; text-align: start; }\n.cb-tree-path button:hover { background: var(--dsw-alias-bg-layer-2); }\n.cb-tree-path > * { max-width: 100%; overflow-wrap: anywhere; }\n.cb-tree-meta { display: flex; gap: 8px; align-items: center; }\n.cb-tree-node-title { margin: 4px 0 16px; line-height: 1.3; font-size: clamp(20px, 2.2cqi, 26px); font-weight: 550; overflow-wrap: anywhere; }\n.cb-tree-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }\n.cb-tree-actions .cb-link { margin: 0; }\n.cb-tree-form {\n  display: grid; gap: 12px; margin-top: 16px; padding: 14px;\n  border-radius: 12px; background: var(--dsw-alias-bg-base);\n}\n.cb-tree-form label { display: grid; min-width: 0; gap: 4px; color: var(--dsw-alias-label-secondary); font-size: 12px; }\n.cb-tree-context { margin: 0; color: var(--dsw-alias-label-secondary); font-size: 12px; overflow-wrap: anywhere; }\n.cb-tree-form :is(input, textarea) {\n  box-sizing: border-box; min-width: 0; width: 100%; padding: 10px 12px;\n  border: 1px solid var(--dsw-alias-border-l2); border-radius: 10px;\n  background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); font: inherit; font-size: 14px;\n}\n.cb-tree-form textarea { resize: vertical; min-height: 68px; }\n.cb-tree-detail .cb-drawer-error { margin: 10px 0 0; overflow-wrap: anywhere; }\n.cb-turn-history { margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--dsw-alias-border-l1); }\n.cb-turn-history header { display: flex; align-items: baseline; flex-wrap: wrap; gap: 10px; }\n.cb-turn-history h3 { margin: 0; font-size: 14px; font-weight: 600; }\n.cb-turn-history .cb-link { margin: 0; }\n.cb-turn-content { margin-top: 9px; }\n.cb-turn-meta { display: flex; flex-wrap: wrap; gap: 4px 9px; color: var(--dsw-alias-label-secondary); font-size: 12px; }\n.cb-turn-meta strong { color: var(--dsw-alias-label-primary); }\n.cb-turn-records h4 { margin: 12px 0 4px; font-size: 12px; color: var(--dsw-alias-label-secondary); }\n.cb-turn-text {\n  white-space: pre-wrap;\n  overflow-wrap: anywhere;\n  margin: 3px 0 7px;\n  padding-inline-start: 8px;\n  border-inline-start: 2px solid var(--dsw-alias-border-l2);\n}\n.cb-turn-empty { margin: 4px 0; font-size: 12px; color: var(--dsw-alias-label-secondary); }\n.cb-turn-error { margin: 5px 0; color: var(--dsw-alias-state-error-primary); overflow-wrap: anywhere; }\n.cb-turn-content > .cb-btn { margin-top: 5px; }\n@container cardbench-outline (max-width: 650px) {\n  .cb-idea-tree { grid-template-columns: minmax(0, 1fr); align-content: start; gap: 8px; }\n  .cb-tree-rows { max-height: 34vh; }\n  .cb-tree-detail { padding: 16px; }\n  .cb-tree-path { margin-bottom: 9px; }\n}\n@media (pointer: coarse) {\n  .cb-tree-toggle, .cb-tree-leaf { width: 44px; flex-basis: 44px; height: 44px; }\n  .cb-tree-select, .cb-tree-path button { min-height: 44px; }\n}\n";
 
   // src/client/entry.js
   window.__ModuleLoader__.load({
@@ -7290,16 +7331,17 @@
             DragHandle,
             GroupPicker
           });
+          const IdeaTree = createIdeaTreeView({ React, tr, controller });
           const Drawer = createDetailView({
             React,
             controller,
             tr,
             format,
             CardBody,
-            notes
+            notes,
+            IdeaTree
           });
           const SplitResizer = createSplitResizer(React);
-          const IdeaTree = createIdeaTreeView({ React, tr, controller, CardBody });
           const stylesheet = [board_default, split_resizer_default, idea_tree_default, free_canvas_default, groups_default].join("\n");
           const { WhiteboardPage, SidebarIcon } = createBoardViews({
             React,
@@ -7308,7 +7350,6 @@
             format,
             notes,
             Drawer,
-            IdeaTree,
             useArrangement,
             stylesheet,
             SplitResizer

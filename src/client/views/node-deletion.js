@@ -95,7 +95,7 @@ export function createNodeDeletionView({ React, controller, tr }) {
         close()
         requestAnimationFrame(() => {
           if (!panel?.isConnected || !panel.ownerDocument.hasFocus()) return
-          const tree = panel.querySelector('.cb-tree-rows')
+          const tree = panel.querySelector('.cb-outline-panel:not([hidden]) .cb-tree-rows')
           const parent = target.parentId && tree?.querySelector('[data-node-id="' + CSS.escape(target.parentId) + '"]')
           if (parent) { parent.click(); parent.focus(); return }
           const next = tree?.querySelector('[aria-selected="true"]') || panel.querySelector('.cb-note-open, .cb-search, [role="tab"][aria-selected="true"]')
