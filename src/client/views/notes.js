@@ -60,13 +60,16 @@ export function createNoteViews({ React, controller, tr, format, CardBody, DragH
     )
   }
 
-  function RestoreNoteButton({ card, className, busy }) {
+  function RestoreNoteButton({ card, className, busy, onRestore }) {
     return h('button', {
       type: 'button',
       className,
       disabled: busy || !controller.mayWriteCard(card.id, 'restore'),
       title: card.pendingDiscussion ? tr('pendingDiscussion') : undefined,
-      onClick: () => void changeNoteStatus(card, 'restore'),
+      onClick: () => {
+        onRestore?.()
+        void changeNoteStatus(card, 'restore')
+      },
     }, tr(card.pendingAction === 'restore' ? 'retryRestore' : 'restore'))
   }
 

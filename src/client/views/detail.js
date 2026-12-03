@@ -20,23 +20,62 @@ export function createDetailView({ React, controller, tr, format, CardBody, note
   const Recovery = createDiscussionRecovery({ React, controller, tr })
   const ThreadRecovery = createThreadRecovery({ React, tr })
 
-  function ArchiveNoteButton({ card, busy, hasSessions }) {
+  function CardActions({ card, busy, hasSessions, showStatusAction }) {
+    const [expanded, setExpanded] = React.useState(false)
+    const container = React.useRef(null)
+    const trigger = React.useRef(null)
     const dialog = React.useRef(null)
-    const disabled = busy || !controller.mayWriteCard(card.id, 'archive')
+    const archive = card.pendingAction ? card.pendingAction === 'archive' : card.status === 'active'
+    const archiveDisabled = busy || !controller.mayWriteCard(card.id, 'archive')
     const title = tr('archiveNoteQuestion').replace('{title}', () => card.title)
     const descriptionId = 'cb-archive-description-' + card.id
+    React.useEffect(() => {
+      if (!expanded) return
+      const element = container.current
+      const doc = element.ownerDocument
+      const outside = event => { if (!element.contains(event.target)) setExpanded(false) }
+      doc.addEventListener('pointerdown', outside, true)
+      return () => doc.removeEventListener('pointerdown', outside, true)
+    }, [expanded])
+
+    function dismiss() {
+      setExpanded(false)
+      trigger.current.focus({ preventScroll: true })
+    }
     function confirmArchive() {
-      if (disabled || !dialog.current.open) return
+      if (archiveDisabled || !dialog.current.open) return
       dialog.current.close()
       void controller.changeNoteStatus(card, 'archive')
     }
+    const menuId = 'cb-card-actions-' + card.id
     return h(React.Fragment, null,
-      h('button', {
-        type: 'button', className: 'cb-btn cb-archive-trigger', disabled,
-        title: card.pendingDiscussion ? tr('pendingDiscussion') : undefined,
-        'aria-haspopup': 'dialog', onClick: () => dialog.current.showModal(),
-      }, h(Icon, { name: 'archive', size: 16 }), tr(card.pendingAction === 'archive' ? 'retryArchive' : 'archive')),
-      h('dialog', {
+      h('div', {
+        ref: container, className: 'cb-card-actions',
+        onBlur: event => { if (!event.currentTarget.contains(event.relatedTarget)) setExpanded(false) },
+        onKeyDown: event => {
+          if (expanded && event.key === 'Escape') {
+            event.preventDefault()
+            event.stopPropagation()
+            dismiss()
+          }
+        },
+      },
+      h('button', { ref: trigger, type: 'button', className: 'cb-btn cb-more-trigger',
+        'aria-expanded': expanded, 'aria-controls': expanded ? menuId : undefined, onClick: () => setExpanded(!expanded) },
+      tr('more'), h(Icon, { name: 'chevronDown', size: 14 })),
+      expanded && h('div', { id: menuId, className: 'cb-card-action-list' },
+        showStatusAction && (archive
+          ? h('button', { type: 'button', className: 'cb-btn cb-archive-trigger', disabled: archiveDisabled,
+            title: card.pendingDiscussion ? tr('pendingDiscussion') : undefined,
+            'aria-haspopup': 'dialog', onClick: () => { dismiss(); dialog.current.showModal() } },
+          tr(card.pendingAction === 'archive' ? 'retryArchive' : 'archive'))
+          : h(RestoreNoteButton, { card, busy, className: 'cb-btn', onRestore: dismiss })),
+        h('button', { type: 'button', className: 'cb-btn cb-delete-trigger', disabled: !controller.mayWriteCard(card.id, 'deleteNode'),
+          'aria-haspopup': 'dialog', onClick: () => {
+            dismiss()
+            set({ deleteTarget: { cardId: card.id, nodeId: card.id, title: card.title } })
+          } }, tr('permanentDelete')))),
+      showStatusAction && archive && h('dialog', {
         ref: dialog, className: 'cb-archive-dialog', role: 'alertdialog',
         'aria-label': title, 'aria-describedby': descriptionId,
         // The native modal owns Escape and Tab while the board remains open underneath.
@@ -46,7 +85,7 @@ export function createDetailView({ React, controller, tr, format, CardBody, note
       h('p', { id: descriptionId }, tr(hasSessions ? 'archiveNoteSessionsHint' : 'archiveNoteHint')),
       h('div', { className: 'cb-confirm-actions' },
         h('button', { type: 'button', className: 'cb-btn', onClick: () => dialog.current.close() }, tr('cancel')),
-        h('button', { type: 'button', className: 'cb-btn cb-btn-primary', disabled, onClick: confirmArchive }, tr('confirmArchiveNote')))))
+        h('button', { type: 'button', className: 'cb-btn cb-btn-primary', disabled: archiveDisabled, onClick: confirmArchive }, tr('confirmArchiveNote')))))
   }
 
   function DetailTitle({ card, edit, readOnly, busy }) {
@@ -134,8 +173,9 @@ export function createDetailView({ React, controller, tr, format, CardBody, note
     }, [])
 
     return h('div', null,
-      h('label', { className: 'cb-body-field' }, tr('cardBody'), h('textarea', {
+      h('textarea', {
         ref,
+        'aria-label': tr('description'),
         className: 'cb-edit-textarea',
         rows: 8,
         value: s.drawerEdit.value,
@@ -151,7 +191,7 @@ export function createDetailView({ React, controller, tr, format, CardBody, note
             void saveDrawerEdit()
           }
         },
-      })),
+      }),
       h('div', { className: 'cb-chips' },
         h(GroupPicker, { mode:'edit', value:s.drawerEdit.kind, onChange:kind => changeDrawerEdit({ kind }) }),
         h('div', { className: 'cb-actions-edit' },
@@ -165,6 +205,30 @@ export function createDetailView({ React, controller, tr, format, CardBody, note
         ),
       ),
     )
+  }
+
+  function Description({ card, editing, editable, busy }) {
+    const pencil = React.useRef(null)
+    const wasEditing = React.useRef(false)
+    React.useLayoutEffect(() => {
+      const button = pencil.current
+      if (wasEditing.current && !editing && button?.disabled) return
+      if (wasEditing.current && !editing && button && button.ownerDocument.activeElement === button.ownerDocument.body) {
+        button.focus({ preventScroll: true })
+      }
+      wasEditing.current = editing
+    }, [editing, busy])
+    const heading = 'cb-description-' + card.id
+    return h('section', { className: 'cb-description', 'aria-labelledby': heading },
+      h('div', { className: 'cb-description-head' },
+        h('h3', { id: heading, className: 'cb-section-title' }, tr('description')),
+        editable && !editing && h('button', {
+          ref: pencil, type: 'button', className: 'cb-icon-btn cb-description-edit', disabled: busy,
+          'aria-label': tr('editDescription'), title: tr('editDescription'), onClick: () => beginDrawerEdit(card, 'body'),
+        }, h(Icon, { name: 'pencil', size: 16 }))),
+      editing ? h(DrawerEditor)
+        : card.body || card.blocks?.length ? h(CardBody, { body: card.body, blocks: card.blocks })
+          : h('p', { className: 'cb-description-empty' }, tr('emptyDescription')))
   }
 
   function ThreadRow({ thread, archived, readOnly, allowOpen }) {
@@ -266,7 +330,7 @@ export function createDetailView({ React, controller, tr, format, CardBody, note
       sessionArchived && restoreError && h('p', { className: 'cb-drawer-error', role: 'alert' }, restoreError))
   }
 
-  function Drawer({ card, inline = false }) {
+  function Drawer({ card, inline = false, onOpenNetwork }) {
     const s = useStore()
     const sheet = React.useRef(null)
     const closeButton = React.useRef(null)
@@ -309,7 +373,6 @@ export function createDetailView({ React, controller, tr, format, CardBody, note
     const readOnly = card.status !== 'active' || Boolean(card.pendingAction)
     const busyEdit = !controller.mayWriteCard(card.id, 'update')
     const edit = s.drawerEdit?.card.id === card.id && !readOnly ? s.drawerEdit : null
-    const noteAction = card.pendingAction || (card.status === 'active' ? 'archive' : 'restore')
     const threads = getNodesFor(card.id).filter(thread => thread.sessionId || pendingThreadAction(thread))
     const activeThreads = threads.filter(thread => !thread.archivedAt || pendingThreadAction(thread))
     const archivedThreads = threads.filter(thread => thread.archivedAt && !pendingThreadAction(thread))
@@ -347,19 +410,11 @@ export function createDetailView({ React, controller, tr, format, CardBody, note
             onClick: closeDrawer,
           }, '✕')),
         h('div', { className: 'cb-drawer-body' },
-          edit?.field === 'body'
-            ? h(DrawerEditor)
-            : h('div', { className: 'cb-detail-note' },
-              (card.body || Boolean(card.blocks?.length)) && h(CardBody, { body: card.body, blocks: card.blocks }),
-              h('div', { className: 'cb-drawer-actions cb-note-tools' },
-                h('button', { type: 'button', className: 'cb-btn', onClick: () => controller.openIdeaTree(card.id) }, tr('treeOpen')),
-                !readOnly && h('button', { type: 'button', className: 'cb-btn', disabled: busyEdit, onClick: () => beginDrawerEdit(card, 'body') }, tr('edit')),
-                !retryInStatus && (noteAction === 'archive'
-                  ? h(ArchiveNoteButton, { key: card.id, card, busy, hasSessions: threads.some(thread => thread.sessionId) })
-                  : h(RestoreNoteButton, { card, className: 'cb-btn', busy })),
-                h('button', { type: 'button', className: 'cb-btn cb-delete-trigger', disabled: !controller.mayWriteCard(card.id, 'deleteNode'),
-                  'aria-haspopup': 'dialog', onClick: () => set({ deleteTarget: { cardId: card.id, nodeId: card.id, title: card.title } }) },
-                tr('permanentDelete')))),
+          edit?.field !== 'body' && h('div', { className: 'cb-note-tools' },
+            h('button', { type: 'button', className: 'cb-btn', onClick: () => controller.openIdeaTree(card.id) }, tr('treeOpen')),
+            card.status === 'active' && h('button', { type: 'button', className: 'cb-btn', onClick: () => onOpenNetwork(card.id) }, tr('openNetwork')),
+            h(CardActions, { key: card.id, card, busy, showStatusAction: !retryInStatus, hasSessions: threads.some(thread => thread.sessionId) })),
+          h(Description, { key: card.id, card, editing: edit?.field === 'body', editable: !readOnly, busy: busyEdit }),
           h(NoteStatusError, { card, error: s.noteErrors[card.id] }),
           h(CardOperationStatus, { card }),
           card.pendingDiscussion && h(Recovery, { key: card.pendingDiscussion.operationId, card }),

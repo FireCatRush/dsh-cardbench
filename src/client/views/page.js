@@ -5,6 +5,8 @@ import { createFreeCanvas } from './free-canvas.js'
 import { createNetworkView } from './network.js'
 import { createNodeDeletionView } from './node-deletion.js'
 
+const outlineView = { mode: 'outline' }
+
 export function createBoardViews({ React, controller, tr, format, notes, Drawer, IdeaTree, useArrangement, stylesheet, SplitResizer }) {
   const h = React.createElement
   const Icon = createBoardIcon(React)
@@ -81,10 +83,9 @@ export function createBoardViews({ React, controller, tr, format, notes, Drawer,
     const s = useStore(selectBoard)
     const panelRef = React.useRef(null)
     const searchRef = React.useRef(null)
-    const [nodeMode, setNodeMode] = React.useState('outline')
-    const [outlineTarget, setOutlineTarget] = React.useState(null)
+    const [nodeView, setNodeView] = React.useState(outlineView)
     React.useEffect(() => {
-      if (s.section === 'board') setNodeMode('outline')
+      if (s.section === 'board') setNodeView(outlineView)
     }, [s.section])
     const [, setMinute] = React.useState(() => Math.floor(Date.now() / 60000))
 
@@ -129,7 +130,7 @@ export function createBoardViews({ React, controller, tr, format, notes, Drawer,
 
     const inArchive = s.boardStatus === 'archived'
     const tree = s.section === 'tree'
-    const graph = tree && !inArchive && nodeMode === 'network'
+    const graph = tree && !inArchive && nodeView.mode === 'network'
     const archiveLabel = inArchive ? tr(tree ? 'backToActiveCards' : 'backToBoard') : tr('archiveBox')
     const split = !tree && s.view === 'split'
     const canvas = !tree && s.view === 'canvas'
@@ -163,6 +164,11 @@ export function createBoardViews({ React, controller, tr, format, notes, Drawer,
       else openCard(selectedId)
     }, [split, selectedId, s.openCardId])
 
+    function openNetwork(cardId) {
+      setNodeView({ mode: 'network', focusCardId: cardId })
+      controller.openIdeaTree(cardId)
+    }
+
     function renderNote(card) {
       const groupId = cardGroupId(card, s.groups)
       return h(NoteCard, {
@@ -182,17 +188,16 @@ export function createBoardViews({ React, controller, tr, format, notes, Drawer,
     } else if ((s.phase === 'loading' || s.phase === 'idle') && s.cards.length === 0) {
       body = h('div', { className: 'cb-empty' }, tr('loading'))
     } else if (graph && networkRoot) {
-      body = h(Network, { initialCardId: networkRoot.id, onOpen(node, addChild) {
+      body = h(Network, { initialCardId: networkRoot.id, focusRoot: nodeView.focusCardId === networkRoot.id, onOpen(node, addChild) {
         const status = findCard(node.cardId)?.status
         if (status && status !== s.boardStatus) controller.changeBoardStatus(status)
-        setOutlineTarget({ ...node, addChild })
+        setNodeView({ mode: 'outline', target: { ...node, addChild } })
         controller.openIdeaTree(node.cardId)
-        setNodeMode('outline')
       } })
     } else if (tree) {
       body = root
         ? h(IdeaTree, { key: root.id, card: root, threads: controller.getNodesFor(root.id),
-          initialTarget: outlineTarget?.cardId === root.id ? outlineTarget : null, onTargetRead: () => setOutlineTarget(null) })
+          initialTarget: nodeView.target?.cardId === root.id ? nodeView.target : null, onTargetRead: () => setNodeView(outlineView) })
         : h(EmptyState, { icon: inArchive ? 'archive' : 'tree', message: tr(inArchive ? 'archiveEmpty' : 'treeEmpty') })
     } else if (visible.length === 0 && query) {
       body = h(EmptyState, {
@@ -213,7 +218,7 @@ export function createBoardViews({ React, controller, tr, format, notes, Drawer,
       body = h(FreeCanvas, {key: s.boardStatus, cards: s.cards, visible, renderNote, scope: s.boardStatus})
     } else if (split) {
       body = h('div', { className: 'cb-split' },
-        h(Drawer, { key: selected.id, card: selected, inline: true }),
+        h(Drawer, { key: selected.id, card: selected, inline: true, onOpenNetwork: openNetwork }),
         h(SplitResizer, { label: tr('resizePanes'), controls: 'cb-main-detail' }),
         h('nav', { className: 'cb-rail', 'aria-label': tr('cards'), ...arrangement.listProps },
           visible.map(renderNote)))
@@ -250,7 +255,7 @@ export function createBoardViews({ React, controller, tr, format, notes, Drawer,
             query || s.groupFilter !== ALL_GROUPS ? tr('matchedCount').replace('{n}', String(matches.length)).replace('{total}', String(listed.length)) : listed.length)),
         tree && !inArchive && networkRoot && h('div', { className: 'cb-views', role: 'group', 'aria-label': tr('ideaTreeTab') },
           ['outline', 'network'].map(mode => h('button', { key: mode, type: 'button', className: 'cb-view-btn',
-            'aria-pressed': mode === nodeMode, onClick: () => setNodeMode(mode) }, tr(mode === 'outline' ? 'treeOutline' : 'treeNetwork')))),
+            'aria-pressed': mode === nodeView.mode, onClick: () => setNodeView({ mode }) }, tr(mode === 'outline' ? 'treeOutline' : 'treeNetwork')))),
         tree && !graph && root && h('label', { className: 'cb-root-picker' },
           tr('treeCardPicker'),
           h('select', { value: root.id, onChange: (event) => controller.openIdeaTree(event.target.value) },
@@ -301,7 +306,7 @@ export function createBoardViews({ React, controller, tr, format, notes, Drawer,
         h(Toast),
         !inArchive && !tree && h(Composer),
       ),
-      !tree && !split && s.openCardId !== null ? h(Drawer, { card: findCard(s.openCardId) }) : null,
+      !tree && !split && s.openCardId !== null ? h(Drawer, { card: findCard(s.openCardId), onOpenNetwork: openNetwork }) : null,
     )
   }
 

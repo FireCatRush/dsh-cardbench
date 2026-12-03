@@ -2059,13 +2059,16 @@
         )
       );
     }
-    function RestoreNoteButton({ card, className, busy }) {
+    function RestoreNoteButton({ card, className, busy, onRestore }) {
       return h("button", {
         type: "button",
         className,
         disabled: busy || !controller.mayWriteCard(card.id, "restore"),
         title: card.pendingDiscussion ? tr("pendingDiscussion") : void 0,
-        onClick: () => void changeNoteStatus(card, "restore")
+        onClick: () => {
+          onRestore?.();
+          void changeNoteStatus(card, "restore");
+        }
       }, tr(card.pendingAction === "restore" ? "retryRestore" : "restore"));
     }
     function NoteStatusError({ card, error }) {
@@ -2200,6 +2203,7 @@
     refresh: "M20 9a8 8 0 1 0 .2 5 M20 4.5V9h-4.5",
     search: "M15.5 15.5 21 21 M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 0 1 15 0z",
     pencil: "m4 16-1 5 5-1L20 8l-4-4z M13.5 6.5l4 4",
+    chevronDown: "m6 9 6 6 6-6",
     grid: "M4 4h6.5v6.5H4z M13.5 4H20v6.5h-6.5z M4 13.5h6.5V20H4z M13.5 13.5H20V20h-6.5z",
     split: "M3 4.5h18v15H3z M14.5 4.5v15 M14.5 12H21",
     canvas: "M3 4h9v7H3z M14 8h7v7h-7z M6 15h6v5H6z",
@@ -2251,28 +2255,98 @@
     const Icon = createBoardIcon(React);
     const Recovery = createDiscussionRecovery({ React, controller, tr });
     const ThreadRecovery = createThreadRecovery({ React, tr });
-    function ArchiveNoteButton({ card, busy, hasSessions }) {
+    function CardActions({ card, busy, hasSessions, showStatusAction }) {
+      const [expanded, setExpanded] = React.useState(false);
+      const container = React.useRef(null);
+      const trigger = React.useRef(null);
       const dialog = React.useRef(null);
-      const disabled = busy || !controller.mayWriteCard(card.id, "archive");
+      const archive = card.pendingAction ? card.pendingAction === "archive" : card.status === "active";
+      const archiveDisabled = busy || !controller.mayWriteCard(card.id, "archive");
       const title = tr("archiveNoteQuestion").replace("{title}", () => card.title);
       const descriptionId = "cb-archive-description-" + card.id;
+      React.useEffect(() => {
+        if (!expanded) return;
+        const element = container.current;
+        const doc = element.ownerDocument;
+        const outside = (event) => {
+          if (!element.contains(event.target)) setExpanded(false);
+        };
+        doc.addEventListener("pointerdown", outside, true);
+        return () => doc.removeEventListener("pointerdown", outside, true);
+      }, [expanded]);
+      function dismiss() {
+        setExpanded(false);
+        trigger.current.focus({ preventScroll: true });
+      }
       function confirmArchive() {
-        if (disabled || !dialog.current.open) return;
+        if (archiveDisabled || !dialog.current.open) return;
         dialog.current.close();
         void controller.changeNoteStatus(card, "archive");
       }
+      const menuId = "cb-card-actions-" + card.id;
       return h(
         React.Fragment,
         null,
-        h("button", {
-          type: "button",
-          className: "cb-btn cb-archive-trigger",
-          disabled,
-          title: card.pendingDiscussion ? tr("pendingDiscussion") : void 0,
-          "aria-haspopup": "dialog",
-          onClick: () => dialog.current.showModal()
-        }, h(Icon, { name: "archive", size: 16 }), tr(card.pendingAction === "archive" ? "retryArchive" : "archive")),
         h(
+          "div",
+          {
+            ref: container,
+            className: "cb-card-actions",
+            onBlur: (event) => {
+              if (!event.currentTarget.contains(event.relatedTarget)) setExpanded(false);
+            },
+            onKeyDown: (event) => {
+              if (expanded && event.key === "Escape") {
+                event.preventDefault();
+                event.stopPropagation();
+                dismiss();
+              }
+            }
+          },
+          h(
+            "button",
+            {
+              ref: trigger,
+              type: "button",
+              className: "cb-btn cb-more-trigger",
+              "aria-expanded": expanded,
+              "aria-controls": expanded ? menuId : void 0,
+              onClick: () => setExpanded(!expanded)
+            },
+            tr("more"),
+            h(Icon, { name: "chevronDown", size: 14 })
+          ),
+          expanded && h(
+            "div",
+            { id: menuId, className: "cb-card-action-list" },
+            showStatusAction && (archive ? h(
+              "button",
+              {
+                type: "button",
+                className: "cb-btn cb-archive-trigger",
+                disabled: archiveDisabled,
+                title: card.pendingDiscussion ? tr("pendingDiscussion") : void 0,
+                "aria-haspopup": "dialog",
+                onClick: () => {
+                  dismiss();
+                  dialog.current.showModal();
+                }
+              },
+              tr(card.pendingAction === "archive" ? "retryArchive" : "archive")
+            ) : h(RestoreNoteButton, { card, busy, className: "cb-btn", onRestore: dismiss })),
+            h("button", {
+              type: "button",
+              className: "cb-btn cb-delete-trigger",
+              disabled: !controller.mayWriteCard(card.id, "deleteNode"),
+              "aria-haspopup": "dialog",
+              onClick: () => {
+                dismiss();
+                set({ deleteTarget: { cardId: card.id, nodeId: card.id, title: card.title } });
+              }
+            }, tr("permanentDelete"))
+          )
+        ),
+        showStatusAction && archive && h(
           "dialog",
           {
             ref: dialog,
@@ -2289,7 +2363,7 @@
             "div",
             { className: "cb-confirm-actions" },
             h("button", { type: "button", className: "cb-btn", onClick: () => dialog.current.close() }, tr("cancel")),
-            h("button", { type: "button", className: "cb-btn cb-btn-primary", disabled, onClick: confirmArchive }, tr("confirmArchiveNote"))
+            h("button", { type: "button", className: "cb-btn cb-btn-primary", disabled: archiveDisabled, onClick: confirmArchive }, tr("confirmArchiveNote"))
           )
         )
       );
@@ -2389,8 +2463,9 @@
       return h(
         "div",
         null,
-        h("label", { className: "cb-body-field" }, tr("cardBody"), h("textarea", {
+        h("textarea", {
           ref,
+          "aria-label": tr("description"),
           className: "cb-edit-textarea",
           rows: 8,
           value: s.drawerEdit.value,
@@ -2406,7 +2481,7 @@
               void saveDrawerEdit();
             }
           }
-        })),
+        }),
         h(
           "div",
           { className: "cb-chips" },
@@ -2423,6 +2498,38 @@
             }, tr("save"))
           )
         )
+      );
+    }
+    function Description({ card, editing, editable, busy }) {
+      const pencil = React.useRef(null);
+      const wasEditing = React.useRef(false);
+      React.useLayoutEffect(() => {
+        const button = pencil.current;
+        if (wasEditing.current && !editing && button?.disabled) return;
+        if (wasEditing.current && !editing && button && button.ownerDocument.activeElement === button.ownerDocument.body) {
+          button.focus({ preventScroll: true });
+        }
+        wasEditing.current = editing;
+      }, [editing, busy]);
+      const heading = "cb-description-" + card.id;
+      return h(
+        "section",
+        { className: "cb-description", "aria-labelledby": heading },
+        h(
+          "div",
+          { className: "cb-description-head" },
+          h("h3", { id: heading, className: "cb-section-title" }, tr("description")),
+          editable && !editing && h("button", {
+            ref: pencil,
+            type: "button",
+            className: "cb-icon-btn cb-description-edit",
+            disabled: busy,
+            "aria-label": tr("editDescription"),
+            title: tr("editDescription"),
+            onClick: () => beginDrawerEdit(card, "body")
+          }, h(Icon, { name: "pencil", size: 16 }))
+        ),
+        editing ? h(DrawerEditor) : card.body || card.blocks?.length ? h(CardBody, { body: card.body, blocks: card.blocks }) : h("p", { className: "cb-description-empty" }, tr("emptyDescription"))
       );
     }
     function ThreadRow({ thread, archived, readOnly, allowOpen }) {
@@ -2553,7 +2660,7 @@
         sessionArchived && restoreError && h("p", { className: "cb-drawer-error", role: "alert" }, restoreError)
       );
     }
-    function Drawer({ card, inline = false }) {
+    function Drawer({ card, inline = false, onOpenNetwork }) {
       const s = useStore();
       const sheet = React.useRef(null);
       const closeButton = React.useRef(null);
@@ -2593,7 +2700,6 @@
       const readOnly = card.status !== "active" || Boolean(card.pendingAction);
       const busyEdit = !controller.mayWriteCard(card.id, "update");
       const edit = s.drawerEdit?.card.id === card.id && !readOnly ? s.drawerEdit : null;
-      const noteAction = card.pendingAction || (card.status === "active" ? "archive" : "restore");
       const threads = getNodesFor(card.id).filter((thread) => thread.sessionId || pendingThreadAction(thread));
       const activeThreads = threads.filter((thread) => !thread.archivedAt || pendingThreadAction(thread));
       const archivedThreads = threads.filter((thread) => thread.archivedAt && !pendingThreadAction(thread));
@@ -2642,29 +2748,14 @@
           h(
             "div",
             { className: "cb-drawer-body" },
-            edit?.field === "body" ? h(DrawerEditor) : h(
+            edit?.field !== "body" && h(
               "div",
-              { className: "cb-detail-note" },
-              (card.body || Boolean(card.blocks?.length)) && h(CardBody, { body: card.body, blocks: card.blocks }),
-              h(
-                "div",
-                { className: "cb-drawer-actions cb-note-tools" },
-                h("button", { type: "button", className: "cb-btn", onClick: () => controller.openIdeaTree(card.id) }, tr("treeOpen")),
-                !readOnly && h("button", { type: "button", className: "cb-btn", disabled: busyEdit, onClick: () => beginDrawerEdit(card, "body") }, tr("edit")),
-                !retryInStatus && (noteAction === "archive" ? h(ArchiveNoteButton, { key: card.id, card, busy, hasSessions: threads.some((thread) => thread.sessionId) }) : h(RestoreNoteButton, { card, className: "cb-btn", busy })),
-                h(
-                  "button",
-                  {
-                    type: "button",
-                    className: "cb-btn cb-delete-trigger",
-                    disabled: !controller.mayWriteCard(card.id, "deleteNode"),
-                    "aria-haspopup": "dialog",
-                    onClick: () => set({ deleteTarget: { cardId: card.id, nodeId: card.id, title: card.title } })
-                  },
-                  tr("permanentDelete")
-                )
-              )
+              { className: "cb-note-tools" },
+              h("button", { type: "button", className: "cb-btn", onClick: () => controller.openIdeaTree(card.id) }, tr("treeOpen")),
+              card.status === "active" && h("button", { type: "button", className: "cb-btn", onClick: () => onOpenNetwork(card.id) }, tr("openNetwork")),
+              h(CardActions, { key: card.id, card, busy, showStatusAction: !retryInStatus, hasSessions: threads.some((thread) => thread.sessionId) })
             ),
+            h(Description, { key: card.id, card, editing: edit?.field === "body", editable: !readOnly, busy: busyEdit }),
             h(NoteStatusError, { card, error: s.noteErrors[card.id] }),
             h(CardOperationStatus, { card }),
             card.pendingDiscussion && h(Recovery, { key: card.pendingDiscussion.operationId, card }),
@@ -3957,7 +4048,7 @@
     const action = (text, fn, props) => h("button", { type: "button", className: "cb-btn", onClick: fn, ...props }, text);
     const describe = (a, b, label) => tr(label).replace(/\{(from|to)\}/g, (_, role) => nodePath2(role === "from" ? a : b));
     const direction = (a, b, directed = true) => describe(a, b, directed ? "netDirection" : "netUndirectedPair");
-    return function Network({ initialCardId, onOpen }) {
+    return function Network({ initialCardId, focusRoot, onOpen }) {
       const cards = controller.useStore((s) => s.cards);
       const threads = controller.useStore((s) => s.threads);
       const edges = controller.useStore((s) => s.edges);
@@ -3986,7 +4077,7 @@
       const world = useRef(null), zoomLabel = useRef(null), camera = useRef({ x: 0, y: 0, scale: 1 });
       const movingGrip = useRef(null);
       const linksButton = useRef(null), undoButton = useRef(null), lastKeyboardAction = useRef(null);
-      const live = useRef(false), focusAfter = useRef(null);
+      const live = useRef(false), focusAfter = useRef(focusRoot ? { key: picked, block: "center" } : null);
       const graph = useMemo(() => buildNetwork(cards, threads, edges, folded), [cards, threads, edges, folded]);
       const layout2 = useMemo(() => layoutNetwork(graph.boxes, width, positions), [graph.boxes, width, positions]);
       const scene = useMemo(() => {
@@ -4029,14 +4120,14 @@
         };
       }, []);
       useLayoutEffect(() => {
-        const key = focusAfter.current;
-        if (!key) return;
+        const request = focusAfter.current;
+        if (!request || !width || width !== map.current.clientWidth) return;
         focusAfter.current = null;
-        const target = map.current?.querySelector('[data-select="' + CSS.escape(key) + '"]');
+        const target = map.current.querySelector('[data-select="' + CSS.escape(request.key) + '"]');
         if (target) reveal(target);
         target?.focus({ preventScroll: true });
-        target?.scrollIntoView({ block: "nearest", inline: "nearest" });
-      }, [picked, folded]);
+        target?.scrollIntoView({ block: request.block, inline: "nearest" });
+      }, [picked, folded, width]);
       useLayoutEffect(() => {
         const control = movingGrip.current;
         movingGrip.current = null;
@@ -4165,7 +4256,7 @@
         cancel();
         const next = new Set(folded);
         for (let parent = row.parent; parent; parent = parent.parent) next.delete(parent.key);
-        focusAfter.current = row.key;
+        focusAfter.current = { key: row.key, block: "nearest" };
         setPicked(row.key);
         setSelectedEdge(null);
         setFolded(next);
@@ -4755,6 +4846,7 @@
   }
 
   // src/client/views/page.js
+  var outlineView = { mode: "outline" };
   function createBoardViews({ React, controller, tr, format, notes, Drawer, IdeaTree, useArrangement, stylesheet, SplitResizer }) {
     const h = React.createElement;
     const Icon = createBoardIcon(React);
@@ -4862,10 +4954,9 @@
       const s = useStore(selectBoard);
       const panelRef = React.useRef(null);
       const searchRef = React.useRef(null);
-      const [nodeMode, setNodeMode] = React.useState("outline");
-      const [outlineTarget, setOutlineTarget] = React.useState(null);
+      const [nodeView, setNodeView] = React.useState(outlineView);
       React.useEffect(() => {
-        if (s.section === "board") setNodeMode("outline");
+        if (s.section === "board") setNodeView(outlineView);
       }, [s.section]);
       const [, setMinute] = React.useState(() => Math.floor(Date.now() / 6e4));
       React.useEffect(() => {
@@ -4907,7 +4998,7 @@
       }
       const inArchive = s.boardStatus === "archived";
       const tree = s.section === "tree";
-      const graph = tree && !inArchive && nodeMode === "network";
+      const graph = tree && !inArchive && nodeView.mode === "network";
       const archiveLabel = inArchive ? tr(tree ? "backToActiveCards" : "backToBoard") : tr("archiveBox");
       const split = !tree && s.view === "split";
       const canvas = !tree && s.view === "canvas";
@@ -4941,6 +5032,10 @@
         if (selectedId === null) closeDrawer();
         else openCard(selectedId);
       }, [split, selectedId, s.openCardId]);
+      function openNetwork(cardId) {
+        setNodeView({ mode: "network", focusCardId: cardId });
+        controller.openIdeaTree(cardId);
+      }
       function renderNote(card) {
         const groupId = cardGroupId(card, s.groups);
         return h(NoteCard, {
@@ -4966,20 +5061,19 @@
       } else if ((s.phase === "loading" || s.phase === "idle") && s.cards.length === 0) {
         body = h("div", { className: "cb-empty" }, tr("loading"));
       } else if (graph && networkRoot) {
-        body = h(Network, { initialCardId: networkRoot.id, onOpen(node, addChild) {
+        body = h(Network, { initialCardId: networkRoot.id, focusRoot: nodeView.focusCardId === networkRoot.id, onOpen(node, addChild) {
           const status = findCard(node.cardId)?.status;
           if (status && status !== s.boardStatus) controller.changeBoardStatus(status);
-          setOutlineTarget({ ...node, addChild });
+          setNodeView({ mode: "outline", target: { ...node, addChild } });
           controller.openIdeaTree(node.cardId);
-          setNodeMode("outline");
         } });
       } else if (tree) {
         body = root ? h(IdeaTree, {
           key: root.id,
           card: root,
           threads: controller.getNodesFor(root.id),
-          initialTarget: outlineTarget?.cardId === root.id ? outlineTarget : null,
-          onTargetRead: () => setOutlineTarget(null)
+          initialTarget: nodeView.target?.cardId === root.id ? nodeView.target : null,
+          onTargetRead: () => setNodeView(outlineView)
         }) : h(EmptyState, { icon: inArchive ? "archive" : "tree", message: tr(inArchive ? "archiveEmpty" : "treeEmpty") });
       } else if (visible.length === 0 && query) {
         body = h(EmptyState, {
@@ -5006,7 +5100,7 @@
         body = h(
           "div",
           { className: "cb-split" },
-          h(Drawer, { key: selected.id, card: selected, inline: true }),
+          h(Drawer, { key: selected.id, card: selected, inline: true, onOpenNetwork: openNetwork }),
           h(SplitResizer, { label: tr("resizePanes"), controls: "cb-main-detail" }),
           h(
             "nav",
@@ -5082,8 +5176,8 @@
               key: mode,
               type: "button",
               className: "cb-view-btn",
-              "aria-pressed": mode === nodeMode,
-              onClick: () => setNodeMode(mode)
+              "aria-pressed": mode === nodeView.mode,
+              onClick: () => setNodeView({ mode })
             }, tr(mode === "outline" ? "treeOutline" : "treeNetwork")))
           ),
           tree && !graph && root && h(
@@ -5156,7 +5250,7 @@
           h(Toast),
           !inArchive && !tree && h(Composer)
         ),
-        !tree && !split && s.openCardId !== null ? h(Drawer, { card: findCard(s.openCardId) }) : null
+        !tree && !split && s.openCardId !== null ? h(Drawer, { card: findCard(s.openCardId), onOpenNetwork: openNetwork }) : null
       );
     }
     function SidebarIcon({ size = 16, active }) {
@@ -5938,6 +6032,7 @@
       treeCardPicker: "根卡片",
       backToActiveCards: "返回活动卡片",
       treeOpen: "查看节点树",
+      openNetwork: "查看关系图",
       treeEmpty: "这里还没有根卡片",
       treeView: "节点树",
       treeNodes: "节点",
@@ -6065,10 +6160,12 @@
       noMatch: "没有匹配的便签",
       loading: "正在读取白板…",
       retry: "重试",
-      edit: "编辑",
+      editDescription: "编辑描述",
       editTitle: "编辑标题",
       cardTitle: "标题",
-      cardBody: "正文",
+      description: "描述",
+      emptyDescription: "暂无描述",
+      more: "更多",
       save: "保存",
       cancel: "取消",
       undo: "撤销",
@@ -6224,6 +6321,7 @@
       tabViews: "Workbench views",
       treeCardPicker: "Root note",
       treeOpen: "View node tree",
+      openNetwork: "View network",
       treeEmpty: "No root notes yet",
       treeView: "Node tree",
       treeNodes: "Nodes",
@@ -6351,10 +6449,12 @@
       noMatch: "No notes match",
       loading: "Loading the board…",
       retry: "Retry",
-      edit: "Edit",
+      editDescription: "Edit description",
       editTitle: "Edit title",
       cardTitle: "Title",
-      cardBody: "Body",
+      description: "Description",
+      emptyDescription: "No description yet",
+      more: "More",
       save: "Save",
       cancel: "Cancel",
       undo: "Undo",
@@ -6709,7 +6809,6 @@
   cursor: pointer;
 }
 .cb-icon-btn:hover { background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-primary); }
-.cb-body-field { display: grid; gap: 6px; color: var(--dsw-alias-label-secondary); font-size: 13px; }
 .cb-edit-textarea {
   width: 100%;
   box-sizing: border-box;
@@ -6865,20 +6964,55 @@
 }
 .cb-drawer-text { margin: 0; line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere; }
 .cb-drawer-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
-.cb-detail-note { display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; gap: 10px; min-width: 0; }
-.cb-note-tools { gap: 4px; margin: 0; }
-.cb-note-tools > .cb-btn { color: var(--dsw-alias-label-secondary); border-color: transparent; background: transparent; }
-.cb-note-tools > .cb-btn:first-child { color: var(--cb-on-tonal); background: var(--cb-tonal); }
-.cb-note-tools > .cb-btn:hover:enabled { color: var(--dsw-alias-label-primary); background: var(--dsw-alias-interactive-bg-hover); }
-.cb-note-tools > .cb-archive-trigger {
-  gap: 6px;
-  margin-inline-start: auto;
-  border: 1px solid var(--dsw-alias-label-secondary);
+.cb-note-tools {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--dsw-alias-border-l1);
+}
+.cb-note-tools > .cb-btn, .cb-more-trigger {
+  padding-inline: 8px;
+  background: transparent;
+  border-color: transparent;
+  border-radius: 6px;
+}
+.cb-note-tools > .cb-btn { color: var(--cb-accent); }
+.cb-card-actions { position: relative; margin-inline-start: auto; }
+.cb-more-trigger { gap: 4px; color: var(--dsw-alias-label-secondary); }
+.cb-more-trigger[aria-expanded="true"] { background: var(--dsw-alias-interactive-bg-hover); }
+.cb-more-trigger[aria-expanded="true"] .cb-glyph { transform: rotate(180deg); }
+.cb-card-action-list {
+  position: absolute;
+  z-index: 2;
+  inset-inline-end: 0;
+  top: calc(100% + 4px);
+  display: grid;
+  min-width: max-content;
+  padding: 4px;
+  border: 1px solid var(--dsw-alias-border-l2);
   border-radius: 8px;
-  color: var(--dsw-alias-label-primary);
+  background: var(--dsw-alias-bg-base);
+  box-shadow: var(--dsw-shadow-panel);
+}
+.cb-card-action-list .cb-btn { justify-content: flex-start; border: 0; border-radius: 4px; background: transparent; }
+.cb-card-action-list .cb-btn:hover:enabled { background: var(--dsw-alias-interactive-bg-hover); }
+.cb-description {
+  flex: none;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  padding: 12px 14px 14px;
+  border: 1px solid var(--dsw-alias-border-l1);
+  border-radius: 10px;
   background: var(--cb-surface);
 }
-.cb-archive-trigger:disabled { opacity: .6; }
+.cb-description-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.cb-description-head .cb-section-title { margin: 0; }
+.cb-description-edit { display: grid; place-items: center; min-width: 32px; min-height: 32px; }
+.cb-description-edit:disabled { opacity: .6; cursor: not-allowed; }
+.cb-description-empty { margin: 0; font-size: 13px; color: var(--dsw-alias-label-secondary); }
 .cb-archive-dialog {
   box-sizing: border-box;
   width: min(380px, calc(100vw - 32px));

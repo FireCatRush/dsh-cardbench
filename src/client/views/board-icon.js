@@ -6,6 +6,7 @@ const paths = {
   refresh: 'M20 9a8 8 0 1 0 .2 5 M20 4.5V9h-4.5',
   search: 'M15.5 15.5 21 21 M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 0 1 15 0z',
   pencil: 'm4 16-1 5 5-1L20 8l-4-4z M13.5 6.5l4 4',
+  chevronDown: 'm6 9 6 6 6-6',
   grid: 'M4 4h6.5v6.5H4z M13.5 4H20v6.5h-6.5z M4 13.5h6.5V20H4z M13.5 13.5H20V20h-6.5z',
   split: 'M3 4.5h18v15H3z M14.5 4.5v15 M14.5 12H21',
   canvas: 'M3 4h9v7H3z M14 8h7v7h-7z M6 15h6v5H6z',

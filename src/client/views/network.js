@@ -34,7 +34,7 @@ export function createNetworkView({ React, controller, tr, format }) {
     .replace(/\{(from|to)\}/g, (_, role) => nodePath(role === 'from' ? a : b))
   const direction = (a, b, directed = true) => describe(a, b, directed ? 'netDirection' : 'netUndirectedPair')
 
-  return function Network({ initialCardId, onOpen }) {
+  return function Network({ initialCardId, focusRoot, onOpen }) {
     const cards = controller.useStore(s => s.cards)
     const threads = controller.useStore(s => s.threads)
     const edges = controller.useStore(s => s.edges)
@@ -63,7 +63,7 @@ export function createNetworkView({ React, controller, tr, format }) {
     const world = useRef(null), zoomLabel = useRef(null), camera = useRef({ x: 0, y: 0, scale: 1 })
     const movingGrip = useRef(null)
     const linksButton = useRef(null), undoButton = useRef(null), lastKeyboardAction = useRef(null)
-    const live = useRef(false), focusAfter = useRef(null)
+    const live = useRef(false), focusAfter = useRef(focusRoot ? { key: picked, block: 'center' } : null)
     const graph = useMemo(() => buildNetwork(cards, threads, edges, folded), [cards, threads, edges, folded])
     const layout = useMemo(() => layoutNetwork(graph.boxes, width, positions), [graph.boxes, width, positions])
     const scene = useMemo(() => {
@@ -111,14 +111,15 @@ export function createNetworkView({ React, controller, tr, format }) {
       return () => { live.current = false; observer.disconnect(); stop() }
     }, [])
     useLayoutEffect(() => {
-      const key = focusAfter.current
-      if (!key) return
+      const request = focusAfter.current
+      // Narrow panels stack the cards after the map's first width measurement.
+      if (!request || !width || width !== map.current.clientWidth) return
       focusAfter.current = null
-      const target = map.current?.querySelector('[data-select="' + CSS.escape(key) + '"]')
+      const target = map.current.querySelector('[data-select="' + CSS.escape(request.key) + '"]')
       if (target) reveal(target)
       target?.focus({ preventScroll: true })
-      target?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
-    }, [picked, folded])
+      target?.scrollIntoView({ block: request.block, inline: 'nearest' })
+    }, [picked, folded, width])
     useLayoutEffect(() => {
       const control = movingGrip.current
       movingGrip.current = null
@@ -215,7 +216,7 @@ export function createNetworkView({ React, controller, tr, format }) {
       cancel()
       const next = new Set(folded)
       for (let parent = row.parent; parent; parent = parent.parent) next.delete(parent.key)
-      focusAfter.current = row.key
+      focusAfter.current = { key: row.key, block: 'nearest' }
       setPicked(row.key); setSelectedEdge(null)
       setFolded(next); save(foldKey, next)
     }
