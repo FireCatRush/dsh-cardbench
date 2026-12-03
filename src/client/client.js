@@ -289,7 +289,9 @@
     cards: "/api/cardbench/cards",
     dispatch: "/api/cardbench/dispatch",
     discuss: "/api/cardbench/discuss",
-    latestTurn: "/api/cardbench/latest-turn"
+    latestTurn: "/api/cardbench/latest-turn",
+    releaseVersions: "/api/cardbench/release-versions",
+    releasePackage: "/api/cardbench/release-package"
   };
 
   // src/client/transport.js
@@ -2299,6 +2301,7 @@
     archive: "M3.5 4.5h17v4h-17z M5 8.5v10a1.5 1.5 0 0 0 1.5 1.5h11a1.5 1.5 0 0 0 1.5-1.5v-10 M10 12.5h4",
     back: "m10 5-7 7 7 7 M3 12h17",
     refresh: "M20 9a8 8 0 1 0 .2 5 M20 4.5V9h-4.5",
+    versions: "M12 3v11m-4-4 4 4 4-4 M4 15v4a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-4",
     search: "M15.5 15.5 21 21 M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 0 1 15 0z",
     pencil: "m4 16-1 5 5-1L20 8l-4-4z M13.5 6.5l4 4",
     chevronDown: "m6 9 6 6 6-6",
@@ -5446,13 +5449,255 @@
     };
   }
 
+  // src/shared/release-version.js
+  function isReleaseVersion(value) {
+    return typeof value === "string" && value.length <= 128 && /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/.test(value);
+  }
+  function compareReleaseToInstalled(version, installed) {
+    const [current] = installed.split("+");
+    const [core] = current.split("-");
+    const target = version.split(".");
+    const from = core.split(".");
+    for (let i = 0; i < 3; i++) {
+      if (target[i] !== from[i]) return target[i].length - from[i].length || (target[i] > from[i] ? 1 : -1);
+    }
+    return current.includes("-") ? 1 : 0;
+  }
+
+  // src/client/views/version-manager.js
+  function createVersionManager({ React, tr, readVersions, installVersion }) {
+    const h = React.createElement;
+    const Icon = createBoardIcon(React);
+    const withVersion = (key, version) => tr(key).replace("{version}", () => version);
+    return function VersionManager() {
+      const dialog = React.useRef(null);
+      const trigger = React.useRef(null);
+      const closeButton = React.useRef(null);
+      const packagePath = React.useRef(null);
+      const reading = React.useRef(null);
+      const installing = React.useRef(false);
+      const titleId = React.useId();
+      const [catalog, setCatalog] = React.useState(null);
+      const [installed, setInstalled] = React.useState("");
+      const [version, setVersion] = React.useState("");
+      const [confirmed, setConfirmed] = React.useState(false);
+      const [phase, setPhase] = React.useState("idle");
+      const [error, setError] = React.useState("");
+      const [receipt, setReceipt] = React.useState(null);
+      React.useEffect(() => () => reading.current?.abort(), []);
+      React.useEffect(() => {
+        if (dialog.current?.open && receipt?.application === "manual") packagePath.current?.focus();
+      }, [receipt]);
+      async function load(refresh = false) {
+        if (installing.current) return;
+        reading.current?.abort();
+        const request = new AbortController();
+        reading.current = request;
+        setPhase("loading");
+        setConfirmed(false);
+        setError("");
+        if (refresh) setReceipt(null);
+        try {
+          const data = await readVersions({ signal: request.signal });
+          if (request.signal.aborted) return;
+          setCatalog(data);
+          setInstalled(data.installedVersion);
+          setReceipt((previous) => {
+            if (previous?.application === "manual") {
+              return data.localDirectory && previous.fromVersion === data.installedVersion && previous.fromSource === data.installedSource && data.releases.some((row) => row.version === previous.version && row.installable) ? previous : null;
+            }
+            return previous?.version === data.installedVersion ? previous : null;
+          });
+          setVersion((previous) => data.releases.some((row) => row.version === previous) ? previous : data.latestVersion || data.releases[0]?.version || "");
+          setPhase("ready");
+        } catch (failure) {
+          if (request.signal.aborted) return;
+          if (failure.installedVersion) setInstalled(failure.installedVersion);
+          setReceipt(null);
+          setCatalog(null);
+          setVersion("");
+          setError(failure.message || tr("errGeneric"));
+          setPhase("readError");
+        } finally {
+          if (reading.current === request) reading.current = null;
+        }
+      }
+      function open() {
+        dialog.current.showModal();
+        closeButton.current.focus();
+        if (!installing.current) void load();
+      }
+      function closed() {
+        reading.current?.abort();
+        setConfirmed(false);
+        trigger.current?.focus({ preventScroll: true });
+      }
+      const release = catalog?.releases.find((row) => row.version === version);
+      const direction = release ? compareReleaseToInstalled(version, installed) : 0;
+      const changing = phase === "installing";
+      const downgrade = direction < 0;
+      const linked = catalog?.localDirectory;
+      const manual = receipt?.application === "manual";
+      const sameVersion = direction === 0 && !linked;
+      const actionLabel = linked ? "prepareRelease" : downgrade ? "switchVersion" : "upgradeVersion";
+      const canInstall = phase === "ready" && release && release.installable !== false && !sameVersion && !manual && (linked || !downgrade || confirmed);
+      async function install() {
+        if (!canInstall || reading.current || installing.current) return;
+        installing.current = true;
+        setPhase("installing");
+        setError("");
+        setReceipt(null);
+        try {
+          const result = await installVersion(version, {
+            expectedInstalledVersion: installed,
+            confirmDowngrade: downgrade && confirmed,
+            ...catalog.installedSource === void 0 ? {} : { expectedSource: catalog.installedSource }
+          });
+          if (result.application === "manual") {
+            setReceipt({ ...result, fromVersion: installed, fromSource: catalog.installedSource });
+          } else {
+            setReceipt(result);
+            setInstalled(result.version);
+            setCatalog((previous) => ({ ...previous, installedSource: result.installedSource, localDirectory: false }));
+          }
+          setPhase("ready");
+        } catch (failure) {
+          setError(failure.message || tr("errGeneric"));
+          setPhase("installError");
+        } finally {
+          setConfirmed(false);
+          installing.current = false;
+        }
+      }
+      return h(
+        React.Fragment,
+        null,
+        h(
+          "button",
+          {
+            ref: trigger,
+            type: "button",
+            className: "cb-tool-btn cb-version-trigger",
+            "aria-haspopup": "dialog",
+            "aria-label": tr("versionManager"),
+            title: tr("versionManager"),
+            onClick: open
+          },
+          h(Icon, { name: "versions" }),
+          h("span", null, tr("versions"))
+        ),
+        h(
+          "dialog",
+          {
+            ref: dialog,
+            className: "cb-archive-dialog cb-version-dialog",
+            "aria-labelledby": titleId,
+            onClose: closed,
+            onKeyDown: (event) => event.stopPropagation()
+          },
+          h(
+            "header",
+            null,
+            h("h2", { id: titleId }, tr("versionManager")),
+            h("button", {
+              type: "button",
+              ref: closeButton,
+              className: "cb-icon-btn",
+              "aria-label": tr("close"),
+              title: tr("close"),
+              onClick: () => dialog.current.close()
+            }, "✕")
+          ),
+          installed && h(
+            "dl",
+            { className: "cb-version-facts" },
+            h("div", null, h("dt", null, tr("installedVersion")), h("dd", null, installed)),
+            catalog && h("div", null, h("dt", null, tr("latestRelease")), h("dd", null, catalog.latestVersion || tr("noReleases")))
+          ),
+          linked && h("p", null, tr("localDirectoryVersion")),
+          catalog?.releases.length > 0 && h(
+            "label",
+            { className: "cb-version-select" },
+            tr("chooseVersion"),
+            h(
+              "select",
+              {
+                value: version,
+                disabled: changing || phase === "loading",
+                onChange: (event) => {
+                  setVersion(event.target.value);
+                  setConfirmed(false);
+                  setReceipt(null);
+                }
+              },
+              catalog.releases.map((row) => h("option", { key: row.version, value: row.version }, row.version))
+            )
+          ),
+          release?.installable === false && h("p", { role: "status" }, tr("missingVersionAsset")),
+          downgrade && release.installable !== false && h(
+            "div",
+            { className: "cb-version-downgrade" },
+            h("p", { id: titleId + "-compatibility" }, tr(version === "0.0.1" ? "downgradeV1Hint" : "downgradeHint")),
+            ["0.0.1", "0.0.2", "0.0.3"].includes(version) && h("p", null, tr("oldVersionUpdates")),
+            !linked && h("label", null, h("input", {
+              type: "checkbox",
+              checked: confirmed,
+              "aria-describedby": titleId + "-compatibility",
+              disabled: changing || phase !== "ready",
+              onChange: (event) => setConfirmed(event.target.checked)
+            }), withVersion("confirmDowngrade", version))
+          ),
+          h("div", { role: "status" }, phase === "loading" ? tr("loadingVersions") : changing ? withVersion(linked ? "preparingRelease" : "installingVersion", version) : receipt ? withVersion(manual ? "releasePrepared" : "versionInstalled", receipt.version) : ""),
+          error && h("p", { role: "alert", className: "cb-note-error" }, tr(phase !== "installError" ? "readVersionsFailed" : linked ? "prepareReleaseFailed" : "installVersionFailed"), " ", error),
+          manual && h(
+            React.Fragment,
+            null,
+            h("p", { id: titleId + "-manual" }, tr("manualInstallSteps")),
+            h(
+              "label",
+              { className: "cb-version-select" },
+              tr("hostPackagePath"),
+              h("input", {
+                ref: packagePath,
+                type: "text",
+                readOnly: true,
+                value: receipt.spec,
+                dir: "ltr",
+                "aria-describedby": titleId + "-manual",
+                onFocus: (event) => event.currentTarget.select(),
+                onClick: (event) => event.currentTarget.select()
+              })
+            )
+          ),
+          receipt && !manual && h("p", { className: "cb-version-activation" }, tr(receipt.application === "applied" ? "versionActivation" : "versionRestart")),
+          h(
+            "div",
+            { className: "cb-confirm-actions" },
+            h("button", {
+              type: "button",
+              className: "cb-btn",
+              disabled: changing || phase === "loading",
+              onClick: () => void load(true)
+            }, tr("refreshVersions")),
+            version && !manual && h(
+              "button",
+              { type: "button", className: "cb-btn cb-btn-primary", disabled: !canInstall, onClick: install },
+              sameVersion ? tr("alreadyInstalled") : withVersion(actionLabel, version)
+            )
+          )
+        )
+      );
+    };
+  }
+
   // src/client/views/page.js
-  function createBoardViews({ React, controller, tr, format, notes, Drawer, useArrangement, stylesheet, SplitResizer }) {
+  function createBoardViews({ React, controller, tr, format, notes, Drawer, useArrangement, stylesheet, SplitResizer, versionActions }) {
     const h = React.createElement;
     const Icon = createBoardIcon(React);
     const FreeCanvas = createFreeCanvas({ React, tr, controller });
     const Network = createNetworkView({ React, controller, tr, format });
     const NodeDeletion = createNodeDeletionView({ React, controller, tr });
+    const VersionManager = createVersionManager({ React, tr, ...versionActions });
     const {
       changeView,
       getSnapshot,
@@ -5703,6 +5948,7 @@
           h(
             "div",
             { className: "cb-tools" },
+            h(VersionManager),
             h(
               "button",
               {
@@ -6468,9 +6714,172 @@
     };
   }
 
+  // src/client/version-actions.js
+  var packageName = "dsh-cardbench";
+  var releaseErrors = {
+    release_catalog_unavailable: "versionCatalogOffline",
+    release_package_unavailable: "versionPackageMissing",
+    release_integrity_failed: "versionIntegrity",
+    release_cache_unavailable: "versionCache"
+  };
+  function isLocalDirectory(bundle) {
+    return /^(file|link):/i.test(bundle.source) && !/\.(tgz|tar\.gz)$/i.test(bundle.source);
+  }
+  function createVersionActions(tr, getManager) {
+    const { api } = createTransport(tr);
+    let installing = false;
+    function manager() {
+      const service = getManager();
+      if (!service) throw new Error(tr("versionManagerUnavailable"));
+      return service;
+    }
+    async function readInstalled(service) {
+      const result = await service.listBundles();
+      if (!result.ok) throw new Error(result.error?.message || tr("versionManagerUnavailable"));
+      const row = result.value.find((item) => item.name === packageName);
+      if (!row?.installed || row.availability !== "profile" || typeof row.version !== "string" || !isReleaseVersion(row.version.split(/[+-]/, 1)[0])) {
+        throw new Error(tr("versionManagerUnavailable"));
+      }
+      return row;
+    }
+    async function releaseRequest(path, options) {
+      try {
+        return await api(path, { cache: "no-store", ...options });
+      } catch (error) {
+        if (error.code === "release_package_unavailable" && error.status === 502) error.message = tr("versionDownloadOffline");
+        else if (Object.hasOwn(releaseErrors, error.code)) error.message = tr(releaseErrors[error.code]);
+        throw error;
+      }
+    }
+    async function readVersions({ signal } = {}) {
+      const installed = await readInstalled(manager());
+      signal?.throwIfAborted();
+      try {
+        const catalog = await releaseRequest(ROUTES.releaseVersions, { signal });
+        if (!Array.isArray(catalog?.releases) || !catalog.releases.every((row) => isReleaseVersion(row?.version) && typeof row.installable === "boolean")) {
+          throw new Error(tr("errIncompleteResponse"));
+        }
+        return {
+          ...catalog,
+          installedVersion: installed.version,
+          installedSource: installed.source,
+          localDirectory: isLocalDirectory(installed)
+        };
+      } catch (error) {
+        if (!signal?.aborted) error.installedVersion = installed.version;
+        throw error;
+      }
+    }
+    async function replace(version, options) {
+      const { expectedInstalledVersion, confirmDowngrade, signal } = options;
+      const service = manager();
+      const installed = await readInstalled(service);
+      if (installed.version !== expectedInstalledVersion || Object.hasOwn(options, "expectedSource") && options.expectedSource !== installed.source) {
+        throw new Error(tr("versionChanged"));
+      }
+      const direction = compareReleaseToInstalled(version, installed.version);
+      if (!isLocalDirectory(installed) && (!direction || direction < 0 && !confirmDowngrade)) {
+        throw new Error(tr("versionReview"));
+      }
+      const prepared = await releaseRequest(ROUTES.releasePackage, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ version }),
+        signal
+      });
+      if (prepared?.version !== version || typeof prepared.spec !== "string" || !prepared.spec) {
+        throw new Error(tr("errIncompleteResponse"));
+      }
+      const current = await readInstalled(service);
+      if (current.version !== installed.version || current.source !== installed.source) throw new Error(tr("versionChanged"));
+      signal?.throwIfAborted();
+      if (isLocalDirectory(current)) return { version, application: "manual", spec: prepared.spec };
+      const requestId = newRequestId();
+      let reply;
+      try {
+        reply = await service.installBundle(prepared.spec, {
+          enabled: current.enabled,
+          expected: { name: packageName, version },
+          requestId
+        });
+      } catch {
+      }
+      if (!reply?.ok) {
+        const diagnostic = reply?.error?.message;
+        try {
+          reply = await service.waitForInstall(requestId);
+        } catch {
+        }
+        if (!reply?.ok || !reply.value) {
+          throw new Error([tr("versionReceiptUnknown"), diagnostic].filter(Boolean).join(" "));
+        }
+      }
+      const result = reply.value;
+      if (result?.application !== "applied" && result?.application !== "restart-required") {
+        const detail = result?.error?.code || result?.packageResult?.kind || result?.application;
+        throw new Error([tr("versionNativeFailure"), detail].filter(Boolean).join(" "));
+      }
+      if (result.bundle !== packageName || result.version !== version) throw new Error(tr("versionReceiptUnknown"));
+      let observed;
+      try {
+        observed = await readInstalled(service);
+      } catch {
+      }
+      if (observed && observed.version !== version && !(result.application === "restart-required" && observed.version === current.version)) {
+        throw new Error(tr("versionChanged"));
+      }
+      return { version, application: result.application, installedSource: observed?.version === version ? observed.source : void 0 };
+    }
+    async function installVersion(version, options = {}) {
+      if (!isReleaseVersion(version)) throw new Error(tr("versionPackageMissing"));
+      if (installing) throw new Error(tr("versionBusy"));
+      installing = true;
+      try {
+        const locks = globalThis.navigator?.locks;
+        if (!locks) return await replace(version, options);
+        return await locks.request("cardbench:install-version", { ifAvailable: true }, (lock) => {
+          if (!lock) throw new Error(tr("versionBusy"));
+          return replace(version, options);
+        });
+      } finally {
+        installing = false;
+      }
+    }
+    return { readVersions, installVersion };
+  }
+
   // src/client/labels.js
   var labels = {
     zh: {
+      versions: "版本",
+      versionManager: "版本管理",
+      installedVersion: "已安装版本",
+      latestRelease: "最新正式版",
+      chooseVersion: "选择版本",
+      refreshVersions: "刷新版本",
+      loadingVersions: "正在获取正式版本…",
+      noReleases: "暂无正式版",
+      alreadyInstalled: "已安装",
+      upgradeVersion: "升级到 {version}",
+      switchVersion: "切换到 {version}",
+      prepareRelease: "准备正式包 {version}",
+      downgradeHint: "旧版本可能无法读取现有白板数据。切换前请先备份。",
+      downgradeV1Hint: "0.0.1 使用第 1 版存储格式，无法直接读取当前的第 5 版数据。请先备份白板和会话数据。",
+      oldVersionUpdates: "切换后，如需再升级，请从 DSH 插件页安装新版。",
+      localDirectoryVersion: "当前配置使用本地开发链接。准备所选正式包后，可在 DSH 插件页用它替换开发链接。源码目录会保留。",
+      preparingRelease: "正在准备并校验 {version} 的安装包…",
+      releasePrepared: "{version} 的安装包已校验，等待手动安装。",
+      hostPackagePath: "DSH 主机上的安装包路径",
+      manualInstallSteps: "先复制下方路径，再到 DSH 插件页解除当前开发链接。然后在同一页用复制的路径安装正式包。",
+      prepareReleaseFailed: "未能准备安装包。请刷新版本列表后重试。",
+      missingVersionAsset: "此版本缺少可校验的安装包，请选择其他版本。",
+      confirmDowngrade: "我确认降级到 {version}",
+      installingVersion: "正在安装 {version}…",
+      versionInstalled: "已安装 {version}。",
+      versionActivation: "请刷新页面，载入已安装版本的白板。",
+      versionRestart: "请重启当前 DSH 实例，再打开白板以启用此版本。",
+      readVersionsFailed: "无法获取版本列表。",
+      installVersionFailed: "请刷新版本列表核对安装结果，再决定是否重试。",
       permanentDelete: "永久删除",
       confirmPermanentDelete: "确认永久删除",
       deletingNode: "正在删除…",
@@ -6730,6 +7139,17 @@
       errStorage: "白板存储不可用：数据文件可能损坏，已停止写入",
       errStale: "这张便签刚被别处改过，已换成最新版本，请再操作一次",
       errGeneric: "操作失败",
+      versionCatalogOffline: "无法读取项目的正式发布记录。请检查 DSH 主机到 GitHub 的连接后重试。",
+      versionPackageMissing: "所选版本没有可验证的正式安装包。请刷新版本列表。",
+      versionDownloadOffline: "下载失败。请检查 DSH 主机到镜像和 GitHub 发布附件的连接后重试。",
+      versionIntegrity: "安装包的 SHA-256 与正式附件不符，已停止安装。",
+      versionCache: "DSH 无法保存安装包。请检查主机缓存目录的权限和磁盘空间。",
+      versionManagerUnavailable: "当前连接无法管理此 profile 的 Cardbench 安装。请在 DSH 插件页核对安装和权限。",
+      versionChanged: "安装来源或版本已经改变。请刷新后重新选择。",
+      versionReview: "请重新核对所选版本；切换到旧版需要确认。",
+      versionReceiptUnknown: "未能确认安装结果。请在 DSH 插件页核对已安装版本后再试。",
+      versionNativeFailure: "DSH 未能完成安装。可在插件页查看详情。",
+      versionBusy: "另一个版本安装正在进行。请等它完成后刷新。",
       errBoardFormat: "收到的白板数据不完整，请重试。",
       justNow: "刚刚",
       minutesAgo: "{n} 分钟前",
@@ -6765,6 +7185,35 @@
       forkHint: "继承这条讨论到当前为止的上下文"
     },
     en: {
+      versions: "Versions",
+      versionManager: "Version manager",
+      installedVersion: "Installed version",
+      latestRelease: "Latest stable release",
+      chooseVersion: "Select version",
+      refreshVersions: "Refresh versions",
+      loadingVersions: "Checking stable releases…",
+      noReleases: "No stable releases",
+      alreadyInstalled: "Installed",
+      upgradeVersion: "Upgrade to {version}",
+      switchVersion: "Switch to {version}",
+      prepareRelease: "Prepare release {version}",
+      downgradeHint: "Older versions may be unable to read existing board data. Back it up before switching.",
+      downgradeV1Hint: "Version 0.0.1 uses storage format 1 and cannot directly read the current format 5 data. Back up your board and sessions first.",
+      oldVersionUpdates: "After switching, install future updates from the DSH Plugins page.",
+      localDirectoryVersion: "This profile uses a local development link. Prepare a release package here, then replace the link on the DSH Plugins page. Your source directory is kept.",
+      preparingRelease: "Preparing and verifying the package for {version}…",
+      releasePrepared: "Package {version} is verified and ready for manual installation.",
+      hostPackagePath: "Package path on the DSH host",
+      manualInstallSteps: "Copy the path below first. Then open DSH Plugins, remove the current development link, and install the release from the copied path on that page.",
+      prepareReleaseFailed: "Could not prepare the package. Refresh the release list and try again.",
+      missingVersionAsset: "This release has no verifiable install package. Choose another version.",
+      confirmDowngrade: "I confirm the downgrade to {version}",
+      installingVersion: "Installing {version}…",
+      versionInstalled: "Installed {version}.",
+      versionActivation: "Refresh the page to load the installed version of the board.",
+      versionRestart: "Restart this DSH instance, then open the board to use this version.",
+      readVersionsFailed: "Could not load the release list.",
+      installVersionFailed: "Refresh the release list to check the installation before retrying.",
       permanentDelete: "Delete permanently",
       confirmPermanentDelete: "Confirm permanent deletion",
       deletingNode: "Deleting…",
@@ -7024,6 +7473,17 @@
       errStorage: "Board storage is unavailable; writes are stopped until the data file is repaired",
       errStale: "This note changed elsewhere; the latest version is shown, try again",
       errGeneric: "Action failed",
+      versionCatalogOffline: "The release history is unavailable. Check the DSH host’s connection to GitHub and retry.",
+      versionPackageMissing: "This version has no verified release package. Refresh the version list.",
+      versionDownloadOffline: "Download failed. Check the DSH host’s connection to the mirror and GitHub release assets, then retry.",
+      versionIntegrity: "The package SHA-256 differs from the official release asset. Installation stopped.",
+      versionCache: "DSH could not save the package. Check cache permissions and free disk space on the host.",
+      versionManagerUnavailable: "This connection cannot manage Cardbench in this profile. Check the installation and permissions in DSH Plugins.",
+      versionChanged: "The installed version or its source changed. Refresh and select the version again.",
+      versionReview: "Review the selected version and confirm any downgrade.",
+      versionReceiptUnknown: "The installation outcome is unknown. Check the installed version in DSH Plugins before retrying.",
+      versionNativeFailure: "DSH could not complete installation. Check the Plugins page for details.",
+      versionBusy: "Another installation is in progress. Refresh when it finishes.",
       errBoardFormat: "The board data was incomplete. Please retry.",
       justNow: "just now",
       minutesAgo: "{n} min ago",
@@ -7588,6 +8048,21 @@
 .cb-archive-dialog::backdrop { background: var(--dsw-alias-bg-mask-1, rgb(0 0 0 / .38)); }
 .cb-archive-dialog h3 { margin: 0; font-size: 18px; }
 .cb-archive-dialog p { margin: 10px 0 20px; }
+.cb-version-dialog { width: min(420px, calc(100vw - 24px)); }
+.cb-version-dialog header { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.cb-version-dialog h2 { margin: 0; font-size: 18px; }
+.cb-version-facts { display: grid; gap: 6px; margin: 16px 0; }
+.cb-version-facts div { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 12px; }
+.cb-version-facts dt { color: var(--dsw-alias-label-secondary); }
+.cb-version-facts dd { margin: 0; font-variant-numeric: tabular-nums; }
+.cb-version-select { display: grid; gap: 6px; margin-block: 12px; font-weight: 500; }
+.cb-version-select select, .cb-version-select input { box-sizing: border-box; width: 100%; min-width: 0; min-height: 36px; padding: 4px 8px; border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 6px; color: var(--dsw-alias-label-primary); background: var(--cb-surface); font: inherit; }
+.cb-version-downgrade { margin-block: 12px; padding: 8px 12px; border-inline-start: 3px solid var(--dsw-alias-border-selected); background: var(--dsw-alias-bg-layer-2); }
+.cb-version-downgrade p { margin: 0; }
+.cb-version-downgrade label { display: flex; align-items: center; gap: 7px; min-height: 36px; cursor: pointer; }
+.cb-version-dialog [role="status"]:not(:empty), .cb-version-dialog .cb-version-activation { margin-block: 12px; }
+.cb-version-dialog .cb-confirm-actions { margin-top: 16px; }
 .cb-confirm-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; }
 .cb-delete-trigger, .cb-btn.cb-delete-confirm { color: var(--dsw-alias-state-error-primary, var(--dsw-alias-label-primary)); }
 .cb-btn.cb-delete-confirm { border-color: currentColor; }
@@ -7795,10 +8270,11 @@
   .cb-view-btn { padding-inline: 7px; }
   .cb-view-btn .cb-glyph { display: none; }
   .cb-tab, .cb-tool-btn { padding-inline: 10px; }
-  .cb-archive-link span { display: none; }
-  .cb-refresh, .cb-archive-link { padding-inline: 0; }
+  .cb-archive-link span, .cb-version-trigger span { display: none; }
+  .cb-refresh, .cb-archive-link, .cb-version-trigger { padding-inline: 0; }
 }
 @media (pointer: coarse) {
+  .cb-version-select select, .cb-version-select input, .cb-version-downgrade label { min-height: 44px; }
   .cb-child-preview, .cb-child-count { min-width: 44px; min-height: 44px; }
   .cb-title-trigger, .cb-title-editor input { min-height: 44px; }
   .cb-tab, .cb-tool-btn, .cb-view-btn, .cb-chip, .cb-btn, .cb-drag-handle, .cb-icon-btn { min-height: 44px; min-width: 44px; }
@@ -7825,7 +8301,7 @@
       return {
         inject: ["slots", "locale"],
         apply(ctx) {
-          const clientServices = { uiWorkspace: null, workspaces: null };
+          const clientServices = { uiWorkspace: null, workspaces: null, pluginManager: null };
           let translate = (key) => key;
           function tr(key) {
             try {
@@ -7871,7 +8347,8 @@
             Drawer,
             useArrangement,
             stylesheet,
-            SplitResizer
+            SplitResizer,
+            versionActions: createVersionActions(tr, () => clientServices.pluginManager)
           });
           globalThis.__CARD_BENCH__ = { phase: "apply", at: (/* @__PURE__ */ new Date()).toISOString(), seats: {} };
           ctx.effect(() => () => controller.disposeOperations(), "cardbench: pending operations");
@@ -7902,6 +8379,14 @@
               noteSeat("cardbenchRenderers", false, error);
             }
           }
+          ctx.inject(["remote", "remote.pluginManager"], (scope) => {
+            scope.effect(() => {
+              clientServices.pluginManager = scope.remote.pluginManager;
+              return () => {
+                clientServices.pluginManager = null;
+              };
+            }, "cardbench: version management");
+          });
           try {
             ctx.inject(["workspaces"], (scope) => {
               scope.effect(() => {

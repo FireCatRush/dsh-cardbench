@@ -158,6 +158,7 @@ function memoryDomain() {
 await checkArchiveActivity(memoryDomain())
 await import('./check-archive-requests.mjs')
 await import('./check-client-operations.mjs')
+await import('./check-release-versions.mjs')
 for (const check of [checkGroups, checkCanvas]) {
   const domain = memoryDomain()
   await check(createBoard({}, domain), domain)

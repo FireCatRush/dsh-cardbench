@@ -19,6 +19,8 @@ flowchart LR
     Board --> Domain["Cardbench 存储域"]
     Board --> Native["DSH 工作区与会话服务"]
     Client -->|打开已有会话| Nav["DSH 会话界面"]
+    Versions["版本面板"] -->|刷新目录、准备所选安装包| Catalog["Host 正式发布目录与校验缓存"]
+    Versions -->|经当前连接安装| Manager["DSH pluginManager"]
 ```
 
 | 入口 | 职责 |
@@ -28,6 +30,7 @@ flowchart LR
 | [Host 装配](../src/host/index.js) · [board](../src/host/board.js) · [Agent 工具](../src/host/agent.js) | Cordis 打开一次存储域。HTTP 路由、可选的 Agent 工具和插件服务共用同一 board 实例及其写入队列。 |
 | [HTTP 路由](../src/host/routes.js) · [共享协议](../src/shared/protocol.js) | `cards` 读取完整快照，`latest-turn` 按卡和节点读取最近一轮问答，`dispatch` 处理白板操作，`discuss` 编排讨论。 |
 | [Host 数据块服务](../src/host/blocks.js) · [客户端渲染器](../src/client/content.js) | 其他插件可通过 `cardbenchBlocks` 插入或替换数据块，通过 `cardbenchRenderers` 按类型和版本注册视图。没有匹配的渲染器时，详情展示原始数据。 |
+| [正式发布来源](../src/host/release-sources.js) · [安装包缓存](../src/host/releases.js) · [版本操作](../src/client/version-actions.js) | Host 分页读正式发布记录，按所选标签复核附件。DSH 配置的镜像可提供同一项目和版本的字节。Host 按官方摘要验证后把包原子写入 `DSH_HOME/cardbench/releases`，同一版本的并发准备共享下载。客户端通过当前连接的原生 `pluginManager` 读取已装版本和提交安装，并区分已应用、需重启和未取得回执。 |
 
 在仓库根目录运行 `npm ci` 和 `npm run architecture`，打开生成的 `dist/architecture/index.html` 可查看一个文件直接导入了哪些模块，以及哪些模块直接导入它。图谱从客户端和 Host 两个入口追踪静态导入，上图另标出了运行时的 HTTP 和 DSH 服务调用。[依赖图生成器](../scripts/architecture.mjs)
 

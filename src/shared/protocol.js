@@ -53,4 +53,6 @@ export const ROUTES = {
   dispatch: '/api/cardbench/dispatch',
   discuss: '/api/cardbench/discuss',
   latestTurn: '/api/cardbench/latest-turn',
+  releaseVersions: '/api/cardbench/release-versions',
+  releasePackage: '/api/cardbench/release-package',
 }

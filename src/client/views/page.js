@@ -4,13 +4,15 @@ import { createBoardIcon } from './board-icon.js'
 import { createFreeCanvas } from './free-canvas.js'
 import { createNetworkView } from './network.js'
 import { createNodeDeletionView } from './node-deletion.js'
+import { createVersionManager } from './version-manager.js'
 
-export function createBoardViews({ React, controller, tr, format, notes, Drawer, useArrangement, stylesheet, SplitResizer }) {
+export function createBoardViews({ React, controller, tr, format, notes, Drawer, useArrangement, stylesheet, SplitResizer, versionActions }) {
   const h = React.createElement
   const Icon = createBoardIcon(React)
   const FreeCanvas = createFreeCanvas({ React, tr, controller })
   const Network = createNetworkView({ React, controller, tr, format })
   const NodeDeletion = createNodeDeletionView({ React, controller, tr })
+  const VersionManager = createVersionManager({ React, tr, ...versionActions })
   const {
     changeView, getSnapshot, set, useStore, load,
     focusComposer, findCard, openCard, openNetwork, closeDrawer, elements,
@@ -206,6 +208,7 @@ export function createBoardViews({ React, controller, tr, format, notes, Drawer,
           }, h(Icon, { name: view === 'network' ? 'tree' : view, size: 15 }),
           tr(view === 'network' ? 'treeNetwork' : view + 'View')))),
         h('div', { className: 'cb-tools' },
+          h(VersionManager),
           h('button', { type: 'button', className: 'cb-tool-btn cb-refresh', disabled: s.phase === 'loading',
             title: tr('refreshBoard'), 'aria-label': tr('refreshBoard'), onClick: () => void load() },
           h(Icon, { name: 'refresh' })),

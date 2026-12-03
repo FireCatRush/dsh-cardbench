@@ -5,6 +5,7 @@ import { openBoard } from './board.js'
 import { registerBlockService } from './blocks.js'
 import { BoardError } from './errors.js'
 import { domainSpec } from './records.js'
+import { registerReleaseRoutes } from './releases.js'
 import { registerRoutes } from './routes.js'
 
 export const name = 'cardbench'
@@ -58,6 +59,7 @@ export function apply(ctx) {
   }
 
   registerRoutes(ctx, withBoard)
+  registerReleaseRoutes(ctx)
   registerAgent(ctx, withBoard)
   ctx.effect(() => async () => {
     disposed = true
