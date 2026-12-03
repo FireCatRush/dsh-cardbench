@@ -102,6 +102,7 @@ export function createBoard(ctx, domain) {
 
   return {
     archiveActivity,
+    canReadCanvasChanges: () => !deletion.hasPending() && archiveOperations.size === 0,
     async nativeArchiveStatus(nodeId) {
       requireId(nodeId, 'nativeStatusFor must be a node ID')
       const thread = threads.get(nodeId)
