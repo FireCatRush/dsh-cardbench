@@ -7,7 +7,7 @@ import { createOperations } from './operations.js'
 import { KINDS as KIND_ORDER, MAX_BODY, MAX_TITLE, ROUTES as API } from '../shared/protocol.js'
 import { ALL_GROUPS, DEFAULT_GROUPS, cardGroupId } from '../shared/groups.js'
 import { pendingThreadAction } from '../shared/thread-status.js'
-import { buildNodeTree } from '../shared/node-tree.js'
+import { createBoardModel } from './board-model.js'
 import { reconcileRead } from './board-read.js'
 
 const boardTables = ['cards', 'threads', 'groups', 'positions', 'edges', 'deletions']
@@ -44,6 +44,12 @@ export function createBoardController(React, tr, clientServices) {
 
   const listeners = new Set()
   let boardETag
+  let waitingCursor
+  function invalidateBoardETag() {
+    boardETag = undefined
+    waitingCursor?.abort()
+    waitingCursor = undefined
+  }
   const navigationKey = 'dsh-cardbench.navigation.v1'
   let navigation
   try {
@@ -91,6 +97,8 @@ export function createBoardController(React, tr, clientServices) {
     return state
   }
 
+  const { findCard, getNodesFor, getThreadsFor, getBoardTree } = createBoardModel(getSnapshot)
+
   function subscribe(listener) {
     listeners.add(listener)
     return () => listeners.delete(listener)
@@ -103,7 +111,7 @@ export function createBoardController(React, tr, clientServices) {
     // types identical text next. Board refreshes never replace the composer text.
     if (patch.composer === '' && state.composer !== '') composerAttempt = undefined
     // An ETag describes the Host snapshot, not a locally amended set of rows.
-    if (boardETag && boardTables.some(key => Object.hasOwn(patch, key) && patch[key] !== state[key])) boardETag = undefined
+    if (boardETag && boardTables.some(key => Object.hasOwn(patch, key) && patch[key] !== state[key])) invalidateBoardETag()
     // A reveal is a temporary exception to this particular canvas filter.
     const scopeChanged = state.revealedCardId && ['query', 'groupFilter', 'view', 'boardStatus']
       .some(key => Object.hasOwn(patch, key) && patch[key] !== state[key])
@@ -345,22 +353,40 @@ export function createBoardController(React, tr, clientServices) {
     }
   }
 
-  let latestRead = 0
-  async function load({ background = false, signal } = {}) {
-    if (background && state.phase === 'loading') return
+  let latestRead = 0, foregroundRead
+  async function load(options = {}) {
+    if (options.background && foregroundRead) {
+      // Re-arm the watcher with the foreground result's cursor as soon as it finishes.
+      if (options.watch) { await foregroundRead; return true }
+      return
+    }
+    const reading = readSnapshot(options)
+    if (options.background) return reading
+    foregroundRead = reading
+    try { return await reading }
+    finally { if (foregroundRead === reading) foregroundRead = undefined }
+  }
+  async function readSnapshot({ background = false, signal, watch = false }) {
     const request = ++latestRead
     const order = ++readOrder
     const initial = state
+    const cursor = watch && boardETag ? (waitingCursor ??= new AbortController()).signal : null
+    const readSignal = cursor && signal ? AbortSignal.any([cursor, signal]) : (cursor || signal)
     if (!background) set({ phase: 'loading', error: null })
     try {
-      const result = await readBoard(boardETag, signal)
-      if (request !== latestRead || order < lastAcceptedRead || signal?.aborted) return
+      const result = await readBoard(boardETag, readSignal, undefined, watch)
+      if (cursor?.aborted) return true
+      if (request !== latestRead || order < lastAcceptedRead || signal?.aborted) return result.live
       if (result.unchanged) {
         if (state.phase !== 'ready') set({ phase: 'ready', error: null })
-        return
+        return result.live
       }
       acceptBoard(result.data, initial, result.etag, order)
+      return result.live
     } catch (error) {
+      // A late write receipt amended the displayed rows. Read the whole Host
+      // snapshot immediately even when its own cursor has stayed unchanged.
+      if (cursor?.aborted) return true
       if (request === latestRead && order >= lastAcceptedRead && !signal?.aborted && (!background || !state.cards.length)) {
         set({ phase: 'error', error: messageOf(error) })
       }
@@ -416,7 +442,7 @@ export function createBoardController(React, tr, clientServices) {
     // provides promoted roots, updated parent links and rewritten graph endpoints.
     latestRead++
     lastAcceptedRead = ++readOrder
-    boardETag = undefined
+    invalidateBoardETag()
     set({
       cards: data.deletedCard ? state.cards.filter(card => card.id !== cardId) : state.cards,
       threads: state.threads.filter(row => row.cardId !== cardId || (!data.deletedCard && !ids.has(row.id))),
@@ -549,52 +575,6 @@ export function createBoardController(React, tr, clientServices) {
       if (error.code === 'group_unavailable') composerAttempt = undefined
       set({ error: error.code === 'card_create_retired' ? tr('composerAlreadyDeleted') : messageOf(error) })
     }
-  }
-
-  function findCard(cardId) {
-    return state.cards.find((card) => card.id === cardId) ?? null
-  }
-
-  let indexedThreads
-  let threadsByCard
-  let sessionsByCard
-  const trees = new WeakMap()
-  function indexThreads() {
-    if (indexedThreads !== state.threads) {
-      const previous = threadsByCard
-      threadsByCard = new Map()
-      sessionsByCard = new Map()
-      for (const thread of state.threads) {
-        if (!threadsByCard.has(thread.cardId)) threadsByCard.set(thread.cardId, [])
-        threadsByCard.get(thread.cardId).push(thread)
-        if (thread.sessionId) {
-          if (!sessionsByCard.has(thread.cardId)) sessionsByCard.set(thread.cardId, [])
-          sessionsByCard.get(thread.cardId).push(thread)
-        }
-      }
-      for (const [cardId, rows] of threadsByCard) {
-        const old = previous?.get(cardId)
-        if (old?.length === rows.length && rows.every((row, i) => row === old[i])) threadsByCard.set(cardId, old)
-      }
-      indexedThreads = state.threads
-    }
-  }
-
-  const emptyThreads = Object.freeze([])
-  function getNodesFor(cardId) {
-    indexThreads()
-    return threadsByCard.get(cardId) ?? emptyThreads
-  }
-  function getBoardTree(card, rows = getNodesFor(card.id)) {
-    const cached = trees.get(card)
-    if (cached?.rows === rows) return cached.tree
-    const tree = buildNodeTree(card, rows)
-    trees.set(card, { rows, tree })
-    return tree
-  }
-  function getThreadsFor(cardId) {
-    indexThreads()
-    return sessionsByCard.get(cardId) ?? emptyThreads
   }
 
   function openCard(cardId, outlineTarget = null, canvasView = null) {
@@ -1042,7 +1022,7 @@ export function createBoardController(React, tr, clientServices) {
     stopArchiveNavigation(clientServices)
   }
   return {
-    getSnapshot, useStore, set, load, getNodesFor, getThreadsFor, getBoardTree, findCard, readLatestTurn,
+    getSnapshot, useStore, set, load, showToast, getNodesFor, getThreadsFor, getBoardTree, findCard, readLatestTurn,
     changeView, changeBoardStatus, openCanvas, leavePage, openCard, closeDrawer, changeDetailTab,
     openSession, openProject, followSessionArchives, isSessionArchived, filterGroup,
     elements, KIND_ORDER, splitNote, focusComposer, beginDrawerEdit, changeDrawerEdit, cancelDrawerEdit,

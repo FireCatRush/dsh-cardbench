@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import { buildNodeTree, cardRoot, nodePath, walkSubtree } from '../src/shared/node-tree.js'
-import { buildNetwork, nodePath as networkPath, wireRoute } from '../src/client/network-model.js'
+import { buildNetwork, nodePath as networkPath } from '../src/client/network-model.js'
+import { canvasConnections } from '../src/client/canvas-frames.js'
+import { wireRoute } from '../src/client/network-routing.js'
 import { nodeLineage } from '../src/host/tree.js'
 
 const card = { id: 'card', title: 'Renamed root', body: 'Content', groupId: 'research', status: 'active' }
@@ -60,7 +62,13 @@ const edges = [
   { id:'back', a:otherRoot, b:leafEnd, directed:true, rev:3 },
   { id:'to-root', a:leafEnd, b:{cardId:card.id,nodeId:card.id}, directed:true, rev:1 },
 ]
-const graph = buildNetwork([card,other], records, edges, new Set([card.id + '/' + branch.id]))
+function project(cards, threads, edges, folds) {
+  const graph = buildNetwork(cards, edges, folds, card => buildNodeTree(card, threads))
+  const visibleIds = new Set(cards.map(card => card.id))
+  const byKey = new Map(graph.boxes.flatMap(box => box.rows.map(row => [row.key, row])))
+  return { ...graph, ...canvasConnections({ graph, byKey }, visibleIds) }
+}
+const graph = project([card,other], records, edges, new Set([card.id + '/' + branch.id]))
 assert.equal(graph.links.length, 3)
 const outgoing = graph.links.find(link => link.edge.id === 'cross')
 const incoming = graph.links.find(link => link.edge.id === 'back')
@@ -74,7 +82,7 @@ assert.equal(networkPath(keptRow), 'Renamed root › archived › kept')
 assert.equal(keptRow.depth, nodes.get(kept.id).depth)
 assert.equal(graph.nodes.get(card.id + '/' + card.id).node.card, card)
 const archivedRoot = { ...binding, sessionId:null, archivedAt:created }
-const promotedGraph = buildNetwork([card], [archivedRoot,archived,kept], [], new Set())
+const promotedGraph = project([card], [archivedRoot,archived,kept], [], new Set())
 assert.equal(promotedGraph.nodes.get(card.id + '/' + card.id).writable, false)
 assert.equal(promotedGraph.nodes.get(card.id + '/' + kept.id).writable, true)
 assert.equal(promotedGraph.nodes.get(card.id + '/' + card.id).node.thread, archivedRoot)
@@ -87,8 +95,8 @@ const literal = row('literal', {title:'[#a1234] Plan',parentThreadId:card.id})
 const twinRows = [...twinBranches, ...twinLeaves, literal, row('other-leaf', {title:'Result', cardId:other.id})]
 const ends = twinLeaves.map(leaf => ({cardId:leaf.cardId,nodeId:leaf.id}))
 const twinEdges = [{id:'forward',a:ends[0],b:ends[1],directed:true}, {id:'reverse',a:ends[1],b:ends[0],directed:true}]
-const twinGraph = buildNetwork(twinCards, twinRows, twinEdges, new Set(['card/card']))
-const openTwins = buildNetwork([...twinCards].reverse(), [...twinRows].reverse(), twinEdges, new Set())
+const twinGraph = project(twinCards, twinRows, twinEdges, new Set(['card/card']))
+const openTwins = project([...twinCards].reverse(), [...twinRows].reverse(), twinEdges, new Set())
 const twinNode = id => twinGraph.nodes.get(card.id + '/' + id)
 assert.notEqual(twinNode(card.id).title, twinGraph.nodes.get('other/other').title)
 assert.equal(new Set([...twinBranches,literal].map(node => twinNode(node.id).title)).size, 3)
@@ -98,30 +106,30 @@ for (const [i,leaf] of twinLeaves.entries()) {
   assert.equal(twinNode(leaf.id).title, 'Result')
   assert.equal(networkPath(twinNode(leaf.id)), [twinNode(card.id).title,twinNode(twinBranches[i].id).title,'Result'].join(' › '))
 }
-const directions = twinNode(card.id).connections.map(link => networkPath(link.a) + ' → ' + networkPath(link.b))
+const directions = twinGraph.hidden.get('card/card').map(link => networkPath(link.a) + ' → ' + networkPath(link.b))
 assert.equal(new Set(directions).size, 2)
 
 assert.equal(openTwins.pairs.size, 1)
 const twoWay = [...openTwins.wires.values()][0]
-assert.equal(openTwins.wires.size, 1)
+assert.equal(openTwins.wires.length, 1)
 assert.deepEqual([twoWay.arrowStart, twoWay.arrowEnd, twoWay.links.length], [true, true, 2])
 assert.equal(twinGraph.pairs.size, 1)
-assert.equal(twinGraph.wires.size, 0)
-assert.equal(twinNode(card.id).hiddenInside, 2)
+assert.equal(twinGraph.wires.length, 0)
+assert.equal(twinGraph.hidden.get('card/card').length, 2)
 const outside = { cardId: other.id, nodeId: other.id }
-const joined = buildNetwork(twinCards, twinRows, [
+const joined = project(twinCards, twinRows, [
   { id: 'out', a: ends[0], b: outside, directed: true },
   { id: 'plain', a: outside, b: ends[1], directed: false },
 ], new Set(['card/card']))
 assert.equal(joined.pairs.size, 2)
 const proxy = [...joined.wires.values()][0]
-assert.equal(joined.wires.size, 1)
+assert.equal(joined.wires.length, 1)
 assert.deepEqual([proxy.links.length, proxy.arrowStart, proxy.arrowEnd, proxy.proxy], [2, false, true, true])
-assert.deepEqual([proxy.start.hiddenUndirected, proxy.start.hiddenOut, proxy.start.hiddenIn], [1, 1, 0])
-const plain = buildNetwork(twinCards, twinRows, [{id:'plain', a:outside, b:ends[1], directed:false}], new Set())
+assert.deepEqual(joined.hidden.get('card/card').map(link => link.edge.id), ['out', 'plain'])
+const plain = project(twinCards, twinRows, [{id:'plain', a:outside, b:ends[1], directed:false}], new Set())
 const plainWire = [...plain.wires.values()][0]
 assert.deepEqual([plainWire.arrowStart, plainWire.arrowEnd], [false, false])
-const legacy = buildNetwork(twinCards, twinRows, [{id:'old', a:outside, b:ends[1]}], new Set())
+const legacy = project(twinCards, twinRows, [{id:'old', a:outside, b:ends[1]}], new Set())
 assert.deepEqual([...legacy.wires.values()].map(w => [w.arrowStart, w.arrowEnd]), [[false, false]])
 
 // Inspect the SVG segments generated for exposed ports. Paths must still
@@ -167,7 +175,7 @@ for (let i = 0; i < 12000; i++) deepRows.push(row(String(i), {parentThreadId:i ?
 const deep = buildNodeTree(card, deepRows)
 assert.equal(deep.nodes.get('11999').depth, deepRows.length)
 assert.equal([...walkSubtree(deep.root)].length, deepRows.length + 1)
-const foldedDeep = buildNetwork([card], deepRows, [], new Set(['card/card']))
+const foldedDeep = project([card], deepRows, [], new Set(['card/card']))
 assert.equal(foldedDeep.boxes[0].rows.length, 1)
 assert.equal(networkPath(foldedDeep.nodes.get('card/11999')).split(' › ').length, deepRows.length + 1)
 console.log('OK: card root, stable parent paths, legacy forks, orphan/cycle repair, distinct graph paths and deep subtrees')

@@ -1,4 +1,4 @@
-import { endpointKey, nodePath } from '../network-model.js'
+import { endpointKey, nodePath, pairKey } from '../network-model.js'
 
 /** Edits use actual endpoints and revisions even when a visible path represents several links. */
 export function createCanvasRelations({ React, tr, controller }) {
@@ -11,7 +11,7 @@ export function createCanvasRelations({ React, tr, controller }) {
     controller.useStore(s => s.archiveOperations)
     controller.useStore(s => s.deletions)
     const [picked, select] = React.useState(null)
-    const [all, setAll] = React.useState(false)
+    const [all, setAll] = React.useState(true)
     const [directed, setDirected] = React.useState(true)
     const [source, setSource] = React.useState(null)
     const [list, setList] = React.useState(null)
@@ -26,6 +26,7 @@ export function createCanvasRelations({ React, tr, controller }) {
       edges.some(edge => edge.id === undo.id && edge.deleted && edge.rev === undo.rev) &&
       !graph.links.some(link => link.directed !== (undo.directed === true) &&
         (link.a === undoA && link.b === undoB || link.a === undoB && link.b === undoA))
+    const undoNotice = canUndo && (tr('netRemoved') + ' · ' + undoA.title + (undo.directed ? ' → ' : ' — ') + undoB.title)
     // A position write briefly locks the card. It does not change the chosen endpoint.
     const blocked = Boolean(source && (!supports || !pending?.writable || !visibleIds.has(pending.endpoint.cardId)))
     React.useEffect(() => {
@@ -39,7 +40,10 @@ export function createCanvasRelations({ React, tr, controller }) {
         const receipt = await controller.changeEdge(verb, a.endpoint, b.endpoint, revision, type)
         if (!live.current || !receipt) return
         const removed = verb === 'removeEdge'
-        setNotice(tr(removed ? (receipt.changed ? 'netRemoved' : 'netAlreadyRemoved') : (receipt.changed ? 'netAdded' : 'netExists')))
+        const result = tr(removed ? (receipt.changed ? 'netRemoved' : 'netAlreadyRemoved') : (receipt.changed ? 'netAdded' : 'netExists'))
+        const message = result + ' · ' + a.title + (type ? ' → ' : ' — ') + b.title
+        setNotice('')
+        if (!removed || !receipt.changed) controller.showToast(message)
         if (receipt.changed) setUndo(removed ? receipt.edge : null)
       } catch (error) { if (live.current) setNotice(error?.message || tr('errGeneric')) }
     }
@@ -48,12 +52,16 @@ export function createCanvasRelations({ React, tr, controller }) {
       setSource(null)
       select(from)
       if (unavailable(a) || unavailable(b)) { setNotice(tr('networkWriteBlocked')); return }
-      if (a === b) { setNotice(tr('netChooseDifferent')); return }
-      const pair = graph.pairs.get(from < to ? from + '|' + to : to + '|' + from)
-      if (pair?.links.some(link => link.directed !== directed)) {
+      if (a === b) { setNotice(''); return }
+      const pair = graph.pairs.get(pairKey(from, to))
+      if (pair?.some(link => link.directed !== directed)) {
         setNotice(tr(directed ? 'netTypeConflictDirected' : 'netTypeConflictUndirected')); return
       }
-      if (pair?.links.some(link => !directed || link.a === a)) { setNotice(tr('netExists')); return }
+      if (pair?.some(link => !directed || link.a === a)) {
+        setNotice('')
+        controller.showToast(tr('netExists') + ' · ' + a.title + (directed ? ' → ' : ' — ') + b.title)
+        return
+      }
       void write('addEdge', a, b, undefined, directed)
     }
     function start(row) {
@@ -67,11 +75,11 @@ export function createCanvasRelations({ React, tr, controller }) {
       setList(links ? links.map(link => link.edge.id) : 'all')
     }
     function restore(view) {
-      setAll(Boolean(view.all)); setDirected(view.directed !== false)
+      setAll(view.all !== false); setDirected(view.directed !== false)
       setList(view.list ?? null); setSource(null); setNotice('')
     }
     return { picked, pick, all, setAll, directed, setDirected, source, pending, start, connect, supports, unavailable,
-      cancel: () => { setSource(null); setNotice('') }, list, show, close: () => setList(null), notice, canUndo,
+      cancel: () => { setSource(null); setNotice('') }, list, show, close: () => setList(null), notice: notice || undoNotice, canUndo,
       remove: link => write('removeEdge', link.a, link.b, link.edge.rev, link.directed),
       undo: () => write('addEdge', undoA, undoB, undo.rev, undo.directed === true), restore }
   }

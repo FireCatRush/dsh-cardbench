@@ -81,6 +81,8 @@ ctx.effect(() =>
 
 `GET /api/cardbench/cards` 返回包括归档记录在内的白板快照。收到 `ETag` 后，可以在下次读取同一份完整快照时通过 `If-None-Match` 发送原值。返回 304 时沿用缓存，200 时采用新快照及其 ETag。
 
+在 0.0.4 中，需要持续跟随白板的调用方可加 `Prefer: wait=8`。Host 在 `Preference-Applied: wait=8` 中确认支持。修订相同时，Host 等待变更，最多 8 秒。发生变更后返回新快照，等待到期且修订相同时返回 304。两种响应都可接着发起下一次条件读取。窗口隐藏时可取消请求，恢复时重新读取。旧 Host 或代理未返回确认头时，调用方应间隔轮询。
+
 | 快照字段 | 常用字段与读取方式 |
 | --- | --- |
 | `cards`、`kinds` | 卡片含 `id`、`title`、`body`、`kind`、`status`、`rev` 和可选的 `blocks`。`kinds` 列出 `idea`、`reference`、`reminder`。 |

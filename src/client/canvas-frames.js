@@ -1,29 +1,28 @@
-import { buildNetwork, endpointKey } from './network-model.js'
+import { buildNetwork, endpointKey, pairKey } from './network-model.js'
 import { wireRoute } from './network-routing.js'
 
 export const frameWidth = 244
 export const noteHeight = 166
 const rowHeight = 44
-const rootHeader = 148
-const gutter = 6
+const indent = 8
 
 // The DOM uses these same world-space measurements. Zoom, pan and pointer drags
 // do not require measuring every nested control again.
-export function buildCanvasFrames(cards, threads, edges, getTree, overrides, branch, coarse = false) {
+export function buildCanvasFrames(cards, edges, getTree, overrides, branch) {
   const folded = new Set()
   for (const card of cards) {
-    if (card.status !== 'active' && !card.pendingAction) continue
+    if (card.status !== 'active') continue
     const { nodes } = getTree(card)
     const origin = branch?.cardId === card.id ? nodes.get(branch.nodeId) : null
     for (const node of nodes.values()) {
       if (!node.children.length) continue
       const key = endpointKey({ cardId: card.id, nodeId: node.id })
-      if (overrides.get(key) ?? node.depth >= (origin?.depth ?? 0) + 2) folded.add(key)
+      if (overrides.get(key) ?? (!origin || node.depth > origin.depth)) folded.add(key)
     }
     // A branch can be reached directly from a deeper breadcrumb or a proxy.
     for (let node = origin?.parent; node; node = node.parent) folded.delete(endpointKey({ cardId: card.id, nodeId: node.id }))
   }
-  const graph = buildNetwork(cards, threads, edges, folded, getTree)
+  const graph = buildNetwork(cards, edges, folded, getTree)
   const frames = new Map(), byKey = new Map()
   for (const { card, rows } of graph.boxes) {
     for (const row of rows) {
@@ -32,10 +31,8 @@ export function buildCanvasFrames(cards, threads, edges, getTree, overrides, bra
       if (branch && !parent && !isOrigin) continue
       const boardRoot = !branch && !parent
       const depth = parent ? parent.depth + 1 : 0
-      const doubleRow = coarse && !boardRoot && row.hasChildren
       const frame = { row, depth, children: [], top: 0, inset: 0, absTop: 0, absInset: 0,
-        head: boardRoot ? (row.hasChildren ? rootHeader : noteHeight) : (doubleRow ? 2 : 1) * rowHeight,
-        doubleRow, boardRoot }
+        head: boardRoot ? noteHeight : rowHeight, boardRoot }
       if (parent) parent.children.push(frame)
       else frames.set(card.id, frame)
       byKey.set(row.key, frame)
@@ -49,8 +46,8 @@ export function buildCanvasFrames(cards, threads, edges, getTree, overrides, bra
     let height = frame.head
     for (const child of frame.children) {
       child.top = height
-      child.inset = child.depth <= 5 ? gutter : 0
-      height += child.height + gutter
+      child.inset = child.depth <= 3 ? indent : 0
+      height += child.height
     }
     frame.height = height
   }
@@ -64,7 +61,7 @@ export function buildCanvasFrames(cards, threads, edges, getTree, overrides, bra
 }
 
 export function canvasConnections(model, visibleIds, selectedKey = null, showAll = true) {
-  const wires = [], hidden = new Map()
+  const wires = new Map(), hidden = new Map()
   const displayed = row => visibleIds.has(row.endpoint.cardId) && model.byKey.has(row.key)
   const relevant = link => showAll || [link.a, link.b, link.start, link.end].some(row => row.key === selectedKey)
   for (const link of model.graph.links) {
@@ -76,16 +73,16 @@ export function canvasConnections(model, visibleIds, selectedKey = null, showAll
       hidden.get(shown.key).push(link)
       recorded.add(shown.key)
     }
+    const { start, end } = link
+    if (start === end || !displayed(start) || !displayed(end)) continue
+    const key = pairKey(start.key, end.key)
+    if (!wires.has(key)) wires.set(key, { key, start, end, arrowStart: false, arrowEnd: false, proxy: false, links: [] })
+    const wire = wires.get(key)
+    wire.links.push(link)
+    if (link.directed) wire[end === wire.end ? 'arrowEnd' : 'arrowStart'] = true
+    if (start !== link.a || end !== link.b) wire.proxy = true
   }
-  for (const wire of model.graph.wires.values()) {
-    if (!displayed(wire.start) || !displayed(wire.end)) continue
-    if (showAll) { wires.push(wire); continue }
-    const links = wire.links.filter(relevant)
-    if (links.length) wires.push({ ...wire, links,
-      arrowStart: links.some(link => link.directed && link.end === wire.start),
-      arrowEnd: links.some(link => link.directed && link.end === wire.end) })
-  }
-  return { wires, hidden }
+  return { wires: [...wires.values()], hidden }
 }
 
 export function canvasWirePath(wire, frames, places, index) {
@@ -94,13 +91,18 @@ export function canvasWirePath(wire, frames, places, index) {
   function anchor(row, place) {
     const frame = frames.get(row.key)
     return { x: place.x + place.width - frame.absInset,
-      y: place.y + frame.absTop + (frame.boardRoot ? frame.head - rowHeight / 2 : rowHeight / 2) }
+      y: place.y + frame.absTop + frame.head / 2 }
   }
   const start = anchor(wire.start, a), end = anchor(wire.end, b)
   const p = { x: a.x + a.width, y: start.y, side: 1 }
   const q = { x: b.x + b.width, y: end.y, side: 1 }
   const route = wireRoute(p, q, { boxes: places }, index, false, false)
-  if (route) return `M ${start.x} ${start.y} L ${route.d.slice(2)} L ${end.x} ${end.y}`
+  if (route) {
+    // Roots already sit on the boundary. Only inset child ports need a
+    // connector; a zero-length final segment gives an arrow no tangent.
+    const path = start.x === p.x ? route.d : `M ${start.x} ${start.y} L ${route.d.slice(2)}`
+    return end.x === q.x ? path : `${path} L ${end.x} ${end.y}`
+  }
   // A manually overlapped card can completely enclose a port.
   const arm = Math.max(30, Math.abs(end.x - start.x) / 2)
   return `M ${start.x} ${start.y} C ${start.x + arm} ${start.y}, ${end.x + arm} ${end.y}, ${end.x} ${end.y}`

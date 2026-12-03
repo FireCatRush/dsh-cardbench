@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto'
-import { DOMAIN, ERRORS, ROUTES } from '../shared/protocol.js'
+import { setTimeout as delay } from 'node:timers/promises'
+import { BOARD_WAIT_SECONDS, DOMAIN, ERRORS, ROUTES } from '../shared/protocol.js'
+import { changeCounter } from './board-changes.js'
 import { BoardError, invalid } from './errors.js'
 import { publicBoardResult } from './discussion-journal.js'
 
@@ -81,20 +83,37 @@ async function dispatch(board, request) {
 
 /** Register each admitted Fetch endpoint independently using the shared board service. */
 export function registerRoutes(ctx, withBoard) {
-  const instanceId = randomUUID()
-  let revision = 0
-  ctx.on?.('domain/changed', change => { if (change.domain === DOMAIN.name) revision++ })
+  const instance = randomUUID()
+  const durable = changeCounter()
+  ctx.on?.('domain/changed', event => {
+    if (event.domain === DOMAIN.name) durable.changed()
+  })
+  const lifetime = new AbortController()
+  ctx.effect(() => () => lifetime.abort(), 'cardbench: release waiting board reads')
   async function readCards(board, request) {
     const nodeId = new URL(request.url).searchParams.get('nativeStatusFor')
     if (nodeId !== null) {
       const nativeArchiveStatus = await board.nativeArchiveStatus(nodeId)
       return json(200, { ok: true, ...board.snapshot(), nativeArchiveStatus })
     }
-    const etag = '"' + instanceId + '.' + revision + '.' + (board.archiveRevision ?? 0) + '"'
-    if (ctx.on && request.headers.get('if-none-match') === etag) {
-      return new Response(null, { status: 304, headers: { etag, 'cache-control': 'no-store' } })
+    const { archiveActivity } = board
+    const etag = () => '"' + instance + '.' + durable.revision + '.' + (archiveActivity?.revision ?? 0) + '"'
+    const previous = request.headers.get('if-none-match')
+    const preference = 'wait=' + BOARD_WAIT_SECONDS
+    const live = ctx.on && request.headers.get('prefer') === preference
+    if (live && previous === etag()) {
+      const untilChange = AbortSignal.any([request.signal, lifetime.signal, durable.signal, archiveActivity.signal])
+      try { await delay(BOARD_WAIT_SECONDS * 1000, undefined, { signal: untilChange }) }
+      catch (error) { if (!untilChange.aborted) throw error }
+      request.signal.throwIfAborted()
+      lifetime.signal.throwIfAborted()
     }
-    return json(200, { ok: true, ...board.snapshot() }, ctx.on ? { etag } : {})
+    const headers = ctx.on ? { etag: etag() } : {}
+    if (live) headers['preference-applied'] = preference
+    if (headers.etag && previous === headers.etag) {
+      return new Response(null, { status: 304, headers: { ...headers, 'cache-control': 'no-store' } })
+    }
+    return json(200, { ok: true, ...board.snapshot() }, headers)
   }
   const routes = [
     { path: ROUTES.cards, method: 'GET', handle: readCards },

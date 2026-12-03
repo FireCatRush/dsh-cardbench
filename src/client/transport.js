@@ -1,4 +1,4 @@
-import { ROUTES } from '../shared/protocol.js'
+import { BOARD_WAIT_SECONDS, ROUTES } from '../shared/protocol.js'
 
 function isTextRecord(record) {
   return Number.isSafeInteger(record?.seq) && typeof record.text === 'string'
@@ -52,15 +52,17 @@ export function createTransport(tr) {
     return decode(await request(path, options), options?.signal)
   }
 
-  async function readBoard(etag, signal, nativeStatusFor) {
+  async function readBoard(etag, signal, nativeStatusFor, watch = false) {
     const deadline = globalThis.AbortSignal?.timeout(12000)
     const readSignal = signal && deadline ? AbortSignal.any([signal, deadline]) : (signal || deadline)
     const path = nativeStatusFor ? ROUTES.cards + '?' + new URLSearchParams({ nativeStatusFor }) : ROUTES.cards
-    const response = await request(path, {
-      cache: 'no-store', headers: etag && !nativeStatusFor ? { 'if-none-match': etag } : {}, signal: readSignal,
-    })
-    if (response.status === 304) return { unchanged: true }
-    return { data: await decode(response, readSignal), etag: response.headers?.get('etag') }
+    const headers = etag && !nativeStatusFor ? { 'if-none-match': etag } : {}
+    const preference = 'wait=' + BOARD_WAIT_SECONDS
+    if (watch) headers.prefer = preference
+    const response = await request(path, { cache: 'no-store', headers, signal: readSignal })
+    const live = watch && response.headers?.get('preference-applied') === preference
+    if (response.status === 304) return { unchanged: true, live }
+    return { data: await decode(response, readSignal), etag: response.headers?.get('etag'), live }
   }
 
   function messageOf(error) {

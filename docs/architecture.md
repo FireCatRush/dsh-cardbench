@@ -7,15 +7,18 @@ Cardbench 在 DSH 中提供白板。客户端绘制卡片、大纲和关系图�
 ```mermaid
 flowchart LR
     Views["白板、卡片详情、大纲、画布"] --> Client["客户端控制器"]
-    Client --> Trees["按卡缓存的 buildNodeTree"]
-    Trees --> Preview["直接子节点预览与卡片大纲"]
+    Client --> Model["board-model 按卡索引快照"]
+    Model --> Trees["按卡缓存的 buildNodeTree"]
+    Trees --> Preview["子节点计数与卡片大纲"]
     Trees --> Projection["真实端点与可见祖先投影"]
-    Projection --> Frames["同一画布中的嵌套框和关系线"]
+    Projection --> Frames["卡片、缩进节点行与关联线"]
     Client -->|HTTP| Routes["Host 路由"]
     Routes --> Board["board"]
     Agent["DSH Agent 工具 cardbench"] --> Board
     Producer["其他 Host 插件"] -->|cardbenchBlocks| Board
     Board --> Domain["Cardbench 存储域"]
+    Domain -->|domain/changed| Changes["board-changes 快照修订"]
+    Changes -->|唤醒等待的读取| Routes
     Board --> Native["DSH 工作区与会话服务"]
     Client -->|打开已有会话| Nav["DSH 会话界面"]
     Versions["版本面板"] -->|刷新目录、准备所选安装包| Catalog["Host 正式发布目录与校验缓存"]
@@ -51,15 +54,15 @@ flowchart LR
 
 每张卡是一棵树，根节点的 `nodeId` 等于 `card.id`。子节点的 `thread.id` 是稳定身份，`cardId` 指明所属卡，`parentThreadId` 决定大纲层级，`sessionId` 绑定 DSH 讨论。大纲、关系图和删除预览使用共享树模型，从父子关系生成路径和后代集合。[节点树](../src/shared/node-tree.js)
 
-网格预览、卡片大纲和画布通过控制器按卡读取同一棵归一化树。卡片对象及该卡节点数组共同决定缓存是否可复用。完整快照读回后，客户端复用未改动的记录和数组。读取途中收到的写入回执按修订合并，已确认删除的记录在这次读取中继续缺席。[快照合并](../src/client/board-read.js) · [控制器](../src/client/controller.js)
+网格、并排、大纲和画布共用按卡索引。索引从 Host 快照派生根卡、节点列表、绑定的讨论和大纲树。卡片对象及该卡节点数组共同决定缓存是否可复用。完整快照读回后，客户端复用未改动的记录和数组。读取途中收到的写入回执按修订合并，已确认删除的记录在这次读取中继续缺席。[按卡索引](../src/client/board-model.js) · [快照合并](../src/client/board-read.js)
 
-网格预览列出直接活动子节点，卡片大纲保留完整的父子路径和归档信息。详情在「卡片概览」与「节点大纲」间切换时保留选择和未提交表单。画布用 `{cardId,nodeId}` 指定大纲行，详情在画布上方打开。返回同一节点时保留原视野；在大纲中选了另一个节点可直接定位新端点。旧会话恢复到关系图时会进入活动画布。
+网格与并排卡片显示直接活动子节点数量，卡片大纲保留完整的父子路径和归档信息。详情在「卡片概览」与「节点大纲」间切换时保留选择和未提交表单。画布用 `{cardId,nodeId}` 指定大纲行，详情在画布上方打开。返回同一节点时保留原视野；在大纲中选了另一个节点可直接定位新端点。旧会话恢复到关系图时会进入活动画布。
 
 关联的两个端点都使用 `{cardId, nodeId}`，可以指向卡根或子节点。有向边从 `a` 指向 `b`。反向边有独立的身份和修订号，两条同时存在时共用一条双箭头线。无向边按端点对确定身份，交换端点仍对应同一条记录。Host 在两张卡的写锁内检查类型，确保一对端点的活动连接只用一种类型。跨卡关联和有向环均受支持。[画布写入](../src/host/canvas.js)
 
 关系图把隐藏端点映射到可见祖先。两端落在同一折叠节点的关联汇入该节点的计数和列表。展开、折叠或缩放只改变显示，解除操作始终针对真实端点和具体的关联类型。[关系图投影](../src/client/network-model.js)
 
-统一画布沿用自由画布的根坐标。子框由可见树计算高度、缩进与端点坐标。按节点或全板显示的同卡线和跨卡线使用同一投影。分组、搜索、临时显示一个筛选外的端点都属于窗口状态。拖卡按动画帧绘制预览，放下时只提交一次根位置和起始修订。另一窗口已修改该位置时，Host 返回当前坐标和修订。宽窄屏旧关系图的浏览器坐标不参与共享位置计算，网格和并排继续使用原来的本地顺序。[画布](../src/client/views/free-canvas.js) · [嵌套框投影](../src/client/canvas-frames.js) · [关联操作](../src/client/views/canvas-relations.js)
+画布从 Host 读取手动保存的根坐标，按可见树计算节点行高、缩进和端口坐标。未摆放的卡在各自列内避开已摆放的卡和展开的分支。绘图时按当前可见端点聚合同卡及跨卡关系，生成线条、箭头和隐藏计数。分组、搜索、折叠、接线草稿和视野属于当前窗口。拖卡和接线按动画帧绘制预览，放手提交一次位置，选完两个端口提交一次关联。位置写入携带起始修订，冲突时 Host 返回当前坐标和修订。[画布](../src/client/views/free-canvas.js) · [节点和连线布局](../src/client/canvas-frames.js) · [关联操作](../src/client/views/canvas-relations.js)
 
 ## 从节点进入讨论
 
@@ -100,7 +103,7 @@ sequenceDiagram
 
 ### 并发写入
 
-Host 按所属卡串行处理修改节点、讨论和归档等操作。跨卡连线按固定次序取得两张卡的锁。更新正文使用 `card.rev`，移动卡片使用 `position.rev`。客户端另行登记当前动作占用的资源，用户等待一张卡的回执时仍可操作其他卡。可见白板用 ETag 检查变更，收到新快照时更新界面。[Host 队列](../src/host/board.js) · [面板资源](../src/client/operations.js) · [白板刷新](../src/client/board-refresh.js)
+Host 按所属卡串行处理修改节点、讨论和归档等操作。跨卡连线按固定次序取得两张卡的锁。更新正文使用 `card.rev`，移动卡片使用 `position.rev`。客户端另行登记当前动作占用的资源，用户等待一张卡的回执时仍可操作其他卡。可见面板发起带 ETag 的有限等待。存储变更或归档活动变化会唤醒等待者，各窗口独立合并同一宿主的新快照。隐藏或卸载时取消监听，恢复后重新核对。旧 Host 使用定时读取。[Host 队列](../src/host/board.js) · [面板资源](../src/client/operations.js) · [白板刷新](../src/client/board-refresh.js)
 
 ### 归档与恢复
 

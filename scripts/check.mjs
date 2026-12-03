@@ -300,6 +300,7 @@ async function checkConcurrentCardEdits() {
 }
 await checkConcurrentCardEdits()
 await import('./check-board-reads.mjs')
+await import('./check-board-live.mjs')
 console.log('OK: concurrent edits and renames retain drafts; over-limit notes keep the complete text until corrected')
 
 async function checkNodeArchives() {

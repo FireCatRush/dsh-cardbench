@@ -373,10 +373,9 @@ export function createDetailView({ React, controller, tr, format, CardBody, note
       const board = controller.elements.board
       const tile = board?.querySelector('[data-cb-card="' + CSS.escape(cardId) + '"]')
       const origin = initialTarget?.nodeId
-      const preview = origin && (tile?.querySelector('[data-child-node="' + CSS.escape(origin) + '"]') ||
-        board?.querySelector('[data-canvas-open="' + CSS.escape(cardId + '/' + origin) + '"]') ||
-        (origin === cardId && tile?.querySelector('.cb-child-count')))
-      const opener = preview || tile?.querySelector('.cb-note-open')
+      const nodeOpener = origin && (board?.querySelector('[data-canvas-open="' + CSS.escape(cardId + '/' + origin) + '"]') ||
+        (origin === cardId && tile?.querySelector('[data-child-outline]')))
+      const opener = nodeOpener || tile?.querySelector('.cb-note-open')
       if (!fromNode.current) closeButton.current.focus({ preventScroll: true })
       return () => {
         const next = getSnapshot()

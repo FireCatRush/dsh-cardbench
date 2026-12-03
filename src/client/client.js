@@ -285,6 +285,7 @@
   var MAX_BODY = 4e3;
   var MAX_MESSAGE = 4e3;
   var MAX_THREAD_TITLE = 120;
+  var BOARD_WAIT_SECONDS = 8;
   var ROUTES = {
     cards: "/api/cardbench/cards",
     dispatch: "/api/cardbench/dispatch",
@@ -339,17 +340,17 @@
     async function api(path, options) {
       return decode(await request(path, options), options?.signal);
     }
-    async function readBoard(etag, signal, nativeStatusFor) {
+    async function readBoard(etag, signal, nativeStatusFor, watch = false) {
       const deadline = globalThis.AbortSignal?.timeout(12e3);
       const readSignal = signal && deadline ? AbortSignal.any([signal, deadline]) : signal || deadline;
       const path = nativeStatusFor ? ROUTES.cards + "?" + new URLSearchParams({ nativeStatusFor }) : ROUTES.cards;
-      const response = await request(path, {
-        cache: "no-store",
-        headers: etag && !nativeStatusFor ? { "if-none-match": etag } : {},
-        signal: readSignal
-      });
-      if (response.status === 304) return { unchanged: true };
-      return { data: await decode(response, readSignal), etag: response.headers?.get("etag") };
+      const headers = etag && !nativeStatusFor ? { "if-none-match": etag } : {};
+      const preference = "wait=" + BOARD_WAIT_SECONDS;
+      if (watch) headers.prefer = preference;
+      const response = await request(path, { cache: "no-store", headers, signal: readSignal });
+      const live = watch && response.headers?.get("preference-applied") === preference;
+      if (response.status === 304) return { unchanged: true, live };
+      return { data: await decode(response, readSignal), etag: response.headers?.get("etag"), live };
     }
     function messageOf(error) {
       if (error?.status === 401) return tr("errAuth");
@@ -806,6 +807,57 @@
     }
   }
 
+  // src/client/board-model.js
+  var empty = Object.freeze([]);
+  function createBoardModel(getSnapshot) {
+    let cards;
+    let cardsById;
+    let threads;
+    let nodesByCard = /* @__PURE__ */ new Map();
+    const outlines = /* @__PURE__ */ new WeakMap();
+    const discussions = /* @__PURE__ */ new WeakMap();
+    function findCard(id) {
+      const rows = getSnapshot().cards;
+      if (cards !== rows) {
+        cardsById = new Map(rows.map((card) => [card.id, card]));
+        cards = rows;
+      }
+      return cardsById.get(id) ?? null;
+    }
+    function getNodesFor(cardId) {
+      const rows = getSnapshot().threads;
+      if (threads !== rows) {
+        const next = /* @__PURE__ */ new Map();
+        for (const row of rows) {
+          if (!next.has(row.cardId)) next.set(row.cardId, []);
+          next.get(row.cardId).push(row);
+        }
+        for (const [id, nodes] of next) {
+          const previous = nodesByCard.get(id);
+          if (previous?.length === nodes.length && nodes.every((node, i) => node === previous[i])) {
+            next.set(id, previous);
+          }
+        }
+        nodesByCard = next;
+        threads = rows;
+      }
+      return nodesByCard.get(cardId) ?? empty;
+    }
+    function getThreadsFor(cardId) {
+      const nodes = getNodesFor(cardId);
+      if (!discussions.has(nodes)) discussions.set(nodes, nodes.filter((thread) => thread.sessionId));
+      return discussions.get(nodes);
+    }
+    function getBoardTree(card, rows = getNodesFor(card.id)) {
+      const cached = outlines.get(card);
+      if (cached?.rows === rows) return cached.tree;
+      const tree = buildNodeTree(card, rows);
+      outlines.set(card, { rows, tree });
+      return tree;
+    }
+    return { findCard, getNodesFor, getThreadsFor, getBoardTree };
+  }
+
   // src/client/board-read.js
   function sameJson(a, b, depth = 0) {
     if (a === b) return true;
@@ -864,6 +916,12 @@
     }
     const listeners = /* @__PURE__ */ new Set();
     let boardETag;
+    let waitingCursor;
+    function invalidateBoardETag() {
+      boardETag = void 0;
+      waitingCursor?.abort();
+      waitingCursor = void 0;
+    }
     const navigationKey = "dsh-cardbench.navigation.v1";
     let navigation;
     try {
@@ -910,6 +968,7 @@
     function getSnapshot() {
       return state;
     }
+    const { findCard, getNodesFor, getThreadsFor, getBoardTree } = createBoardModel(getSnapshot);
     function subscribe(listener) {
       listeners.add(listener);
       return () => listeners.delete(listener);
@@ -918,7 +977,7 @@
     function set(patch) {
       if (disposed) return;
       if (patch.composer === "" && state.composer !== "") composerAttempt = void 0;
-      if (boardETag && boardTables.some((key) => Object.hasOwn(patch, key) && patch[key] !== state[key])) boardETag = void 0;
+      if (boardETag && boardTables.some((key) => Object.hasOwn(patch, key) && patch[key] !== state[key])) invalidateBoardETag();
       const scopeChanged = state.revealedCardId && ["query", "groupFilter", "view", "boardStatus"].some((key) => Object.hasOwn(patch, key) && patch[key] !== state[key]);
       state = { ...state, ...scopeChanged ? { revealedCardId: null, canvasTarget: null } : {}, ...patch };
       for (const listener of [...listeners]) listener();
@@ -1132,22 +1191,43 @@
         else if (outcome !== "unknown" && outcome !== state.archiveChecks[id]?.outcome) rememberArchive(id, target, outcome);
       }
     }
-    let latestRead = 0;
-    async function load({ background = false, signal } = {}) {
-      if (background && state.phase === "loading") return;
+    let latestRead = 0, foregroundRead;
+    async function load(options = {}) {
+      if (options.background && foregroundRead) {
+        if (options.watch) {
+          await foregroundRead;
+          return true;
+        }
+        return;
+      }
+      const reading = readSnapshot(options);
+      if (options.background) return reading;
+      foregroundRead = reading;
+      try {
+        return await reading;
+      } finally {
+        if (foregroundRead === reading) foregroundRead = void 0;
+      }
+    }
+    async function readSnapshot({ background = false, signal, watch = false }) {
       const request = ++latestRead;
       const order = ++readOrder;
       const initial = state;
+      const cursor = watch && boardETag ? (waitingCursor ??= new AbortController()).signal : null;
+      const readSignal = cursor && signal ? AbortSignal.any([cursor, signal]) : cursor || signal;
       if (!background) set({ phase: "loading", error: null });
       try {
-        const result = await readBoard(boardETag, signal);
-        if (request !== latestRead || order < lastAcceptedRead || signal?.aborted) return;
+        const result = await readBoard(boardETag, readSignal, void 0, watch);
+        if (cursor?.aborted) return true;
+        if (request !== latestRead || order < lastAcceptedRead || signal?.aborted) return result.live;
         if (result.unchanged) {
           if (state.phase !== "ready") set({ phase: "ready", error: null });
-          return;
+          return result.live;
         }
         acceptBoard(result.data, initial, result.etag, order);
+        return result.live;
       } catch (error) {
+        if (cursor?.aborted) return true;
         if (request === latestRead && order >= lastAcceptedRead && !signal?.aborted && (!background || !state.cards.length)) {
           set({ phase: "error", error: messageOf(error) });
         }
@@ -1198,7 +1278,7 @@
       const removed = (end) => end.cardId === cardId && (data.deletedCard || ids.has(end.nodeId));
       latestRead++;
       lastAcceptedRead = ++readOrder;
-      boardETag = void 0;
+      invalidateBoardETag();
       set({
         cards: data.deletedCard ? state.cards.filter((card) => card.id !== cardId) : state.cards,
         threads: state.threads.filter((row) => row.cardId !== cardId || !data.deletedCard && !ids.has(row.id)),
@@ -1313,49 +1393,6 @@
         if (error.code === "group_unavailable") composerAttempt = void 0;
         set({ error: error.code === "card_create_retired" ? tr("composerAlreadyDeleted") : messageOf(error) });
       }
-    }
-    function findCard(cardId) {
-      return state.cards.find((card) => card.id === cardId) ?? null;
-    }
-    let indexedThreads;
-    let threadsByCard;
-    let sessionsByCard;
-    const trees = /* @__PURE__ */ new WeakMap();
-    function indexThreads() {
-      if (indexedThreads !== state.threads) {
-        const previous = threadsByCard;
-        threadsByCard = /* @__PURE__ */ new Map();
-        sessionsByCard = /* @__PURE__ */ new Map();
-        for (const thread of state.threads) {
-          if (!threadsByCard.has(thread.cardId)) threadsByCard.set(thread.cardId, []);
-          threadsByCard.get(thread.cardId).push(thread);
-          if (thread.sessionId) {
-            if (!sessionsByCard.has(thread.cardId)) sessionsByCard.set(thread.cardId, []);
-            sessionsByCard.get(thread.cardId).push(thread);
-          }
-        }
-        for (const [cardId, rows] of threadsByCard) {
-          const old = previous?.get(cardId);
-          if (old?.length === rows.length && rows.every((row, i) => row === old[i])) threadsByCard.set(cardId, old);
-        }
-        indexedThreads = state.threads;
-      }
-    }
-    const emptyThreads = Object.freeze([]);
-    function getNodesFor(cardId) {
-      indexThreads();
-      return threadsByCard.get(cardId) ?? emptyThreads;
-    }
-    function getBoardTree(card, rows = getNodesFor(card.id)) {
-      const cached = trees.get(card);
-      if (cached?.rows === rows) return cached.tree;
-      const tree = buildNodeTree(card, rows);
-      trees.set(card, { rows, tree });
-      return tree;
-    }
-    function getThreadsFor(cardId) {
-      indexThreads();
-      return sessionsByCard.get(cardId) ?? emptyThreads;
     }
     function openCard(cardId, outlineTarget = null, canvasView = null) {
       const card = findCard(cardId);
@@ -1772,6 +1809,7 @@
       useStore,
       set,
       load,
+      showToast,
       getNodesFor,
       getThreadsFor,
       getBoardTree,
@@ -2146,36 +2184,43 @@
       const message = error;
       return message ? h("p", { className: "cb-note-error", role: "alert" }, message) : null;
     }
-    function ChildPreview({ card, compact }) {
-      const children = activeChildren(controller.getBoardTree(card).root);
-      if (!children.length) return null;
-      const open = (nodeId) => openCard(card.id, { cardId: card.id, nodeId });
-      if (compact) return h(
-        "button",
-        { type: "button", className: "cb-child-count", onClick: () => open(card.id) },
-        tr("childCount").replace("{n}", String(children.length))
-      );
+    function OutlineButton({ card }) {
+      const count = activeChildren(controller.getBoardTree(card).root).length;
+      if (!count) return null;
       return h(
-        "div",
-        { className: "cb-note-children", role: "group", "aria-label": tr("treeChild") },
-        h("span", { className: "cb-child-label" }, tr("childCount").replace("{n}", String(children.length))),
-        children.slice(0, 2).map((child) => h("button", {
-          key: child.id,
+        "button",
+        {
           type: "button",
-          className: "cb-child-preview",
-          "data-child-node": child.id,
-          onClick: () => open(child.id),
-          title: child.title
-        }, child.title)),
-        children.length > 2 && h(
-          "button",
-          { type: "button", className: "cb-child-count", onClick: () => open(card.id) },
-          tr("remainingChildren").replace("{n}", String(children.length - 2))
-        )
+          className: "cb-child-count",
+          "data-child-outline": card.id,
+          title: tr("treeOutline"),
+          onClick: () => openCard(card.id, { cardId: card.id, nodeId: card.id })
+        },
+        tr("childCount").replace("{n}", String(count))
       );
     }
-    function NoteCard({ card, threads, busy, canMove, error, timeLabel, localeKey, groupId, groupName, compact = false, canvas = false, current = false }) {
+    function NoteCard({
+      card,
+      threads,
+      busy,
+      canMove,
+      error,
+      timeLabel,
+      localeKey,
+      groupId,
+      groupName,
+      compact = false,
+      canvas = false,
+      current = false,
+      titleButton,
+      headerAction,
+      footerAction
+    }) {
       const activeThreads = threads.filter((thread) => thread.sessionId && !thread.archivedAt).length;
+      const activate = titleButton?.onClick ?? (() => {
+        if (!current) openCard(card.id);
+      });
+      const outline = !canvas && card.status === "active" && threads.length > 0 && h(OutlineButton, { card });
       return h(
         "article",
         {
@@ -2187,7 +2232,7 @@
           onClick: (event) => {
             const control = event.target.closest('button, a, input, select, textarea, label, summary, [contenteditable], [role="button"], [role="link"], [tabindex]');
             if (event.defaultPrevented || control && event.currentTarget.contains(control)) return;
-            if (!current) openCard(card.id);
+            activate();
           }
         },
         h(
@@ -2200,24 +2245,25 @@
               type: "button",
               className: "cb-note-open",
               "aria-current": current ? "true" : void 0,
-              onClick: () => {
-                if (!current) openCard(card.id);
-              }
+              onClick: activate,
+              ...titleButton
             }, card.title)
           ),
+          headerAction,
           (!canvas || canMove) && h(DragHandle, {
             canvas,
             label: tr(canvas ? "canvasMove" : "moveCard").replace("{title}", () => card.title)
           })
         ),
         !compact && (card.body || card.blocks?.length) ? h(NotePreview, { body: card.body, blocks: card.blocks, preview: true, localeKey }) : null,
-        !canvas && card.status === "active" && threads.length > 0 && h(ChildPreview, { card, compact }),
+        compact && outline,
         !compact && h(NoteStatusError, { card, error }),
         h(CardOperationStatus, { card, compact: true }),
         h(
           "div",
           { className: "cb-note-foot" },
           h("span", { className: "cb-kind" }, groupName),
+          footerAction || !compact && outline,
           h("time", { dateTime: card.updatedAt }, timeLabel),
           activeThreads > 0 ? h("span", { className: "cb-thread-count" }, tr("threadCount").replace("{n}", String(activeThreads))) : null,
           !compact && card.status === "archived" && card.pendingAction !== "archive" && h(RestoreNoteButton, { card, className: "cb-icon-btn cb-note-restore", busy })
@@ -2304,6 +2350,9 @@
     search: "M15.5 15.5 21 21 M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 0 1 15 0z",
     pencil: "m4 16-1 5 5-1L20 8l-4-4z M13.5 6.5l4 4",
     chevronDown: "m6 9 6 6 6-6",
+    chevronRight: "m9 6 6 6-6 6",
+    open: "M13 5h6v6 M19 5l-9 9 M9 5H6a1 1 0 0 0-1 1v12a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-3",
+    settings: "M3 7h6m4 0h8M3 17h10m4 0h4 M9 4v6h4V4z M13 14v6h4v-6z",
     grid: "M4 4h6.5v6.5H4z M13.5 4H20v6.5h-6.5z M4 13.5h6.5V20H4z M13.5 13.5H20V20h-6.5z",
     split: "M3 4.5h18v15H3z M14.5 4.5v15 M14.5 12H21",
     canvas: "M3 4h9v7H3z M14 8h7v7h-7z M6 15h6v5H6z",
@@ -2811,8 +2860,8 @@
         const board = controller.elements.board;
         const tile = board?.querySelector('[data-cb-card="' + CSS.escape(cardId) + '"]');
         const origin = initialTarget?.nodeId;
-        const preview = origin && (tile?.querySelector('[data-child-node="' + CSS.escape(origin) + '"]') || board?.querySelector('[data-canvas-open="' + CSS.escape(cardId + "/" + origin) + '"]') || origin === cardId && tile?.querySelector(".cb-child-count"));
-        const opener = preview || tile?.querySelector(".cb-note-open");
+        const nodeOpener = origin && (board?.querySelector('[data-canvas-open="' + CSS.escape(cardId + "/" + origin) + '"]') || origin === cardId && tile?.querySelector("[data-child-outline]"));
+        const opener = nodeOpener || tile?.querySelector(".cb-note-open");
         if (!fromNode.current) closeButton.current.focus({ preventScroll: true });
         return () => {
           const next = getSnapshot();
@@ -3284,20 +3333,21 @@
     let timer;
     let request;
     let active = true;
-    function schedule() {
+    function schedule(live) {
       clearTimeout(timer);
-      if (active && page.visibilityState !== "hidden") timer = setTimeout(refresh, interval);
+      if (active && page.visibilityState !== "hidden") timer = setTimeout(refresh, live ? 0 : interval);
     }
     async function refresh() {
       if (!active || request || page.visibilityState === "hidden") return;
       const current = new AbortController();
       request = current;
+      let live = false;
       try {
-        await load({ background: true, signal: current.signal });
+        live = await load({ background: true, signal: current.signal, watch: true });
       } finally {
         if (request === current) {
           request = null;
-          schedule();
+          schedule(live);
         }
       }
     }
@@ -3334,7 +3384,7 @@
     function move(e) {
       if (e.pointerId !== pointer) return;
       update(e);
-      if (moved && !frame) frame = win.requestAnimationFrame(() => {
+      if (moved && paint && !frame) frame = win.requestAnimationFrame(() => {
         frame = 0;
         paint(x - startX, y - startY);
       });
@@ -3383,6 +3433,42 @@
     win.addEventListener("keydown", escape, true);
     win.addEventListener("blur", stop);
     return stop;
+  }
+  function createLinkPreview(pathRef) {
+    let origin, target, pointer, frame;
+    function highlight(port) {
+      if (target === port) return;
+      target?.removeAttribute("data-link-target");
+      target = port;
+      target?.setAttribute("data-link-target", "");
+    }
+    function paint() {
+      frame = void 0;
+      const path = pathRef.current;
+      if (!origin?.isConnected || !path || !pointer) return;
+      const svg = path.ownerSVGElement.getBoundingClientRect();
+      const box = origin.getBoundingClientRect();
+      const x = box.x + box.width / 2 - svg.x, y = box.y + box.height / 2 - svg.y;
+      path.setAttribute("d", `M ${x} ${y} L ${pointer.x - svg.x} ${pointer.y - svg.y}`);
+      const port = origin.ownerDocument.elementFromPoint(pointer.x, pointer.y)?.closest("[data-port]");
+      highlight(port && port !== origin && origin.closest(".cb-free-canvas").contains(port) && port.getAttribute("aria-disabled") !== "true" ? port : null);
+    }
+    function repaint() {
+      if (origin && frame === void 0) frame = requestAnimationFrame(paint);
+    }
+    function point(port, x, y) {
+      origin = port;
+      pointer = { x, y };
+      repaint();
+    }
+    function clear() {
+      if (frame !== void 0) cancelAnimationFrame(frame);
+      frame = void 0;
+      origin = pointer = null;
+      highlight(null);
+      pathRef.current?.removeAttribute("d");
+    }
+    return { point, clear, repaint };
   }
 
   // src/client/canvas-camera.js
@@ -3440,6 +3526,93 @@
       if (save) win.removeEventListener("pagehide", flush);
       flush();
     };
+  }
+
+  // src/client/network-model.js
+  var endpointKey = ({ cardId, nodeId }) => cardId + "/" + nodeId;
+  var pairKey = (a, b) => a < b ? a + "|" + b : b + "|" + a;
+  function markSameNames(siblings, labels2) {
+    if (siblings.length < 2) return;
+    const byTitle = /* @__PURE__ */ new Map();
+    for (const node of siblings) {
+      if (!byTitle.has(node.title)) byTitle.set(node.title, []);
+      byTitle.get(node.title).push(node);
+    }
+    for (const [title, peers] of byTitle) {
+      if (peers.length < 2) continue;
+      const longest = peers.reduce((max, peer) => Math.max(max, peer.id.length), 0);
+      let width = 4;
+      while (width < longest && new Set(peers.map((peer) => peer.id.slice(-width))).size < peers.length) width++;
+      for (const peer of peers) {
+        let label = "[#" + peer.id.slice(-width) + "] " + title;
+        while (byTitle.has(label)) label = "#" + label;
+        labels2.set(peer, label);
+      }
+    }
+  }
+  function buildNetwork(cards, edges, folded, getTree) {
+    const nodes = /* @__PURE__ */ new Map();
+    const cardsInOrder = cards.filter((card) => card.status === "active").sort((a, b) => (a.createdAt || "").localeCompare(b.createdAt || "") || a.id.localeCompare(b.id));
+    const labels2 = /* @__PURE__ */ new Map();
+    markSameNames(cardsInOrder, labels2);
+    const boxes = cardsInOrder.map((card) => {
+      const { root } = getTree(card);
+      const rows = [];
+      const stack = [{ node: root, parent: null, visibleAncestor: null, foldedInto: null }];
+      while (stack.length) {
+        const { node, parent, visibleAncestor, foldedInto } = stack.pop();
+        const pending = pendingThreadAction(node.thread);
+        const archived = isArchivedNode(node);
+        const endpoint = { cardId: card.id, nodeId: node.id };
+        const key = endpointKey(endpoint);
+        const title = labels2.get(node === root ? card : node) ?? node.title;
+        const row = {
+          key,
+          endpoint,
+          node,
+          parent,
+          visibleAncestor,
+          title,
+          depth: node.depth,
+          archived,
+          writable: card.status === "active" && !card.pendingAction && !archived && !pending,
+          representative: foldedInto || key,
+          hasChildren: false
+        };
+        const included = node === root || !archived;
+        if (included) {
+          nodes.set(key, row);
+          if (visibleAncestor) visibleAncestor.hasChildren = true;
+          if (!foldedInto) rows.push(row);
+        }
+        const nextFold = foldedInto ?? (included && folded.has(key) ? key : null);
+        markSameNames(node.children, labels2);
+        for (let i = node.children.length - 1; i >= 0; i--) {
+          stack.push({ node: node.children[i], parent: row, visibleAncestor: included ? row : visibleAncestor, foldedInto: nextFold });
+        }
+      }
+      return { card, rows };
+    });
+    const links = [];
+    const pairs = /* @__PURE__ */ new Map();
+    for (const edge of edges || []) {
+      if (edge.deleted) continue;
+      const a = nodes.get(endpointKey(edge.a)), b = nodes.get(endpointKey(edge.b));
+      if (!a || !b || a.archived || b.archived) continue;
+      const left = nodes.get(a.representative), right = nodes.get(b.representative);
+      const directed = edge.directed === true;
+      const link = { edge, a, b, start: left, end: right, directed };
+      links.push(link);
+      const pairId = pairKey(a.key, b.key);
+      if (!pairs.has(pairId)) pairs.set(pairId, []);
+      pairs.get(pairId).push(link);
+    }
+    return { nodes, boxes, links, pairs };
+  }
+  function nodePath2(row) {
+    const path = [];
+    for (let ancestor = row; ancestor; ancestor = ancestor.parent) path.push(ancestor.title);
+    return path.reverse().join(" › ");
   }
 
   // src/client/network-routing.js
@@ -3618,145 +3791,25 @@
     return { left, right, top, bottom };
   }
 
-  // src/client/network-model.js
-  var endpointKey = ({ cardId, nodeId }) => cardId + "/" + nodeId;
-  function markSameNames(siblings, labels2) {
-    if (siblings.length < 2) return;
-    const byTitle = /* @__PURE__ */ new Map();
-    for (const node of siblings) {
-      if (!byTitle.has(node.title)) byTitle.set(node.title, []);
-      byTitle.get(node.title).push(node);
-    }
-    for (const [title, peers] of byTitle) {
-      if (peers.length < 2) continue;
-      const longest = peers.reduce((max, peer) => Math.max(max, peer.id.length), 0);
-      let width = 4;
-      while (width < longest && new Set(peers.map((peer) => peer.id.slice(-width))).size < peers.length) width++;
-      for (const peer of peers) {
-        let label = "[#" + peer.id.slice(-width) + "] " + title;
-        while (byTitle.has(label)) label = "#" + label;
-        labels2.set(peer, label);
-      }
-    }
-  }
-  function buildNetwork(cards, threads, edges, folded, getTree) {
-    if (!getTree) {
-      const byCard = /* @__PURE__ */ new Map();
-      for (const thread of threads) {
-        if (!byCard.has(thread.cardId)) byCard.set(thread.cardId, []);
-        byCard.get(thread.cardId).push(thread);
-      }
-      getTree = (card) => buildNodeTree(card, byCard.get(card.id) || []);
-    }
-    const nodes = /* @__PURE__ */ new Map();
-    const cardsInOrder = cards.filter((card) => card.status === "active" || card.pendingAction).sort((a, b) => (a.createdAt || "").localeCompare(b.createdAt || "") || a.id.localeCompare(b.id));
-    const labels2 = /* @__PURE__ */ new Map();
-    markSameNames(cardsInOrder, labels2);
-    const boxes = cardsInOrder.map((card) => {
-      const { root } = getTree(card);
-      const rows = [];
-      const stack = [{ node: root, parent: null, visibleAncestor: null, foldedInto: null }];
-      while (stack.length) {
-        const { node, parent, visibleAncestor, foldedInto } = stack.pop();
-        const pending = pendingThreadAction(node.thread);
-        const archived = isArchivedNode(node);
-        const endpoint = { cardId: card.id, nodeId: node.id };
-        const key = endpointKey(endpoint);
-        const title = labels2.get(node === root ? card : node) ?? node.title;
-        const row = {
-          key,
-          endpoint,
-          node,
-          parent,
-          visibleAncestor,
-          title,
-          depth: node.depth,
-          index: rows.length,
-          archived,
-          writable: card.status === "active" && !card.pendingAction && !archived && !pending,
-          representative: foldedInto || key,
-          hiddenIn: 0,
-          hiddenOut: 0,
-          hiddenUndirected: 0,
-          hiddenInside: 0,
-          connections: [],
-          hasChildren: false
-        };
-        const included = node === root || !archived;
-        if (included) {
-          nodes.set(key, row);
-          if (visibleAncestor) visibleAncestor.hasChildren = true;
-          if (!foldedInto) rows.push(row);
-        }
-        const nextFold = foldedInto ?? (included && folded.has(key) ? key : null);
-        markSameNames(node.children, labels2);
-        for (let i = node.children.length - 1; i >= 0; i--) {
-          stack.push({ node: node.children[i], parent: row, visibleAncestor: included ? row : visibleAncestor, foldedInto: nextFold });
-        }
-      }
-      return { card, rows };
-    });
-    const links = [];
-    const pairs = /* @__PURE__ */ new Map();
-    const wires = /* @__PURE__ */ new Map();
-    const pairKey = (a, b) => a.key < b.key ? a.key + "|" + b.key : b.key + "|" + a.key;
-    for (const edge of edges || []) {
-      if (edge.deleted) continue;
-      const a = nodes.get(endpointKey(edge.a)), b = nodes.get(endpointKey(edge.b));
-      if (!a || !b || a.archived || b.archived) continue;
-      const left = nodes.get(a.representative), right = nodes.get(b.representative);
-      const directed = edge.directed === true;
-      const link = { edge, a, b, start: left, end: right, directed };
-      links.push(link);
-      const pairId = pairKey(a, b);
-      if (!pairs.has(pairId)) pairs.set(pairId, { key: pairId, a, b, links: [] });
-      pairs.get(pairId).links.push(link);
-      left.connections.push(link);
-      if (left !== right) right.connections.push(link);
-      if (left === right) {
-        left.hiddenInside++;
-        continue;
-      }
-      if (left !== a) left[directed ? "hiddenOut" : "hiddenUndirected"]++;
-      if (right !== b) right[directed ? "hiddenIn" : "hiddenUndirected"]++;
-      const key = pairKey(left, right);
-      let wire = wires.get(key);
-      if (!wire) {
-        wire = { key, start: left, end: right, arrowStart: false, arrowEnd: false, proxy: false, links: [] };
-        wires.set(key, wire);
-      }
-      wire.links.push(link);
-      if (directed) wire[right === wire.end ? "arrowEnd" : "arrowStart"] = true;
-      if (left !== a || right !== b) wire.proxy = true;
-    }
-    return { nodes, boxes, links, pairs, wires };
-  }
-  function nodePath2(row) {
-    const path = [];
-    for (let ancestor = row; ancestor; ancestor = ancestor.parent) path.push(ancestor.title);
-    return path.reverse().join(" › ");
-  }
-
   // src/client/canvas-frames.js
   var frameWidth = 244;
   var noteHeight = 166;
   var rowHeight = 44;
-  var rootHeader = 148;
-  var gutter = 6;
-  function buildCanvasFrames(cards, threads, edges, getTree, overrides, branch, coarse = false) {
+  var indent = 8;
+  function buildCanvasFrames(cards, edges, getTree, overrides, branch) {
     const folded = /* @__PURE__ */ new Set();
     for (const card of cards) {
-      if (card.status !== "active" && !card.pendingAction) continue;
+      if (card.status !== "active") continue;
       const { nodes } = getTree(card);
       const origin = branch?.cardId === card.id ? nodes.get(branch.nodeId) : null;
       for (const node of nodes.values()) {
         if (!node.children.length) continue;
         const key = endpointKey({ cardId: card.id, nodeId: node.id });
-        if (overrides.get(key) ?? node.depth >= (origin?.depth ?? 0) + 2) folded.add(key);
+        if (overrides.get(key) ?? (!origin || node.depth > origin.depth)) folded.add(key);
       }
       for (let node = origin?.parent; node; node = node.parent) folded.delete(endpointKey({ cardId: card.id, nodeId: node.id }));
     }
-    const graph = buildNetwork(cards, threads, edges, folded, getTree);
+    const graph = buildNetwork(cards, edges, folded, getTree);
     const frames = /* @__PURE__ */ new Map(), byKey = /* @__PURE__ */ new Map();
     for (const { card, rows } of graph.boxes) {
       for (const row of rows) {
@@ -3765,7 +3818,6 @@
         if (branch && !parent && !isOrigin) continue;
         const boardRoot = !branch && !parent;
         const depth = parent ? parent.depth + 1 : 0;
-        const doubleRow = coarse && !boardRoot && row.hasChildren;
         const frame = {
           row,
           depth,
@@ -3774,8 +3826,7 @@
           inset: 0,
           absTop: 0,
           absInset: 0,
-          head: boardRoot ? row.hasChildren ? rootHeader : noteHeight : (doubleRow ? 2 : 1) * rowHeight,
-          doubleRow,
+          head: boardRoot ? noteHeight : rowHeight,
           boardRoot
         };
         if (parent) parent.children.push(frame);
@@ -3789,8 +3840,8 @@
       let height = frame.head;
       for (const child of frame.children) {
         child.top = height;
-        child.inset = child.depth <= 5 ? gutter : 0;
-        height += child.height + gutter;
+        child.inset = child.depth <= 3 ? indent : 0;
+        height += child.height;
       }
       frame.height = height;
     }
@@ -3803,7 +3854,7 @@
     return { graph, frames, byKey, folded };
   }
   function canvasConnections(model, visibleIds, selectedKey = null, showAll = true) {
-    const wires = [], hidden = /* @__PURE__ */ new Map();
+    const wires = /* @__PURE__ */ new Map(), hidden = /* @__PURE__ */ new Map();
     const displayed = (row) => visibleIds.has(row.endpoint.cardId) && model.byKey.has(row.key);
     const relevant = (link) => showAll || [link.a, link.b, link.start, link.end].some((row) => row.key === selectedKey);
     for (const link of model.graph.links) {
@@ -3815,22 +3866,16 @@
         hidden.get(shown.key).push(link);
         recorded.add(shown.key);
       }
+      const { start, end } = link;
+      if (start === end || !displayed(start) || !displayed(end)) continue;
+      const key = pairKey(start.key, end.key);
+      if (!wires.has(key)) wires.set(key, { key, start, end, arrowStart: false, arrowEnd: false, proxy: false, links: [] });
+      const wire = wires.get(key);
+      wire.links.push(link);
+      if (link.directed) wire[end === wire.end ? "arrowEnd" : "arrowStart"] = true;
+      if (start !== link.a || end !== link.b) wire.proxy = true;
     }
-    for (const wire of model.graph.wires.values()) {
-      if (!displayed(wire.start) || !displayed(wire.end)) continue;
-      if (showAll) {
-        wires.push(wire);
-        continue;
-      }
-      const links = wire.links.filter(relevant);
-      if (links.length) wires.push({
-        ...wire,
-        links,
-        arrowStart: links.some((link) => link.directed && link.end === wire.start),
-        arrowEnd: links.some((link) => link.directed && link.end === wire.end)
-      });
-    }
-    return { wires, hidden };
+    return { wires: [...wires.values()], hidden };
   }
   function canvasWirePath(wire, frames, places, index) {
     const a = places.get(wire.start.endpoint.cardId), b = places.get(wire.end.endpoint.cardId);
@@ -3838,14 +3883,17 @@
       const frame = frames.get(row.key);
       return {
         x: place.x + place.width - frame.absInset,
-        y: place.y + frame.absTop + (frame.boardRoot ? frame.head - rowHeight / 2 : rowHeight / 2)
+        y: place.y + frame.absTop + frame.head / 2
       };
     }
     const start = anchor(wire.start, a), end = anchor(wire.end, b);
     const p = { x: a.x + a.width, y: start.y, side: 1 };
     const q = { x: b.x + b.width, y: end.y, side: 1 };
     const route = wireRoute(p, q, { boxes: places }, index, false, false);
-    if (route) return `M ${start.x} ${start.y} L ${route.d.slice(2)} L ${end.x} ${end.y}`;
+    if (route) {
+      const path = start.x === p.x ? route.d : `M ${start.x} ${start.y} L ${route.d.slice(2)}`;
+      return end.x === q.x ? path : `${path} L ${end.x} ${end.y}`;
+    }
     const arm = Math.max(30, Math.abs(end.x - start.x) / 2);
     return `M ${start.x} ${start.y} C ${start.x + arm} ${start.y}, ${end.x + arm} ${end.y}, ${end.x} ${end.y}`;
   }
@@ -3853,62 +3901,73 @@
   // src/client/views/canvas-frames.js
   function createFrameViews({ React, tr }) {
     const h = React.createElement;
+    const Icon = createBoardIcon(React);
     const button = (label, text, props) => h("button", { type: "button", title: label, "aria-label": label, ...props }, text);
-    function Frame({ frame, model, connections, controls, note }) {
+    function Frame({ frame, model, connections, controls, renderNote }) {
       const { row, children, boardRoot } = frame;
       const { key, endpoint } = row;
       const expanded = !model.folded.has(key);
-      const hiddenLinks = connections?.hidden.get(key);
+      const selected = controls.selected === key;
+      const hiddenLinks = connections.hidden.get(key);
       const editing = controls.editing;
-      const foldLabel = tr(expanded ? "treeCollapse" : "treeExpand").replace("{title}", () => row.title);
-      const focusLabel = tr("canvasFocusBranch").replace("{title}", () => row.title);
+      const select = {
+        "aria-label": tr("canvasSelectNode").replace("{title}", () => row.title),
+        "aria-pressed": selected,
+        "data-canvas-select": key,
+        onClick: () => controls.select(row)
+      };
+      const open = selected && button(tr("netOpen") + " · " + row.title, h(Icon, { name: "open", size: 16 }), {
+        className: "cb-frame-open",
+        "data-canvas-open": key,
+        onClick: () => controls.open(endpoint)
+      });
+      const fold = row.hasChildren && button(
+        tr(expanded ? "treeCollapse" : "treeExpand").replace("{title}", () => row.title),
+        h(
+          React.Fragment,
+          null,
+          h(Icon, { name: expanded ? "chevronDown" : "chevronRight", size: 15 }),
+          boardRoot && tr("treeNodes")
+        ),
+        {
+          className: "cb-frame-fold",
+          "aria-expanded": expanded,
+          "data-canvas-fold": key,
+          onClick: () => controls.fold(row)
+        }
+      );
+      const proxy = hiddenLinks && button(tr("canvasHiddenLinks").replace("{n}", String(hiddenLinks.length)), "↗ " + hiddenLinks.length, {
+        className: "cb-frame-proxy",
+        "data-canvas-proxy": key,
+        "aria-haspopup": "dialog",
+        onClick: (e) => controls.proxy(hiddenLinks, e.currentTarget)
+      });
       return h(
         "div",
         {
           className: "cb-frame" + (boardRoot ? " cb-frame-card" : ""),
           "data-canvas-node": key,
-          "data-selected": controls.selected === key || void 0,
+          "data-selected": selected || void 0,
           style: { height: frame.height, top: frame.top, insetInline: frame.inset }
         },
-        note && h("div", { className: "cb-frame-note", style: { height: frame.head - 44 } }, note),
-        h(
+        boardRoot ? h("div", { className: "cb-frame-note", style: { height: frame.head } }, renderNote({
+          titleButton: select,
+          headerAction: open,
+          footerAction: h(React.Fragment, null, fold, proxy)
+        })) : h(
           "div",
-          { className: "cb-frame-head" + (frame.doubleRow ? " cb-frame-double" : "") },
-          button(tr("canvasSelectNode").replace("{title}", () => row.title), "◎", {
-            className: "cb-frame-select",
-            "aria-pressed": controls.selected === key,
-            "data-canvas-select": key,
-            onClick: () => controls.select(row)
-          }),
-          row.hasChildren && button(foldLabel, boardRoot ? (expanded ? "▾  " : "▸  ") + tr("treeNodes") : expanded ? "▾" : "▸", {
-            className: "cb-frame-fold",
-            "aria-expanded": expanded,
-            "data-canvas-fold": key,
-            onClick: () => controls.fold(row)
-          }),
-          !boardRoot && button(row.title, row.title, {
-            className: "cb-frame-title",
-            "data-canvas-open": key,
-            onClick: () => controls.open(endpoint)
-          }),
-          hiddenLinks && button(tr("canvasHiddenLinks").replace("{n}", String(hiddenLinks.length)), "↗ " + hiddenLinks.length, {
-            className: "cb-frame-proxy",
-            "data-canvas-proxy": key,
-            "aria-haspopup": "dialog",
-            onClick: () => controls.proxy(key, hiddenLinks)
-          }),
-          row.hasChildren && controls.branchKey !== key && button(focusLabel, "⛶", {
-            className: "cb-frame-focus",
-            "data-canvas-focus": key,
-            onClick: () => controls.focus(row)
-          })
+          { className: "cb-frame-head" },
+          fold,
+          h("button", { type: "button", className: "cb-frame-title", title: row.title, ...select }, row.title),
+          proxy,
+          open
         ),
         button(
           tr(editing.source && editing.directed ? "netEndPort" : editing.directed ? "netStartPort" : "netChooseEndpoint") + " · " + row.title,
           "",
           {
             className: "cb-frame-port",
-            style: { top: boardRoot ? frame.head - 44 : 0 },
+            style: { top: (frame.head - 44) / 2 },
             "data-port": key,
             "aria-pressed": editing.source === key,
             "aria-disabled": editing.unavailable(row) || void 0,
@@ -4006,7 +4065,7 @@
       controller.useStore((s) => s.archiveOperations);
       controller.useStore((s) => s.deletions);
       const [picked, select] = React.useState(null);
-      const [all, setAll] = React.useState(false);
+      const [all, setAll] = React.useState(true);
       const [directed, setDirected] = React.useState(true);
       const [source, setSource] = React.useState(null);
       const [list, setList] = React.useState(null);
@@ -4023,6 +4082,7 @@
       const pending = graph?.nodes.get(source);
       const undoA = undo && graph?.nodes.get(endpointKey(undo.a)), undoB = undo && graph?.nodes.get(endpointKey(undo.b));
       const canUndo = undo && !unavailable(undoA) && !unavailable(undoB) && edges.some((edge) => edge.id === undo.id && edge.deleted && edge.rev === undo.rev) && !graph.links.some((link) => link.directed !== (undo.directed === true) && (link.a === undoA && link.b === undoB || link.a === undoB && link.b === undoA));
+      const undoNotice = canUndo && tr("netRemoved") + " · " + undoA.title + (undo.directed ? " → " : " — ") + undoB.title;
       const blocked2 = Boolean(source && (!supports || !pending?.writable || !visibleIds.has(pending.endpoint.cardId)));
       React.useEffect(() => {
         if (blocked2) {
@@ -4040,7 +4100,10 @@
           const receipt = await controller.changeEdge(verb, a.endpoint, b.endpoint, revision, type);
           if (!live.current || !receipt) return;
           const removed = verb === "removeEdge";
-          setNotice(tr(removed ? receipt.changed ? "netRemoved" : "netAlreadyRemoved" : receipt.changed ? "netAdded" : "netExists"));
+          const result = tr(removed ? receipt.changed ? "netRemoved" : "netAlreadyRemoved" : receipt.changed ? "netAdded" : "netExists");
+          const message = result + " · " + a.title + (type ? " → " : " — ") + b.title;
+          setNotice("");
+          if (!removed || !receipt.changed) controller.showToast(message);
           if (receipt.changed) setUndo(removed ? receipt.edge : null);
         } catch (error) {
           if (live.current) setNotice(error?.message || tr("errGeneric"));
@@ -4055,16 +4118,17 @@
           return;
         }
         if (a === b) {
-          setNotice(tr("netChooseDifferent"));
+          setNotice("");
           return;
         }
-        const pair = graph.pairs.get(from < to ? from + "|" + to : to + "|" + from);
-        if (pair?.links.some((link) => link.directed !== directed)) {
+        const pair = graph.pairs.get(pairKey(from, to));
+        if (pair?.some((link) => link.directed !== directed)) {
           setNotice(tr(directed ? "netTypeConflictDirected" : "netTypeConflictUndirected"));
           return;
         }
-        if (pair?.links.some((link) => !directed || link.a === a)) {
-          setNotice(tr("netExists"));
+        if (pair?.some((link) => !directed || link.a === a)) {
+          setNotice("");
+          controller.showToast(tr("netExists") + " · " + a.title + (directed ? " → " : " — ") + b.title);
           return;
         }
         void write("addEdge", a, b, void 0, directed);
@@ -4094,7 +4158,7 @@
         setList(links ? links.map((link) => link.edge.id) : "all");
       }
       function restore(view) {
-        setAll(Boolean(view.all));
+        setAll(view.all !== false);
         setDirected(view.directed !== false);
         setList(view.list ?? null);
         setSource(null);
@@ -4120,7 +4184,7 @@
         list,
         show,
         close: () => setList(null),
-        notice,
+        notice: notice || undoNotice,
         canUndo,
         remove: (link) => write("removeEdge", link.a, link.b, link.edge.rev, link.directed),
         undo: () => write("addEdge", undoA, undoB, undo.rev, undo.directed === true),
@@ -4181,30 +4245,41 @@
 
   // src/client/views/free-canvas.js
   var gap = 22;
-  var defaultFolds = /* @__PURE__ */ new Map();
   var arrows = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
   var byCreation = (a, b) => (a.order || 0) - (b.order || 0) || (a.createdAt || "").localeCompare(b.createdAt || "") || a.id.localeCompare(b.id);
-  function layout(cards, positions, defaults, frames) {
-    const placed = new Map(positions.map((p) => [p.id, p]));
-    let top = gap, tallest = 0;
-    return new Map(cards.slice().sort(byCreation).map((card, i) => {
-      if (i && i % 3 === 0) {
-        top += tallest + gap;
-        tallest = 0;
-      }
-      const height = frames?.get(card.id)?.height ?? noteHeight;
-      tallest = Math.max(tallest, defaults?.get(card.id)?.height ?? noteHeight);
-      return [card.id, {
-        id: card.id,
-        x: gap + i % 3 * (frameWidth + gap),
-        y: top,
-        rev: 0,
-        z: 0,
-        ...placed.get(card.id),
-        height,
-        width: frameWidth
-      }];
+  function layout(cards, positions, frames, scope) {
+    const ordered = cards.filter((card) => card.status === scope).sort(byCreation);
+    const ids = new Set(ordered.map((card) => card.id));
+    const heightOf = (id) => frames?.get(id)?.height ?? noteHeight;
+    const places = /* @__PURE__ */ new Map();
+    const columns = Array.from({ length: 3 }, (_, i) => ({
+      x: gap + i * (frameWidth + gap),
+      nextY: gap,
+      obstacles: [],
+      index: 0
     }));
+    for (const p of positions.filter((p2) => ids.has(p2.id)).sort((a, b) => a.y - b.y)) {
+      const box = { ...p, height: heightOf(p.id), width: frameWidth };
+      places.set(p.id, box);
+      for (const column of columns) {
+        if (Math.abs(p.x - column.x) < frameWidth + gap) column.obstacles.push(box);
+      }
+    }
+    ordered.forEach((card, i) => {
+      if (places.has(card.id)) return;
+      const column = columns[i % columns.length];
+      const height = heightOf(card.id);
+      let y = column.nextY;
+      while (column.index < column.obstacles.length) {
+        const obstacle = column.obstacles[column.index];
+        if (y + height + gap <= obstacle.y) break;
+        y = Math.max(y, obstacle.y + obstacle.height + gap);
+        column.index++;
+      }
+      places.set(card.id, { id: card.id, x: column.x, y, width: frameWidth, height, rev: 0, z: 0 });
+      column.nextY = y + height + gap;
+    });
+    return places;
   }
   function cameraKey(scope) {
     return "dsh-cardbench.canvas.camera.v1." + scope;
@@ -4221,7 +4296,7 @@
     const h = React.createElement;
     const { Frame, WireLayer } = createFrameViews({ React, tr });
     const { useRelations, RelationList } = createCanvasRelations({ React, tr, controller });
-    return function FreeCanvas({ cards, visible, renderNote, scope, target, onOpenNode, onRevealCard }) {
+    return function FreeCanvas({ cards, visible, renderNote, scope, target, onOpenNode, onRevealCard, toolsId }) {
       const positions = controller.useStore((state) => state.positions);
       const threads = controller.useStore((state) => state.threads);
       const edges = controller.useStore((state) => state.edges);
@@ -4230,32 +4305,31 @@
       const [branchFolds, setBranchFolds] = React.useState(() => /* @__PURE__ */ new Map());
       const listOrigin = React.useRef(null), handledTarget = React.useRef(null);
       const previewLine = React.useRef(null), branchBox = React.useRef(null);
+      const preview = React.useMemo(() => createLinkPreview(previewLine), []);
+      const previewMarker = "cb-link-arrow-" + React.useId();
       const [branchWidth, setBranchWidth] = React.useState(frameWidth);
-      const [coarse, setCoarse] = React.useState(() => window.matchMedia("(pointer:coarse)").matches);
-      React.useEffect(() => {
-        const media = window.matchMedia("(pointer:coarse)");
-        const update = () => setCoarse(media.matches);
-        media.addEventListener("change", update);
-        return () => media.removeEventListener("change", update);
-      }, []);
       const dragPaint = React.useRef(null), focusRequest = React.useRef(null);
-      const defaults = React.useMemo(() => scope === "active" ? buildCanvasFrames(cards, threads, edges, controller.getBoardTree, defaultFolds, null, coarse) : null, [scope, cards, threads, edges, coarse]);
-      const frames = React.useMemo(() => defaults && folds.size ? buildCanvasFrames(cards, threads, edges, controller.getBoardTree, folds, null, coarse) : defaults, [defaults, folds]);
+      const frames = React.useMemo(() => scope === "active" ? buildCanvasFrames(cards, edges, controller.getBoardTree, folds) : null, [scope, cards, threads, edges, folds]);
       const visibleIds = React.useMemo(() => new Set(visible.map((card) => card.id)), [visible]);
       const editing = useRelations(frames?.graph, edges, visibleIds);
-      const picked = frames?.graph.nodes.get(editing.picked);
-      const selected = visibleIds.has(picked?.endpoint.cardId) ? picked : frames?.frames.get(visible[0]?.id)?.row;
+      const liveEditing = React.useRef(editing);
+      React.useLayoutEffect(() => {
+        liveEditing.current = editing;
+      });
+      const branchCard = branch && visibleIds.has(branch.cardId) && controller.findCard(branch.cardId);
+      const branchModel = React.useMemo(
+        () => branchCard ? buildCanvasFrames(cards, edges, controller.getBoardTree, branchFolds, branch) : null,
+        [branchCard, cards, threads, edges, branch, branchFolds]
+      );
+      const branchFrame = branchModel?.frames.get(branch?.cardId);
+      const displayModel = branchFrame ? branchModel : frames;
+      const picked = displayModel?.graph.nodes.get(editing.picked);
+      const selected = picked && visibleIds.has(picked.endpoint.cardId) && displayModel.byKey.get(picked.representative)?.row;
       const selectedKey = selected?.key;
       const connections = React.useMemo(
         () => frames && canvasConnections(frames, visibleIds, selectedKey, editing.all),
         [frames, visibleIds, selectedKey, editing.all]
       );
-      const branchCard = branch && visibleIds.has(branch.cardId) && controller.findCard(branch.cardId);
-      const branchModel = React.useMemo(
-        () => branchCard ? buildCanvasFrames(cards, threads, edges, controller.getBoardTree, branchFolds, branch, coarse) : null,
-        [branchCard, cards, threads, edges, branch, branchFolds, coarse]
-      );
-      const branchFrame = branchModel?.frames.get(branch?.cardId);
       const branchConnections = React.useMemo(
         () => branchModel && canvasConnections(branchModel, visibleIds, selectedKey, editing.all),
         [branchModel, visibleIds, selectedKey, editing.all]
@@ -4273,7 +4347,7 @@
         observer.observe(box);
         return () => observer.disconnect();
       }, [Boolean(branchFrame)]);
-      const places = React.useMemo(() => layout(cards, positions, defaults?.frames, frames?.frames), [cards, positions, defaults, frames]);
+      const places = React.useMemo(() => layout(cards, positions, frames?.frames, scope), [cards, positions, frames, scope]);
       const surface = React.useRef(null);
       const toolbar = React.useRef(null);
       const world = React.useRef(null);
@@ -4288,9 +4362,9 @@
       const displayPlaces = React.useMemo(() => {
         if (!pending.size) return places;
         const next = new Map(places);
-        for (const [id, preview] of pending) {
+        for (const [id, preview2] of pending) {
           const saved = places.get(id);
-          if (saved?.rev === preview.rev) next.set(id, { ...saved, ...preview });
+          if (saved?.rev === preview2.rev) next.set(id, { ...saved, ...preview2 });
         }
         return next;
       }, [pending, places]);
@@ -4305,6 +4379,7 @@
       function displayCamera(next, save = false) {
         camera.current = next;
         paintCamera(world.current, zoomLabel.current, next);
+        preview.repaint();
         if (save) saveCamera();
       }
       function fit() {
@@ -4381,50 +4456,60 @@
           });
         }
       }
+      function sourcePort() {
+        return editing.source && surface.current?.querySelector('[data-port="' + CSS.escape(editing.source) + '"]');
+      }
+      function onPointerMove(e) {
+        if (!e.isPrimary || !editing.source || e.pointerType === "touch" && !e.buttons) return;
+        const port = sourcePort();
+        if (port) preview.point(port, e.clientX, e.clientY);
+      }
+      React.useLayoutEffect(() => {
+        if (!editing.source) {
+          preview.clear();
+          return;
+        }
+        if (!sourcePort()) {
+          gesture.current?.();
+          preview.clear();
+          editing.cancel();
+          return;
+        }
+        preview.repaint();
+      });
+      React.useLayoutEffect(() => () => preview.clear(), [preview]);
       function onPointerDown(e) {
         keyboardGrip.current = null;
         skipClick.current = false;
         if (placing || !e.isPrimary || e.button !== 0) return;
         const port = e.target.closest("[data-port]");
         if (port) {
-          let clear2 = function() {
-            gesture.current = null;
-            previewLine.current?.removeAttribute("d");
-          };
           const row = frames.graph.nodes.get(port.dataset.port);
           if (editing.unavailable(row)) return;
           const source = editing.source || row.key;
-          const at = surface.current.getBoundingClientRect();
           const startX2 = e.clientX, startY2 = e.clientY;
-          const sourcePort = surface.current.querySelector('[data-port="' + CSS.escape(source) + '"]');
-          const box = (sourcePort || port).getBoundingClientRect();
-          const x = box.left + box.width / 2 - at.left, y = box.top + box.height / 2 - at.top;
           gesture.current?.();
+          if (!editing.source) editing.start(row);
+          preview.point(sourcePort() || port, startX2, startY2);
           gesture.current = trackCanvasGesture(e, port, {
-            paint(dx, dy) {
-              previewLine.current?.setAttribute("d", "M " + x + " " + y + " L " + (startX2 + dx - at.left) + " " + (startY2 + dy - at.top));
-            },
             finish(dx, dy, moved) {
-              clear2();
+              gesture.current = null;
               skipClick.current = true;
+              const current = liveEditing.current;
+              if (current.source !== source) return;
               if (!moved) {
-                if (coarse && !branchFrame && !editing.source && camera.current.scale < 0.8) {
-                  const point = worldPoint(camera.current, { x, y });
-                  displayCamera({
-                    scale: 1,
-                    x: surface.current.clientWidth * 0.8 - point.x,
-                    y: surface.current.clientHeight * 0.28 - point.y
-                  }, true);
-                }
-                editing.start(row);
+                if (editing.source) current.connect(source, row.key);
+                if (e.pointerType === "touch") preview.clear();
                 return;
               }
-              const destination = port.ownerDocument.elementFromPoint(startX2 + dx, startY2 + dy)?.closest("[data-canvas-node]");
-              if (destination && surface.current?.contains(destination)) editing.connect(source, destination.dataset.canvasNode);
-              else editing.cancel();
+              const destination = port.ownerDocument.elementFromPoint(startX2 + dx, startY2 + dy)?.closest("[data-port]");
+              if (destination && surface.current?.contains(destination)) current.connect(source, destination.dataset.port);
+              else current.cancel();
             },
             cancel() {
-              clear2();
+              gesture.current = null;
+              skipClick.current = true;
+              preview.clear();
               editing.cancel();
             }
           });
@@ -4439,7 +4524,7 @@
         gesture.current?.();
         const from = camera.current;
         const startX = e.clientX, startY = e.clientY;
-        function preview(dx, dy) {
+        function paintMove(dx, dy) {
           if (slot) {
             slot.dataset.held = "";
             slot.style.transform = "translate(" + (p.x + dx / from.scale - slot.offsetLeft) + "px," + (p.y + dy / from.scale - slot.offsetTop) + "px)";
@@ -4455,12 +4540,13 @@
           }
         }
         gesture.current = trackCanvasGesture(e, grip || e.target, {
-          paint: preview,
+          paint: paintMove,
           finish(dx, dy, moved) {
             clear();
             skipClick.current = Boolean(p) || moved;
             if (!moved) {
               if (p) setPlacing(p);
+              else if (editing.source) editing.cancel();
               return;
             }
             if (p) {
@@ -4483,6 +4569,10 @@
           return;
         }
         if (e.target.closest(".cb-canvas-tools, .cb-canvas-prompt, .cb-canvas-proxies")) return;
+        if (editing.source && e.target.matches(".cb-canvas-branch, .cb-branch-frame")) {
+          editing.cancel();
+          return;
+        }
         if (placing) {
           e.stopPropagation();
           if (e.target.closest(".cb-drag-handle")?.closest("[data-canvas-id]")?.dataset.canvasId !== placing.id) {
@@ -4521,13 +4611,13 @@
       function requestControl(attribute, key) {
         focusRequest.current = "[" + attribute + '="' + CSS.escape(key) + '"]';
       }
-      function focusBranch(row, origin = ["data-canvas-focus", row.key]) {
+      function focusBranch(row, origin = ["data-canvas-select", row.key]) {
         if (!branchFrame) branchOrigin.current = origin;
         setBranchFolds(/* @__PURE__ */ new Map([[row.key, false]]));
         editing.close();
         setPlacing(null);
         setBranch(row.endpoint);
-        requestControl("data-canvas-open", row.key);
+        requestControl("data-canvas-select", row.key);
       }
       function returnToCanvas() {
         if (branchOrigin.current) requestControl(...branchOrigin.current);
@@ -4546,7 +4636,7 @@
         if (row.depth > 5) {
           let parent = row.parent;
           while (parent && !frames.graph.nodes.has(parent.key)) parent = parent.parent;
-          focusBranch(parent ?? row, ["data-canvas-links", ""]);
+          focusBranch(parent ?? row, ["data-canvas-tools-toggle", ""]);
           requestControl("data-canvas-select", row.key);
           return;
         }
@@ -4562,10 +4652,10 @@
         editing.close();
         const origin = listOrigin.current;
         if (origin?.isConnected) origin.focus({ preventScroll: true });
-        else toolbar.current?.querySelector("[data-canvas-links]")?.focus({ preventScroll: true });
+        else surface.current?.closest(".cb-root")?.querySelector("[data-canvas-tools-toggle]")?.focus({ preventScroll: true });
       }
       function showList(links, origin) {
-        listOrigin.current = origin || surface.current.ownerDocument.activeElement;
+        listOrigin.current = toolbar.current?.contains(origin) ? surface.current.closest(".cb-root")?.querySelector("[data-canvas-tools-toggle]") : origin || surface.current.ownerDocument.activeElement;
         editing.show(links);
       }
       function openOutline(endpoint, addChild = false) {
@@ -4612,7 +4702,7 @@
       }, [target, frames, visibleIds]);
       React.useLayoutEffect(() => {
         if (!focusRequest.current) return;
-        const control = surface.current.querySelector(focusRequest.current) ?? toolbar.current?.querySelector(focusRequest.current);
+        const control = surface.current.closest(".cb-root")?.querySelector(focusRequest.current);
         if (!control) return;
         focusRequest.current = null;
         control.focus({ preventScroll: true });
@@ -4626,16 +4716,11 @@
         if (branch && !branchFrame) setBranch(null);
       }, [branch, branchFrame]);
       const controls = {
-        branchKey: branchFrame?.row.key,
         editing,
         selected: selectedKey,
-        select: (row) => {
-          if (editing.source) editing.connect(editing.source, row.key);
-          else editing.pick(row.key);
-        },
-        focus: focusBranch,
+        select: (row) => editing.pick(row.key),
         open: openOutline,
-        proxy: (key, links) => showList(links),
+        proxy: showList,
         fold(row) {
           const current = branchFrame ? branchModel : frames;
           const update = branchFrame ? setBranchFolds : setFolds;
@@ -4698,9 +4783,18 @@
             role: "region",
             "aria-label": tr("canvasView"),
             onPointerDown,
+            onPointerMove,
+            onPointerLeave: () => preview.clear(),
+            onScrollCapture: preview.repaint,
             onKeyDown: onKey,
             onFocusCapture: (e) => {
-              if (!preserveCamera.current && e.target.matches(":focus-visible")) reveal(e.target);
+              if (!e.target.matches(":focus-visible")) return;
+              if (!preserveCamera.current) reveal(e.target);
+              const origin = sourcePort();
+              if (origin && e.target.matches("[data-port]")) {
+                const box = e.target.getBoundingClientRect();
+                preview.point(origin, box.x + box.width / 2, box.y + box.height / 2);
+              } else preview.clear();
             },
             onContextMenu: (e) => {
               if (editing.source || gesture.current) {
@@ -4713,7 +4807,7 @@
               if (!wire && !port) return;
               e.preventDefault();
               const graph = (branchModel || frames).graph;
-              const links = wire ? graph.wires.get(wire.dataset.wire)?.links : graph.links.filter((link) => [link.a, link.b, link.start, link.end].some((row) => row.key === port.dataset.port));
+              const links = wire ? (branchConnections || connections).wires.find((item) => item.key === wire.dataset.wire)?.links : graph.links.filter((link) => [link.a, link.b, link.start, link.end].some((row) => row.key === port.dataset.port));
               if (links?.length) showList(links, port);
             },
             onClickCapture: onClick,
@@ -4731,7 +4825,7 @@
                 "data-canvas-id": card.id,
                 style: { left: p.x, top: p.y, width: frameWidth, height: p.height }
               },
-              frame ? h(Frame, { frame, model: frames, connections, controls, note: renderNote(card) }) : renderNote(card)
+              frame ? h(Frame, { frame, model: frames, connections, controls, renderNote: (options) => renderNote(card, options) }) : renderNote(card)
             );
           }), !branchFrame && connections?.wires.length > 0 && h(WireLayer, {
             model: frames,
@@ -4772,7 +4866,17 @@
           frames && h(
             "svg",
             { className: "cb-canvas-preview", "aria-hidden": true },
-            h("path", { ref: previewLine, "data-canvas-preview": "" })
+            h("defs", null, h("marker", {
+              id: previewMarker,
+              viewBox: "0 0 8 8",
+              refX: 8,
+              refY: 4,
+              markerWidth: 8,
+              markerHeight: 8,
+              markerUnits: "userSpaceOnUse",
+              orient: "auto"
+            }, h("polygon", { points: "0,0 8,4 0,8", fill: "var(--cb-accent)" }))),
+            h("path", { ref: previewLine, "data-canvas-preview": "", markerEnd: editing.directed ? "url(#" + previewMarker + ")" : void 0 })
           ),
           frames && editing.list && h(RelationList, { graph: frames.graph, editing, locate, dismiss: dismissList }),
           placing && h(
@@ -4792,25 +4896,37 @@
         ),
         h(
           "div",
-          { className: "cb-canvas-tools", ref: toolbar, "data-native-wheel": "" },
+          {
+            className: "cb-canvas-tools",
+            id: toolsId,
+            popover: "auto",
+            role: "group",
+            "aria-label": tr("canvasTools"),
+            ref: toolbar,
+            "data-native-wheel": ""
+          },
           frames && h(
             React.Fragment,
             null,
             h("button", {
               type: "button",
-              className: "cb-btn cb-cross-links",
+              className: "cb-btn",
               "data-canvas-all-links": "",
-              "aria-pressed": editing.all,
+              "aria-pressed": !editing.all,
+              disabled: !selected && editing.all,
               onClick: () => editing.setAll(!editing.all)
-            }, tr("canvasAllLinks")),
+            }, tr("canvasSelectionLinks")),
             h("button", {
               type: "button",
               className: "cb-btn",
               "data-canvas-links": "",
               "aria-expanded": editing.list === "all",
-              onClick: (e) => editing.list === "all" ? dismissList() : showList(null, e.currentTarget)
+              onClick: (e) => {
+                toolbar.current.hidePopover();
+                editing.list === "all" ? dismissList() : showList(null, e.currentTarget);
+              }
             }, tr("netLinks")),
-            h(
+            h("label", { className: "cb-mode-choice" }, tr("netMode"), h(
               "select",
               {
                 value: editing.directed ? "directed" : "undirected",
@@ -4825,19 +4941,34 @@
               },
               h("option", { value: "directed" }, tr("netDirected")),
               h("option", { value: "undirected" }, tr("netUndirected"))
-            ),
+            )),
+            selected?.hasChildren && selected.key !== branchFrame?.row.key && h("button", {
+              type: "button",
+              className: "cb-btn",
+              "data-canvas-focus": selected.key,
+              onClick: () => {
+                toolbar.current.hidePopover();
+                focusBranch(selected);
+              }
+            }, tr("canvasFocusBranch").replace("{title}", () => selected.title)),
             selected && h("button", {
               type: "button",
               className: "cb-btn",
               "data-canvas-add-child": "",
               disabled: !selected.writable || !controller.mayWriteCard(selected.endpoint.cardId, "createNode"),
-              onClick: () => openOutline(selected.endpoint, true)
+              onClick: () => {
+                toolbar.current.hidePopover();
+                openOutline(selected.endpoint, true);
+              }
             }, tr("treeAddChild"))
           ),
           !branchFrame && h(
-            React.Fragment,
-            null,
-            h("button", { type: "button", className: "cb-btn", onClick: fit }, tr("canvasFit")),
+            "div",
+            { className: "cb-canvas-zoom" },
+            h("button", { type: "button", className: "cb-btn", onClick: () => {
+              toolbar.current.hidePopover();
+              fit();
+            } }, tr("canvasFit")),
             h("button", { type: "button", className: "cb-btn", "aria-label": tr("canvasZoomOut"), onClick: () => zoom(1 / 1.25) }, "−"),
             h("span", { ref: zoomLabel }, Math.round(camera.current.scale * 100) + "%"),
             h("button", { type: "button", className: "cb-btn", "aria-label": tr("canvasZoomIn"), onClick: () => zoom(1.25) }, "+")
@@ -5406,6 +5537,7 @@
       const s = useStore(selectBoard);
       const panelRef = React.useRef(null);
       const searchRef = React.useRef(null);
+      const canvasToolsId = React.useId();
       const [, setMinute] = React.useState(() => Math.floor(Date.now() / 6e4));
       React.useEffect(() => {
         const stop = globalThis.document ? watchBoard((options) => {
@@ -5494,7 +5626,7 @@
           }
         });
       }
-      function renderNote(card) {
+      function renderNote(card, options) {
         const groupId = cardGroupId(card, s.groups);
         return h(NoteCard, {
           groupId,
@@ -5510,7 +5642,8 @@
           // Keep the focused grip mounted while its keyboard move is being saved.
           canMove: controller.mayWriteCard(card.id, "moveCard") || controller.cardOperation(card.id)?.verb === "moveCard",
           timeLabel: relTime(card.updatedAt),
-          localeKey
+          localeKey,
+          ...options
         });
       }
       let body;
@@ -5543,6 +5676,7 @@
           ),
           h(FreeCanvas, {
             key: s.boardStatus,
+            toolsId: canvasToolsId,
             cards: s.cards,
             visible: canvasCards,
             renderNote,
@@ -5580,11 +5714,11 @@
           h(
             "nav",
             { className: "cb-rail", "aria-label": tr("cards"), ...arrangement.listProps },
-            visible.map(renderNote)
+            visible.map((card) => renderNote(card))
           )
         );
       } else {
-        body = h("div", { className: "cb-grid", ...arrangement.listProps }, visible.map(renderNote));
+        body = h("div", { className: "cb-grid", ...arrangement.listProps }, visible.map((card) => renderNote(card)));
       }
       return h(
         "div",
@@ -5649,6 +5783,19 @@
               "span",
               { className: "cb-count" },
               query || s.groupFilter !== ALL_GROUPS ? tr("matchedCount").replace("{n}", String(matches.length)).replace("{total}", String(listed.length)) : listed.length
+            ),
+            canvas && listed.length > 0 && h(
+              "button",
+              {
+                type: "button",
+                className: "cb-tool-btn cb-canvas-tools-toggle",
+                "data-canvas-tools-toggle": "",
+                popovertarget: canvasToolsId,
+                title: tr("canvasTools"),
+                "aria-label": tr("canvasTools")
+              },
+              h(Icon, { name: "settings", size: 16 }),
+              tr("canvasTools")
             )
           ),
           h(GroupPicker, { mode: "filter", value: s.groupFilter, onChange: controller.filterGroup }),
@@ -6582,8 +6729,7 @@
       netOpen: "打开节点",
       netHint: "先点起点，再点终点，也可从起点拖到终点。右键连线可解除。",
       netEmpty: "还没有关联",
-      netChooseDifferent: "请选择两个不同的活动端点。",
-      netExists: "这个方向的关联已存在。",
+      netExists: "这条关联已存在。",
       netAdded: "已关联",
       netRemoved: "已解除关联",
       netRemove: "解除关联",
@@ -6715,13 +6861,13 @@
       turnInheritedOnly: "此会话继承了上级历史，尚无本节点自己的轮次。",
       layout: "白板布局",
       childCount: "{n} 个子节点",
-      remainingChildren: "还有 {n} 个 · 查看大纲",
       backToCanvas: "返回画布",
       resizePanes: "调整主窗宽度",
       gridView: "网格",
       canvasView: "画布",
-      canvasAllLinks: "全板关联",
-      canvasSelectNode: "查看「{title}」的关联",
+      canvasTools: "画布工具",
+      canvasSelectionLinks: "只看所选节点的关联",
+      canvasSelectNode: "选择「{title}」",
       canvasCrossLinks: "跨卡关联",
       canvasFocusBranch: "聚焦「{title}」",
       canvasHiddenLinks: "{n} 条隐藏关联",
@@ -6921,8 +7067,7 @@
       netOpen: "Open node",
       netHint: "Choose the source, then the target, or drag between them. Right-click a line to disconnect it.",
       netEmpty: "No connections yet",
-      netChooseDifferent: "Choose two different active endpoints.",
-      netExists: "A connection already exists in this direction.",
+      netExists: "This connection already exists.",
       netAdded: "Connected",
       netRemoved: "Connection removed",
       netRemove: "Disconnect",
@@ -7054,13 +7199,13 @@
       turnInheritedOnly: "This session has inherited history and no turns of its own yet.",
       layout: "Board layout",
       childCount: "Child nodes · {n}",
-      remainingChildren: "{n} more · View outline",
       backToCanvas: "Back to canvas",
       resizePanes: "Resize main pane",
       gridView: "Grid",
       canvasView: "Canvas",
-      canvasAllLinks: "All connections",
-      canvasSelectNode: "Show connections for “{title}”",
+      canvasTools: "Canvas tools",
+      canvasSelectionLinks: "Only connections to selection",
+      canvasSelectNode: "Select “{title}”",
       canvasCrossLinks: "Cross-card connections",
       canvasFocusBranch: "Focus on “{title}”",
       canvasHiddenLinks: "{n} hidden connections",
@@ -7395,15 +7540,12 @@
 .cb-note-title { min-width: 0; margin: 0; font-size: 17px; font-weight: 600; line-height: 1.4; overflow-wrap: anywhere; }
 .cb-note-open { padding: 0; border: 0; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
 .cb-note-open:focus-visible { outline: 2px solid var(--dsw-alias-border-selected); }
-.cb-note-children { display: grid; gap: 3px; margin: 8px 0 4px; padding-inline-start: 9px; border-inline-start: 2px solid var(--dsw-alias-border-l1); }
-.cb-child-label { padding-inline-start: 4px; color: var(--dsw-alias-label-secondary); font-size: 12px; }
-.cb-child-preview, .cb-child-count {
+.cb-child-count {
   justify-self: start; align-self: flex-start; min-height: 24px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   padding: 2px 4px; border: 0; border-radius: 4px; background: transparent; color: var(--cb-action); text-align: start;
   font: inherit; font-size: 12px; cursor: pointer;
 }
-.cb-child-preview:hover, .cb-child-count:hover { background: var(--dsw-alias-interactive-bg-hover); }
-.cb-child-count { color: var(--dsw-alias-label-secondary); }
+.cb-child-count:hover { background: var(--dsw-alias-interactive-bg-hover); }
 .cb-drag-handle {
   display: inline-grid;
   flex: none;
@@ -7958,7 +8100,7 @@
 }
 @media (pointer: coarse) {
   .cb-version-select select, .cb-version-select input, .cb-version-downgrade label { min-height: 44px; }
-  .cb-child-preview, .cb-child-count { min-width: 44px; min-height: 44px; }
+  .cb-child-count { min-width: 44px; min-height: 44px; }
   .cb-title-trigger, .cb-title-editor input { min-height: 44px; }
   .cb-tab, .cb-tool-btn, .cb-view-btn, .cb-chip, .cb-btn, .cb-drag-handle, .cb-icon-btn { min-height: 44px; min-width: 44px; }
   .cb-search-box { min-height: 44px; }
@@ -7969,7 +8111,7 @@
   var split_resizer_default = '.cb-split-resizer { display: none; }\n@container cardbench (width > 660px) {\n  .cb-split {\n    grid-template-columns: minmax(0, var(--cb-primary-width, 65%)) 12px minmax(0, 1fr);\n    grid-template-areas: "detail resizer rail";\n    column-gap: 0;\n  }\n  .cb-split-resizer {\n    grid-area: resizer;\n    display: grid;\n    place-items: center;\n    cursor: col-resize;\n    touch-action: none;\n    user-select: none;\n    outline-offset: -2px;\n  }\n  .cb-split-resizer::after {\n    content: "";\n    width: 3px;\n    height: 32px;\n    border-radius: 3px;\n    background: var(--dsw-alias-border-l1);\n  }\n  .cb-split-resizer:is(:hover, :focus-visible, [data-dragging])::after {\n    background: var(--cb-accent);\n  }\n  .cb-split-resizer:focus-visible { outline: 2px solid var(--dsw-alias-border-selected); }\n}\n';
 
   // src/client/free-canvas.css
-  var free_canvas_default = '.cb-scroll-canvas { display:flex; flex-direction:column; padding:0 var(--cb-gutter) 8px; }\n.cb-canvas-shell { flex:1 0 215px; min-width:0; display:flex; flex-direction:column; }\n.cb-free-canvas {\n  flex:1 0 170px; min-width:0; position:relative; isolation:isolate; overflow:clip;\n  border:1px solid var(--dsw-alias-border-l1); border-radius:var(--cb-radius);\n  background:var(--dsw-alias-bg-base);\n}\n.cb-canvas-ground {\n  position:absolute; inset:0; cursor:grab; touch-action:none;\n  background-image:radial-gradient(circle,var(--dsw-alias-border-l2) 1px,transparent 1.1px);\n  background-size:18px 18px;\n}\n.cb-canvas-ground:active { cursor:grabbing; }\n.cb-canvas-world { position:absolute; inset:0; transform-origin:0 0; pointer-events:none; }\n.cb-canvas-slot { position:absolute; pointer-events:auto; z-index:1; }\n.cb-canvas-slot[data-held] { z-index:2; pointer-events:none; }\n.cb-canvas-slot:focus-within { z-index:2; }\n.cb-canvas-slot .cb-note { height:100%; overflow:hidden; }\n.cb-canvas-slot .cb-note-open { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; overflow:hidden; }\n.cb-canvas-slot .cb-note-body, .cb-canvas-slot .cb-blocks { min-height:0; overflow:hidden; }\n.cb-canvas-slot .cb-note-foot { margin-top:auto; flex-shrink:0; }\n.cb-canvas-tools, .cb-canvas-prompt {\n  position:absolute; padding:4px; display:flex; align-items:center; gap:4px;\n  color:var(--dsw-alias-label-primary); background:var(--dsw-alias-bg-layer-1);\n  border:1px solid var(--dsw-alias-border-l1); border-radius:10px;\n}\n.cb-canvas-tools { bottom:8px; inset-inline-end:8px; }\n.cb-canvas-tools .cb-btn { min-width:32px; padding:4px 8px; border:0; }\n.cb-canvas-tools span { min-width:36px; text-align:center; font-size:12px; font-variant-numeric:tabular-nums; }\n.cb-canvas-prompt { inset-block-start:8px; inset-inline-start:8px; max-width:calc(100% - 24px); }\n.cb-free-canvas[data-placing] .cb-canvas-ground { cursor:crosshair; }\n@media (pointer:coarse) { .cb-canvas-tools .cb-btn { min-width:44px; min-height:44px; } }\n\n.cb-frame {\n  position:absolute; box-sizing:border-box; min-width:0; border-radius:8px;\n  color:var(--dsw-alias-label-primary); background:var(--dsw-alias-bg-layer-1);\n  box-shadow:inset 0 0 0 1px var(--dsw-alias-border-l2);\n}\n.cb-frame:has(> .cb-frame) {\n  background:color-mix(in srgb,var(--cb-tonal) 48%,var(--dsw-alias-bg-layer-1));\n}\n.cb-frame-card { border-radius:var(--cb-radius); }\n.cb-frame-note > .cb-note { height:100%; min-height:0; }\n.cb-frame-card:has(> .cb-frame-head) > .cb-frame-note .cb-note {\n  border-radius:var(--cb-radius) var(--cb-radius) 0 0; padding:9px 12px 6px;\n}\n.cb-frame-card:has(> .cb-frame-head) > .cb-frame-note .cb-note-open,\n.cb-frame-card:has(> .cb-frame-head) > .cb-frame-note .cb-note-body {\n  display:block; max-width:100%; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;\n}\n.cb-frame-card:has(> .cb-frame-head) > .cb-frame-note .cb-note-body { flex:none; line-height:18px; }\n.cb-frame-note .cb-note-title { flex:1; }\n.cb-frame-note .cb-note-foot { flex-wrap:nowrap; white-space:nowrap; overflow:hidden; }\n.cb-frame-note .cb-kind { min-width:0; overflow:hidden; }\n.cb-frame-note .cb-note-foot { padding-top:3px; }\n.cb-frame-head {\n  box-sizing:border-box; height:44px; display:flex; gap:3px; align-items:center;\n  padding:0 5px; min-width:0; overflow:hidden;\n}\n.cb-frame-head button {\n  height:36px; min-width:32px; margin:0; padding:0 4px; border:0;\n  border-radius:5px; cursor:pointer; color:var(--dsw-alias-label-secondary); background:transparent; font:inherit;\n}\n.cb-frame-head button:hover, .cb-frame-head button:focus-visible { background:var(--dsw-alias-bg-layer-2); color:var(--cb-ink); }\n.cb-frame-head .cb-frame-title {\n  min-width:0; flex:1 1 70px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;\n  text-align:start; color:var(--cb-ink); font-weight:550;\n}\n.cb-frame-head .cb-frame-focus { margin-inline-start:auto; }\n.cb-frame-head .cb-frame-proxy { min-width:36px; color:var(--cb-action); white-space:nowrap; font-size:12px; }\n.cb-frame-card > .cb-frame-head .cb-frame-fold { flex:1; text-align:start; padding-inline-start:8px; font-size:12px; }\n.cb-frame-wires { position:absolute; top:0; left:0; width:1px; height:1px; overflow:visible; z-index:3; pointer-events:none; }\n.cb-frame-wires.cb-frame-hits { z-index:0; }\n.cb-branch-frame > .cb-frame { z-index:1; }\n.cb-frame-wires [data-canvas-wire] { fill:none; stroke:var(--cb-accent); stroke-width:1.8; }\n.cb-frame-wires [data-emphasis] { stroke-width:2.8; }\n.cb-frame-wires [data-proxy] { stroke-dasharray:5 4; }\n.cb-frame-wire-hit { fill:none; stroke:transparent; stroke-width:12; pointer-events:stroke; cursor:pointer; }\n.cb-frame-wires marker path { fill:var(--cb-accent); }\n.cb-canvas-tools[hidden] { display:none; }\n.cb-canvas-tools .cb-cross-links { font-size:12px; }\n.cb-cross-links[aria-pressed=true] { color:var(--cb-on-tonal); background:var(--cb-tonal); }\n.cb-canvas-branch {\n  position:absolute; inset:0; padding:12px; box-sizing:border-box; overflow:auto;\n  background:var(--dsw-alias-bg-base); color:var(--cb-ink);\n}\n.cb-canvas-trail {\n  display:flex; gap:5px 8px; align-items:center; flex-wrap:wrap; margin-bottom:12px;\n  color:var(--dsw-alias-label-secondary); overflow-wrap:anywhere;\n}\n.cb-canvas-trail .cb-link { margin:0; }\n.cb-branch-frame { position:relative; max-width:640px; margin-inline:auto; }\n.cb-canvas-proxies {\n  position:absolute; top:8px; inset-inline-end:8px; z-index:4; box-sizing:border-box;\n  width:min(360px,calc(100% - 16px)); max-height:calc(100% - 64px); overflow:auto;\n  padding:10px; border:1px solid var(--dsw-alias-border-l2); border-radius:10px;\n  color:var(--cb-ink); background:var(--dsw-alias-bg-layer-1);\n}\n.cb-canvas-proxies header, .cb-canvas-pair { display:flex; align-items:center; gap:6px; }\n.cb-canvas-proxies header { justify-content:space-between; }\n.cb-canvas-pair { margin-top:5px; border-top:1px solid var(--dsw-alias-border-l1); padding-top:5px; flex-wrap:wrap; }\n.cb-canvas-pair button {\n  min-width:0; padding:3px; background:transparent; cursor:pointer; text-align:start;\n  color:var(--cb-action); border:none; font:inherit; overflow-wrap:anywhere;\n}\n.cb-frame[data-selected] { box-shadow:inset 0 0 0 2px var(--cb-accent); }\n.cb-frame-head { padding-inline-end:12px; }\n.cb-frame-head .cb-frame-select { min-width:24px; color:var(--dsw-alias-label-secondary); }\n.cb-frame-head .cb-frame-select[aria-pressed=true] { color:var(--cb-accent); background:var(--cb-tonal); }\n.cb-frame-port {\n  position:absolute; inset-inline-end:-11px; width:22px; height:44px; padding:0; border:0;\n  background:transparent; color:var(--cb-accent); cursor:crosshair; touch-action:none; z-index:1;\n}\n.cb-frame-port::after {\n  content:""; display:block; margin:auto; width:10px; height:10px; box-sizing:border-box;\n  background:var(--dsw-alias-bg-layer-1); border:2px solid currentColor; border-radius:50%;\n}\n.cb-frame-port:hover::after, .cb-frame-port[aria-pressed=true]::after { background:currentColor; }\n.cb-frame-port[aria-disabled=true] { color:var(--dsw-alias-label-secondary); cursor:default; }\n.cb-canvas-preview { position:absolute; inset:0; width:100%; height:100%; z-index:4; pointer-events:none; }\n.cb-canvas-preview path { fill:none; stroke:var(--cb-accent); stroke-width:2; stroke-dasharray:5 3; }\n.cb-canvas-tools {\n  position:static; flex:none; align-self:stretch; justify-content:flex-start; flex-wrap:nowrap;\n  overflow-x:auto; overscroll-behavior-inline:contain; box-sizing:border-box; min-width:0; margin-top:4px;\n}\n.cb-canvas-tools > * { flex:none; }\n.cb-canvas-tools :is(button, select) { white-space:nowrap; }\n.cb-canvas-tools select {\n  color:var(--cb-ink); background:var(--dsw-alias-bg-layer-1); font:inherit; padding:4px;\n  border:1px solid var(--dsw-alias-border-l2); border-radius:5px;\n}\n.cb-canvas-proxies { z-index:6; }\n.cb-relation-status { position:static; flex:none; max-width:100%; border:0; padding:2px 4px; font-size:12px; }\n.cb-relation-status span { white-space:nowrap; min-width:0; overflow:hidden; text-overflow:ellipsis; }\n.cb-relation-status button { flex:none; }\n.cb-canvas-branch { padding:12px 34px 12px 12px; }\n.cb-canvas-pair [data-canvas-remove] { margin-inline-start:auto; }\n@media (pointer:coarse) {\n  .cb-frame-head { gap:2px; padding-inline:2px; }\n  .cb-frame-head button, .cb-canvas-trail button, .cb-canvas-proxies button { min-height:44px; min-width:44px; }\n  .cb-frame-head .cb-frame-proxy { min-width:44px; }\n  .cb-frame-note .cb-drag-handle { min-width:44px; min-height:44px; }\n  .cb-frame-port { inset-inline-end:-22px; width:44px; }\n  .cb-frame-head { padding-inline-end:22px; }\n  .cb-frame-head .cb-frame-select { min-width:44px; }\n  .cb-frame-double {\n    display:grid; grid-template-columns:44px minmax(44px,1fr) 44px; grid-template-rows:44px 44px;\n    gap:0 2px; height:88px;\n  }\n  .cb-frame-double .cb-frame-select { grid-area:1/1; }\n  .cb-frame-double .cb-frame-title { grid-area:1/2/2/4; }\n  .cb-frame-double .cb-frame-fold { grid-area:2/1; }\n  .cb-frame-double .cb-frame-proxy { grid-area:2/2; justify-self:start; }\n  .cb-frame-double .cb-frame-focus { grid-area:2/3; }\n  .cb-canvas-tools select { min-height:44px; }\n}\n';
+  var free_canvas_default = '.cb-scroll-canvas { display:flex; flex-direction:column; padding:0 var(--cb-gutter) 8px; }\r\n.cb-canvas-shell { flex:1 0 215px; min-width:0; display:flex; flex-direction:column; }\r\n.cb-free-canvas {\r\n  flex:1 0 170px; min-width:0; position:relative; isolation:isolate; overflow:clip;\r\n  border:1px solid var(--dsw-alias-border-l1); border-radius:var(--cb-radius);\r\n  background:var(--dsw-alias-bg-base);\r\n}\r\n.cb-canvas-ground {\r\n  position:absolute; inset:0; cursor:grab; touch-action:none;\r\n  background-image:radial-gradient(circle,var(--dsw-alias-border-l2) 1px,transparent 1.1px);\r\n  background-size:18px 18px;\r\n}\r\n.cb-canvas-ground:active { cursor:grabbing; }\r\n.cb-canvas-world { position:absolute; inset:0; transform-origin:0 0; pointer-events:none; }\r\n.cb-canvas-slot { position:absolute; pointer-events:auto; z-index:1; }\r\n.cb-canvas-slot:has(.cb-frame-fold[aria-expanded=true]) { z-index:2; }\r\n.cb-canvas-slot:has([data-selected]), .cb-canvas-slot:focus-within { z-index:3; }\r\n.cb-canvas-slot[data-held] { z-index:4; pointer-events:none; }\r\n.cb-canvas-slot .cb-note { height:100%; overflow:hidden; }\r\n.cb-canvas-slot .cb-note-open { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; overflow:hidden; }\r\n.cb-canvas-slot .cb-note-body, .cb-canvas-slot .cb-blocks { min-height:0; overflow:hidden; }\r\n.cb-canvas-slot .cb-note-foot { margin-top:auto; flex-shrink:0; }\r\n.cb-canvas-prompt {\r\n  position:absolute; inset-block-start:8px; inset-inline-start:8px; max-width:calc(100% - 24px);\r\n  padding:4px; display:flex; align-items:center; gap:4px;\r\n  color:var(--cb-ink); background:var(--dsw-alias-bg-layer-1);\r\n  border:1px solid var(--dsw-alias-border-l1); border-radius:8px;\r\n}\r\n.cb-free-canvas[data-placing] .cb-canvas-ground { cursor:crosshair; }\r\n.cb-canvas-tools-toggle { gap:5px; align-self:center; }\r\n.cb-canvas-tools {\r\n  box-sizing:border-box; position:fixed; inset:auto; margin:4px 0;\r\n  position-area:bottom span-right; position-try-fallbacks:flip-inline, flip-block;\r\n  width:min(240px, 96cqw); max-height:min(360px, 68dvh); overflow:auto;\r\n  padding:8px; border:1px solid var(--dsw-alias-border-l2); border-radius:var(--cb-radius);\r\n  background:var(--dsw-alias-bg-layer-1); color:var(--cb-ink);\r\n  box-shadow:0 6px 24px var(--dsw-alias-border-l2); font:inherit;\r\n}\r\n.cb-canvas-tools:popover-open { display:grid; gap:4px; }\r\n.cb-canvas-tools .cb-btn { padding:6px 8px; text-align:start; border:0; justify-content:flex-start; }\r\n.cb-canvas-tools .cb-btn[aria-pressed=true] { background:var(--cb-tonal); color:var(--cb-on-tonal); }\r\n.cb-mode-choice, .cb-canvas-zoom { display:flex; align-items:center; justify-content:space-between; gap:4px; }\r\n.cb-mode-choice { padding:5px 8px; font-size:13px; }\r\n.cb-mode-choice select {\r\n  color:var(--cb-ink); background:var(--dsw-alias-bg-layer-1); font:inherit; padding:4px;\r\n  border:1px solid var(--dsw-alias-border-l2); border-radius:5px;\r\n}\r\n.cb-canvas-zoom:not(:first-child) { padding-top:4px; border-top:1px solid var(--dsw-alias-border-l1); }\r\n.cb-canvas-zoom span { font-size:12px; font-variant-numeric:tabular-nums; }\r\n\r\n.cb-frame { position:absolute; box-sizing:border-box; min-width:0; color:var(--cb-ink); }\r\n.cb-frame-card, .cb-branch-frame {\r\n  border-radius:var(--cb-radius); background:var(--dsw-alias-bg-layer-1);\r\n  box-shadow:0 0 0 1px var(--dsw-alias-border-l2), 0 2px 6px var(--dsw-alias-border-l1);\r\n}\r\n.cb-frame-note .cb-note {\r\n  height:100%; min-height:0; border:0; background:transparent; padding:12px;\r\n}\r\n.cb-frame-note .cb-note-foot { min-height:25px; padding-top:4px; flex-wrap:nowrap; gap:4px; }\r\n.cb-frame-note .cb-kind { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; margin-inline-end:auto; }\r\n.cb-frame-note .cb-note-foot:has(.cb-frame-fold, .cb-frame-proxy) :is(time, .cb-thread-count) { display:none; }\r\n.cb-frame-note .cb-note-title { flex:1; }\r\n.cb-frame-note .cb-note-head { gap:2px; }\r\n.cb-frame-head {\r\n  box-sizing:border-box; height:44px; display:flex; align-items:center; gap:2px;\r\n  padding:0 12px 0 4px; min-width:0; border-top:1px solid var(--dsw-alias-border-l1);\r\n}\r\n.cb-frame button:is(.cb-frame-open, .cb-frame-fold, .cb-frame-proxy, .cb-frame-title) {\r\n  display:inline-flex; gap:3px; align-items:center; justify-content:center;\r\n  min-height:28px; padding:3px 5px; border:0; border-radius:5px;\r\n  cursor:pointer; background:transparent; color:var(--dsw-alias-label-secondary); font:inherit;\r\n}\r\n.cb-frame button:is(.cb-frame-open, .cb-frame-fold, .cb-frame-proxy, .cb-frame-title):is(:hover, :focus-visible) {\r\n  color:var(--cb-ink); background:var(--dsw-alias-interactive-bg-hover);\r\n}\r\n.cb-frame button.cb-frame-title {\r\n  display:block; flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;\r\n  text-align:start; color:var(--cb-ink); font-weight:500;\r\n}\r\n.cb-frame .cb-frame-fold, .cb-frame .cb-frame-proxy { flex:none; font-size:12px; white-space:nowrap; }\r\n.cb-frame .cb-frame-proxy { color:var(--cb-action); }\r\n.cb-frame-head .cb-frame-fold { width:26px; }\r\n.cb-frame[data-selected] > .cb-frame-head { border-radius:5px; background:var(--cb-tonal); }\r\n.cb-frame-card[data-selected] { outline:2px solid var(--cb-accent); }\r\n.cb-frame-wires { position:absolute; top:0; left:0; width:1px; height:1px; overflow:visible; z-index:5; pointer-events:none; }\r\n.cb-frame-wires.cb-frame-hits { z-index:0; }\r\n.cb-branch-frame > .cb-frame { z-index:1; }\r\n.cb-frame-wires [data-canvas-wire] { fill:none; stroke:var(--cb-accent); stroke-width:1.8; }\r\n.cb-frame-wires [data-emphasis] { stroke-width:2.8; }\r\n.cb-frame-wires [data-proxy] { stroke-dasharray:5 4; }\r\n.cb-frame-wire-hit { fill:none; stroke:transparent; stroke-width:12; pointer-events:stroke; cursor:pointer; }\r\n.cb-frame-wires marker path { fill:var(--cb-accent); }\r\n.cb-canvas-branch {\r\n  position:absolute; inset:0; padding:12px; box-sizing:border-box; overflow:auto;\r\n  background:var(--dsw-alias-bg-base); color:var(--cb-ink);\r\n}\r\n.cb-canvas-trail {\r\n  display:flex; gap:5px 8px; align-items:center; flex-wrap:wrap; margin-bottom:12px;\r\n  color:var(--dsw-alias-label-secondary); overflow-wrap:anywhere;\r\n}\r\n.cb-canvas-trail .cb-link { margin:0; }\r\n.cb-branch-frame { position:relative; max-width:640px; margin-inline:auto; }\r\n.cb-canvas-proxies {\r\n  position:absolute; top:8px; inset-inline-end:8px; z-index:4; box-sizing:border-box;\r\n  width:min(360px,calc(100% - 16px)); max-height:calc(100% - 64px); overflow:auto;\r\n  padding:10px; border:1px solid var(--dsw-alias-border-l2); border-radius:10px;\r\n  color:var(--cb-ink); background:var(--dsw-alias-bg-layer-1);\r\n}\r\n.cb-canvas-proxies header, .cb-canvas-pair { display:flex; align-items:center; gap:6px; }\r\n.cb-canvas-proxies header { justify-content:space-between; }\r\n.cb-canvas-pair { margin-top:5px; border-top:1px solid var(--dsw-alias-border-l1); padding-top:5px; flex-wrap:wrap; }\r\n.cb-canvas-pair button {\r\n  min-width:0; padding:3px; background:transparent; cursor:pointer; text-align:start;\r\n  color:var(--cb-action); border:none; font:inherit; overflow-wrap:anywhere;\r\n}\r\n.cb-frame-port {\r\n  position:absolute; inset-inline-end:-11px; width:22px; height:44px; padding:0; border:0;\r\n  background:transparent; color:var(--cb-accent); cursor:crosshair; touch-action:none; z-index:1;\r\n}\r\n.cb-frame-port::after {\r\n  content:""; display:block; margin:auto; width:10px; height:10px; box-sizing:border-box;\r\n  background:var(--dsw-alias-bg-layer-1); border:2px solid currentColor; border-radius:50%;\r\n}\r\n.cb-frame-port:hover::after, .cb-frame-port[aria-pressed=true]::after { background:currentColor; }\r\n.cb-frame-port[data-link-target]::after {\r\n  background:currentColor; outline:2px solid currentColor; outline-offset:3px;\r\n}\r\n.cb-frame-port[aria-disabled=true] { color:var(--dsw-alias-label-secondary); cursor:default; }\r\n.cb-canvas-preview { position:absolute; inset:0; width:100%; height:100%; z-index:4; pointer-events:none; }\r\n.cb-canvas-preview path { fill:none; stroke:var(--cb-accent); stroke-width:2; stroke-dasharray:5 3; }\r\n.cb-canvas-proxies { z-index:6; }\r\n.cb-relation-status { position:static; flex:none; max-width:100%; border:0; padding:2px 4px; font-size:12px; }\r\n.cb-relation-status span { white-space:nowrap; min-width:0; overflow:hidden; text-overflow:ellipsis; }\r\n.cb-relation-status button { flex:none; }\r\n.cb-canvas-branch { padding:12px 34px 12px 12px; }\r\n.cb-canvas-pair [data-canvas-remove] { margin-inline-start:auto; }\r\n@media (pointer:coarse) {\r\n  .cb-frame button:is(.cb-frame-open, .cb-frame-fold, .cb-frame-proxy, .cb-frame-title),\r\n  .cb-canvas-trail button, .cb-canvas-proxies button, .cb-canvas-tools select { min-height:44px; min-width:44px; }\r\n  .cb-frame-port { inset-inline-end:-22px; width:44px; }\r\n  .cb-frame-head { padding-inline-end:22px; }\r\n}\r\n';
 
   // src/client/idea-tree.css
   var idea_tree_default = ".cb-outline {\n  container: cardbench-outline / inline-size;\n  min-width: 0;\n}\n.cb-idea-tree {\n  display: grid;\n  grid-template-columns: minmax(188px, .85fr) minmax(0, 1.65fr);\n  align-items: start;\n  gap: clamp(12px, 1.6cqi, 24px);\n  min-width: 0;\n}\n.cb-tree-map, .cb-tree-detail {\n  min-width: 0;\n  box-sizing: border-box;\n  border: 1px solid var(--dsw-alias-border-l1);\n  border-radius: 16px;\n  background: var(--dsw-alias-bg-layer-1);\n}\n.cb-tree-map { overflow: hidden; background: var(--dsw-alias-bg-base); }\n.cb-tree-heading {\n  margin: 0;\n  padding: 16px 18px 6px;\n  font-size: 14px;\n  font-weight: 600;\n}\n.cb-tree-rows { padding: 6px; max-height: 65vh; overflow: auto; }\n.cb-tree-row {\n  position: relative;\n  display: flex;\n  align-items: center;\n  min-height: 40px;\n  padding-inline-start: calc(4px + var(--cb-tree-indent) * clamp(6px, .85cqi, 13px));\n  border-radius: 12px;\n}\n.cb-tree-row:hover { background: var(--dsw-alias-bg-layer-2); }\n.cb-tree-row[data-selected] {\n  background: var(--cb-tonal);\n  color: var(--cb-on-tonal);\n}\n.cb-tree-row button, .cb-tree-path button {\n  color: inherit; font: inherit; background: transparent; border: 0; cursor: pointer;\n}\n.cb-tree-row button:focus-visible, .cb-tree-path button:focus-visible,\n.cb-tree-form :is(textarea, input):focus-visible {\n  outline: 2px solid var(--dsw-alias-border-selected); outline-offset: -1px;\n}\n.cb-tree-toggle, .cb-tree-leaf {\n  display: grid;\n  place-items: center;\n  width: 28px;\n  flex: 0 0 28px;\n  height: 32px;\n  box-sizing: border-box;\n}\n.cb-tree-toggle { padding: 0; border-radius: 50%; }\n.cb-tree-toggle:hover { background: var(--dsw-alias-bg-layer-2); }\n.cb-tree-chevron {\n  width: 7px; height: 7px;\n  border: solid currentColor;\n  border-width: 0 1.5px 1.5px 0;\n  transform: rotate(-45deg);\n}\n.cb-tree-chevron[data-expanded] { transform: rotate(45deg) translate(-1px, -1px); }\n.cb-tree-leaf::before {\n  content: '';\n  width: 6px; height: 9px;\n  border-inline-start: 1px solid var(--dsw-alias-border-l2);\n  border-bottom: 1px solid var(--dsw-alias-border-l2);\n  transform: translateY(-2px);\n}\n.cb-tree-select {\n  flex: 1; min-width: 0;\n  display: flex; align-items: center; gap: 7px;\n  text-align: start; padding: 7px 10px 7px 2px; min-height: 36px;\n  border-radius: 8px;\n}\n.cb-tree-row-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n.cb-tree-row[data-selected] .cb-tree-row-title { font-weight: 600; }\n.cb-tree-tag {\n  flex: none; padding: 1px 7px; color: var(--dsw-alias-label-secondary); font-size: 12px;\n  border-radius: 999px; border: 1px solid var(--dsw-alias-border-l1);\n}\n.cb-tree-session-icon {\n  position: relative; flex: none; width: 10px; height: 7px; border-radius: 3px;\n  border: 1px solid var(--dsw-alias-label-secondary); margin-inline-start: auto;\n}\n.cb-tree-session-icon::after {\n  content: ''; position: absolute; left: 2px; bottom: -3px; height: 3px;\n  border-inline-start: 1px solid var(--dsw-alias-label-secondary); transform: skew(-25deg);\n}\n.cb-tree-detail { padding: clamp(16px, 2.2cqi, 32px); }\n.cb-tree-path { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 16px; }\n.cb-tree-path, .cb-tree-meta { color: var(--dsw-alias-label-secondary); font-size: 12px; }\n.cb-tree-path button { padding: 4px; border-radius: 6px; text-align: start; }\n.cb-tree-path button:hover { background: var(--dsw-alias-bg-layer-2); }\n.cb-tree-path > * { max-width: 100%; overflow-wrap: anywhere; }\n.cb-tree-meta { display: flex; gap: 8px; align-items: center; }\n.cb-tree-node-title { margin: 4px 0 16px; line-height: 1.3; font-size: clamp(20px, 2.2cqi, 26px); font-weight: 550; overflow-wrap: anywhere; }\n.cb-tree-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }\n.cb-tree-actions .cb-link { margin: 0; }\n.cb-tree-form {\n  display: grid; gap: 12px; margin-top: 16px; padding: 14px;\n  border-radius: 12px; background: var(--dsw-alias-bg-base);\n}\n.cb-tree-form label { display: grid; min-width: 0; gap: 4px; color: var(--dsw-alias-label-secondary); font-size: 12px; }\n.cb-tree-context { margin: 0; color: var(--dsw-alias-label-secondary); font-size: 12px; overflow-wrap: anywhere; }\n.cb-tree-form :is(input, textarea) {\n  box-sizing: border-box; min-width: 0; width: 100%; padding: 10px 12px;\n  border: 1px solid var(--dsw-alias-border-l2); border-radius: 10px;\n  background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); font: inherit; font-size: 14px;\n}\n.cb-tree-form textarea { resize: vertical; min-height: 68px; }\n.cb-tree-detail .cb-drawer-error { margin: 10px 0 0; overflow-wrap: anywhere; }\n.cb-turn-history { margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--dsw-alias-border-l1); }\n.cb-turn-history header { display: flex; align-items: baseline; flex-wrap: wrap; gap: 10px; }\n.cb-turn-history h3 { margin: 0; font-size: 14px; font-weight: 600; }\n.cb-turn-history .cb-link { margin: 0; }\n.cb-turn-content { margin-top: 9px; }\n.cb-turn-meta { display: flex; flex-wrap: wrap; gap: 4px 9px; color: var(--dsw-alias-label-secondary); font-size: 12px; }\n.cb-turn-meta strong { color: var(--dsw-alias-label-primary); }\n.cb-turn-records h4 { margin: 12px 0 4px; font-size: 12px; color: var(--dsw-alias-label-secondary); }\n.cb-turn-text {\n  white-space: pre-wrap;\n  overflow-wrap: anywhere;\n  margin: 3px 0 7px;\n  padding-inline-start: 8px;\n  border-inline-start: 2px solid var(--dsw-alias-border-l2);\n}\n.cb-turn-empty { margin: 4px 0; font-size: 12px; color: var(--dsw-alias-label-secondary); }\n.cb-turn-error { margin: 5px 0; color: var(--dsw-alias-state-error-primary); overflow-wrap: anywhere; }\n.cb-turn-content > .cb-btn { margin-top: 5px; }\n@container cardbench-outline (max-width: 650px) {\n  .cb-idea-tree { grid-template-columns: minmax(0, 1fr); align-content: start; gap: 8px; }\n  .cb-tree-rows { max-height: 34vh; }\n  .cb-tree-detail { padding: 16px; }\n  .cb-tree-path { margin-bottom: 9px; }\n}\n@media (pointer: coarse) {\n  .cb-tree-toggle, .cb-tree-leaf { width: 44px; flex-basis: 44px; height: 44px; }\n  .cb-tree-select, .cb-tree-path button { min-height: 44px; }\n}\n";

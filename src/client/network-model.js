@@ -1,10 +1,10 @@
 import { pendingThreadAction } from '../shared/thread-status.js'
-import { buildNodeTree } from '../shared/node-tree.js'
 import { isArchivedNode } from './board-tree.js'
 
 // Storage IDs permit letters, digits, underscores and hyphens. A slash is an
 // unambiguous separator, including when a root and its card have the same ID.
 export const endpointKey = ({ cardId, nodeId }) => cardId + '/' + nodeId
+export const pairKey = (a, b) => a < b ? a + '|' + b : b + '|' + a
 
 // Resolve sibling names once. Descendants inherit the distinguished segment when
 // their path is requested, even if that ancestor is folded or archived.
@@ -31,17 +31,9 @@ function markSameNames(siblings, labels) {
 
 /** Project the normalized outline into active graph endpoints. Archived nodes
  * may have active descendants. Keep their names in the path to those nodes. */
-export function buildNetwork(cards, threads, edges, folded, getTree) {
-  if (!getTree) {
-    const byCard = new Map()
-    for (const thread of threads) {
-      if (!byCard.has(thread.cardId)) byCard.set(thread.cardId, [])
-      byCard.get(thread.cardId).push(thread)
-    }
-    getTree = card => buildNodeTree(card, byCard.get(card.id) || [])
-  }
+export function buildNetwork(cards, edges, folded, getTree) {
   const nodes = new Map()
-  const cardsInOrder = cards.filter(card => card.status === 'active' || card.pendingAction)
+  const cardsInOrder = cards.filter(card => card.status === 'active')
     .sort((a, b) => (a.createdAt || '').localeCompare(b.createdAt || '') || a.id.localeCompare(b.id))
   const labels = new Map()
   markSameNames(cardsInOrder, labels)
@@ -58,9 +50,9 @@ export function buildNetwork(cards, threads, edges, folded, getTree) {
       const title = labels.get(node === root ? card : node) ?? node.title
       // parent retains the full path. visibleAncestor skips archived containers;
       // foldedInto tracks the displayed endpoint without changing either parent.
-      const row = { key, endpoint, node, parent, visibleAncestor, title, depth: node.depth, index: rows.length, archived,
+      const row = { key, endpoint, node, parent, visibleAncestor, title, depth: node.depth, archived,
         writable: card.status === 'active' && !card.pendingAction && !archived && !pending,
-        representative: foldedInto || key, hiddenIn: 0, hiddenOut: 0, hiddenUndirected: 0, hiddenInside: 0, connections: [], hasChildren: false }
+        representative: foldedInto || key, hasChildren: false }
       const included = node === root || !archived
       if (included) {
         nodes.set(key, row)
@@ -77,8 +69,6 @@ export function buildNetwork(cards, threads, edges, folded, getTree) {
   })
   const links = []
   const pairs = new Map()
-  const wires = new Map()
-  const pairKey = (a, b) => a.key < b.key ? a.key + '|' + b.key : b.key + '|' + a.key
   for (const edge of edges || []) {
     if (edge.deleted) continue
     const a = nodes.get(endpointKey(edge.a)), b = nodes.get(endpointKey(edge.b))
@@ -87,30 +77,11 @@ export function buildNetwork(cards, threads, edges, folded, getTree) {
     const directed = edge.directed === true
     const link = { edge, a, b, start: left, end: right, directed }
     links.push(link)
-    const pairId = pairKey(a, b)
-    if (!pairs.has(pairId)) pairs.set(pairId, { key: pairId, a, b, links: [] })
-    pairs.get(pairId).links.push(link)
-    left.connections.push(link)
-    if (left !== right) right.connections.push(link)
-    if (left === right) {
-      left.hiddenInside++
-      continue
-    }
-    if (left !== a) left[directed ? 'hiddenOut' : 'hiddenUndirected']++
-    if (right !== b) right[directed ? 'hiddenIn' : 'hiddenUndirected']++
-    // Keep stored endpoints and revisions separate from the single visible
-    // stroke between ports, including when multiple children share a proxy.
-    const key = pairKey(left, right)
-    let wire = wires.get(key)
-    if (!wire) {
-      wire = { key, start: left, end: right, arrowStart: false, arrowEnd: false, proxy: false, links: [] }
-      wires.set(key, wire)
-    }
-    wire.links.push(link)
-    if (directed) wire[right === wire.end ? 'arrowEnd' : 'arrowStart'] = true
-    if (left !== a || right !== b) wire.proxy = true
+    const pairId = pairKey(a.key, b.key)
+    if (!pairs.has(pairId)) pairs.set(pairId, [])
+    pairs.get(pairId).push(link)
   }
-  return { nodes, boxes, links, pairs, wires }
+  return { nodes, boxes, links, pairs }
 }
 
 export function nodePath(row) {
@@ -118,5 +89,3 @@ export function nodePath(row) {
   for (let ancestor = row; ancestor; ancestor = ancestor.parent) path.push(ancestor.title)
   return path.reverse().join(' › ')
 }
-
-export { wireRoute } from './network-routing.js'

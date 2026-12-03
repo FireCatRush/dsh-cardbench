@@ -1,4 +1,4 @@
-import { trackCanvasGesture } from '../canvas-gesture.js'
+import { createLinkPreview, trackCanvasGesture } from '../canvas-gesture.js'
 import { paintCamera, viewportPoint, watchCanvasWheel, worldPoint, zoomAt } from '../canvas-camera.js'
 import { buildCanvasFrames, canvasConnections, frameWidth as cardWidth, noteHeight as cardHeight } from '../canvas-frames.js'
 import { createFrameViews } from './canvas-frames.js'
@@ -6,22 +6,42 @@ import { createCanvasRelations } from './canvas-relations.js'
 import { endpointKey, nodePath } from '../network-model.js'
 
 const gap = 22
-const defaultFolds = new Map()
 const arrows = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }
 const byCreation = (a, b) => (a.order || 0) - (b.order || 0) ||
   (a.createdAt || '').localeCompare(b.createdAt || '') || a.id.localeCompare(b.id)
 
-// A card keeps its original grid slot even after somebody moves or archives its neighbours.
-function layout(cards, positions, defaults, frames) {
-  const placed = new Map(positions.map(p => [p.id, p]))
-  let top = gap, tallest = 0
-  return new Map(cards.slice().sort(byCreation).map((card, i) => {
-    if (i && i % 3 === 0) { top += tallest + gap; tallest = 0 }
-    const height = frames?.get(card.id)?.height ?? cardHeight
-    tallest = Math.max(tallest, defaults?.get(card.id)?.height ?? cardHeight)
-    return [card.id, { id: card.id, x: gap + (i % 3) * (cardWidth + gap), y: top, rev: 0, z: 0,
-      ...placed.get(card.id), height, width: cardWidth }]
+// Leave saved coordinates in place. Unplaced notes flow down their own
+// column, reserving enough space for the branches currently expanded.
+function layout(cards, positions, frames, scope) {
+  const ordered = cards.filter(card => card.status === scope).sort(byCreation)
+  const ids = new Set(ordered.map(card => card.id))
+  const heightOf = id => frames?.get(id)?.height ?? cardHeight
+  const places = new Map()
+  const columns = Array.from({length:3}, (_, i) => ({
+    x: gap + i * (cardWidth + gap), nextY: gap, obstacles: [], index: 0,
   }))
+  for (const p of positions.filter(p => ids.has(p.id)).sort((a,b) => a.y - b.y)) {
+    const box = { ...p, height:heightOf(p.id), width:cardWidth }
+    places.set(p.id, box)
+    for (const column of columns) {
+      if (Math.abs(p.x - column.x) < cardWidth + gap) column.obstacles.push(box)
+    }
+  }
+  ordered.forEach((card, i) => {
+    if (places.has(card.id)) return
+    const column = columns[i % columns.length]
+    const height = heightOf(card.id)
+    let y = column.nextY
+    while (column.index < column.obstacles.length) {
+      const obstacle = column.obstacles[column.index]
+      if (y + height + gap <= obstacle.y) break
+      y = Math.max(y, obstacle.y + obstacle.height + gap)
+      column.index++
+    }
+    places.set(card.id, { id:card.id, x:column.x, y, width:cardWidth, height, rev:0, z:0 })
+    column.nextY = y + height + gap
+  })
+  return places
 }
 
 function cameraKey(scope) { return 'dsh-cardbench.canvas.camera.v1.' + scope }
@@ -37,7 +57,7 @@ export function createFreeCanvas({ React, tr, controller }) {
   const h = React.createElement
   const { Frame, WireLayer } = createFrameViews({ React, tr })
   const { useRelations, RelationList } = createCanvasRelations({ React, tr, controller })
-  return function FreeCanvas({ cards, visible, renderNote, scope, target, onOpenNode, onRevealCard }) {
+  return function FreeCanvas({ cards, visible, renderNote, scope, target, onOpenNode, onRevealCard, toolsId }) {
     const positions = controller.useStore(state => state.positions)
     const threads = controller.useStore(state => state.threads)
     const edges = controller.useStore(state => state.edges)
@@ -46,31 +66,27 @@ export function createFreeCanvas({ React, tr, controller }) {
     const [branchFolds, setBranchFolds] = React.useState(() => new Map())
     const listOrigin = React.useRef(null), handledTarget = React.useRef(null)
     const previewLine = React.useRef(null), branchBox = React.useRef(null)
+    const preview = React.useMemo(() => createLinkPreview(previewLine), [])
+    const previewMarker = 'cb-link-arrow-' + React.useId()
     const [branchWidth, setBranchWidth] = React.useState(cardWidth)
-    const [coarse, setCoarse] = React.useState(() => window.matchMedia('(pointer:coarse)').matches)
-    React.useEffect(() => {
-      const media = window.matchMedia('(pointer:coarse)')
-      const update = () => setCoarse(media.matches)
-      media.addEventListener('change', update)
-      return () => media.removeEventListener('change', update)
-    }, [])
     const dragPaint = React.useRef(null), focusRequest = React.useRef(null)
-    const defaults = React.useMemo(() => scope === 'active'
-      ? buildCanvasFrames(cards, threads, edges, controller.getBoardTree, defaultFolds, null, coarse) : null, [scope, cards, threads, edges, coarse])
-    const frames = React.useMemo(() => defaults && folds.size
-      ? buildCanvasFrames(cards, threads, edges, controller.getBoardTree, folds, null, coarse) : defaults, [defaults, folds])
+    const frames = React.useMemo(() => scope === 'active'
+      ? buildCanvasFrames(cards, edges, controller.getBoardTree, folds) : null, [scope, cards, threads, edges, folds])
     const visibleIds = React.useMemo(() => new Set(visible.map(card => card.id)), [visible])
     const editing = useRelations(frames?.graph, edges, visibleIds)
-    const picked = frames?.graph.nodes.get(editing.picked)
-    const selected = visibleIds.has(picked?.endpoint.cardId) ? picked : frames?.frames.get(visible[0]?.id)?.row
+    const liveEditing = React.useRef(editing)
+    React.useLayoutEffect(() => { liveEditing.current = editing })
+    const branchCard = branch && visibleIds.has(branch.cardId) && controller.findCard(branch.cardId)
+    const branchModel = React.useMemo(() => branchCard
+      ? buildCanvasFrames(cards, edges, controller.getBoardTree, branchFolds, branch) : null,
+    [branchCard, cards, threads, edges, branch, branchFolds])
+    const branchFrame = branchModel?.frames.get(branch?.cardId)
+    const displayModel = branchFrame ? branchModel : frames
+    const picked = displayModel?.graph.nodes.get(editing.picked)
+    const selected = picked && visibleIds.has(picked.endpoint.cardId) && displayModel.byKey.get(picked.representative)?.row
     const selectedKey = selected?.key
     const connections = React.useMemo(() => frames && canvasConnections(frames, visibleIds, selectedKey, editing.all),
       [frames, visibleIds, selectedKey, editing.all])
-    const branchCard = branch && visibleIds.has(branch.cardId) && controller.findCard(branch.cardId)
-    const branchModel = React.useMemo(() => branchCard
-      ? buildCanvasFrames(cards, threads, edges, controller.getBoardTree, branchFolds, branch, coarse) : null,
-    [branchCard, cards, threads, edges, branch, branchFolds, coarse])
-    const branchFrame = branchModel?.frames.get(branch?.cardId)
     const branchConnections = React.useMemo(() => branchModel && canvasConnections(branchModel, visibleIds, selectedKey, editing.all),
       [branchModel, visibleIds, selectedKey, editing.all])
     const branchPlaces = React.useMemo(() => branchFrame && new Map([[branch.cardId,
@@ -84,7 +100,7 @@ export function createFreeCanvas({ React, tr, controller }) {
       observer.observe(box)
       return () => observer.disconnect()
     }, [Boolean(branchFrame)])
-    const places = React.useMemo(() => layout(cards, positions, defaults?.frames, frames?.frames), [cards, positions, defaults, frames])
+    const places = React.useMemo(() => layout(cards, positions, frames?.frames, scope), [cards, positions, frames, scope])
     const surface = React.useRef(null)
     const toolbar = React.useRef(null)
     const world = React.useRef(null)
@@ -114,6 +130,7 @@ export function createFreeCanvas({ React, tr, controller }) {
     function displayCamera(next, save = false) {
       camera.current = next
       paintCamera(world.current, zoomLabel.current, next)
+      preview.repaint()
       if (save) saveCamera()
     }
     function fit() {
@@ -175,6 +192,20 @@ export function createFreeCanvas({ React, tr, controller }) {
       try { await controller.moveCard(p.id,x,y,p.rev) }
       finally { setPending(current => { const next = new Map(current); next.delete(p.id); return next }) }
     }
+    function sourcePort() {
+      return editing.source && surface.current?.querySelector('[data-port="' + CSS.escape(editing.source) + '"]')
+    }
+    function onPointerMove(e) {
+      if (!e.isPrimary || !editing.source || (e.pointerType === 'touch' && !e.buttons)) return
+      const port = sourcePort()
+      if (port) preview.point(port, e.clientX, e.clientY)
+    }
+    React.useLayoutEffect(() => {
+      if (!editing.source) { preview.clear(); return }
+      if (!sourcePort()) { gesture.current?.(); preview.clear(); editing.cancel(); return }
+      preview.repaint()
+    })
+    React.useLayoutEffect(() => () => preview.clear(), [preview])
     function onPointerDown(e) {
       keyboardGrip.current = null
       skipClick.current = false
@@ -184,33 +215,32 @@ export function createFreeCanvas({ React, tr, controller }) {
         const row = frames.graph.nodes.get(port.dataset.port)
         if (editing.unavailable(row)) return
         const source = editing.source || row.key
-        const at = surface.current.getBoundingClientRect()
         const startX = e.clientX, startY = e.clientY
-        const sourcePort = surface.current.querySelector('[data-port="' + CSS.escape(source) + '"]')
-        const box = (sourcePort || port).getBoundingClientRect()
-        const x = box.left + box.width / 2 - at.left, y = box.top + box.height / 2 - at.top
-        function clear() { gesture.current = null; previewLine.current?.removeAttribute('d') }
         gesture.current?.()
+        if (!editing.source) editing.start(row)
+        preview.point(sourcePort() || port, startX, startY)
         gesture.current = trackCanvasGesture(e, port, {
-          paint(dx, dy) {
-            previewLine.current?.setAttribute('d', 'M ' + x + ' ' + y + ' L ' + (startX + dx - at.left) + ' ' + (startY + dy - at.top))
-          },
           finish(dx, dy, moved) {
-            clear(); skipClick.current = true
+            gesture.current = null
+            skipClick.current = true
+            // The Host can change a node or edge while this pointer is held.
+            const current = liveEditing.current
+            if (current.source !== source) return
             if (!moved) {
-              if (coarse && !branchFrame && !editing.source && camera.current.scale < .8) {
-                const point = worldPoint(camera.current, { x, y })
-                displayCamera({ scale:1, x:surface.current.clientWidth * .8 - point.x,
-                  y:surface.current.clientHeight * .28 - point.y }, true)
-              }
-              editing.start(row)
+              if (editing.source) current.connect(source, row.key)
+              if (e.pointerType === 'touch') preview.clear()
               return
             }
-            const destination = port.ownerDocument.elementFromPoint(startX + dx, startY + dy)?.closest('[data-canvas-node]')
-            if (destination && surface.current?.contains(destination)) editing.connect(source, destination.dataset.canvasNode)
-            else editing.cancel()
+            const destination = port.ownerDocument.elementFromPoint(startX + dx, startY + dy)?.closest('[data-port]')
+            if (destination && surface.current?.contains(destination)) current.connect(source, destination.dataset.port)
+            else current.cancel()
           },
-          cancel() { clear(); editing.cancel() },
+          cancel() {
+            gesture.current = null
+            skipClick.current = true
+            preview.clear()
+            editing.cancel()
+          },
         })
         return
       }
@@ -223,7 +253,7 @@ export function createFreeCanvas({ React, tr, controller }) {
       gesture.current?.()
       const from = camera.current
       const startX = e.clientX, startY = e.clientY
-      function preview(dx,dy) {
+      function paintMove(dx,dy) {
         if (slot) {
           slot.dataset.held = ''
           slot.style.transform = 'translate(' + (p.x + dx/from.scale - slot.offsetLeft) + 'px,' + (p.y + dy/from.scale - slot.offsetTop) + 'px)'
@@ -235,7 +265,7 @@ export function createFreeCanvas({ React, tr, controller }) {
         if (slot) { delete slot.dataset.held; slot.style.removeProperty('transform'); dragPaint.current?.(p.id) }
       }
       gesture.current = trackCanvasGesture(e, grip || e.target, {
-        paint:preview,
+        paint:paintMove,
         finish(dx,dy,moved) {
           clear()
           // A claimed touchstart need not synthesize click. Handle taps here
@@ -243,6 +273,7 @@ export function createFreeCanvas({ React, tr, controller }) {
           skipClick.current = Boolean(p) || moved
           if (!moved) {
             if (p) setPlacing(p)
+            else if (editing.source) editing.cancel()
             return
           }
           if (p) {
@@ -260,6 +291,7 @@ export function createFreeCanvas({ React, tr, controller }) {
     function onClick(e) {
       if (skipClick.current && e.detail) { e.stopPropagation(); return }
       if (e.target.closest('.cb-canvas-tools, .cb-canvas-prompt, .cb-canvas-proxies')) return
+      if (editing.source && e.target.matches('.cb-canvas-branch, .cb-branch-frame')) { editing.cancel(); return }
       if (placing) {
         e.stopPropagation()
         if (e.target.closest('.cb-drag-handle')?.closest('[data-canvas-id]')?.dataset.canvasId !== placing.id) {
@@ -298,13 +330,13 @@ export function createFreeCanvas({ React, tr, controller }) {
     function requestControl(attribute, key) {
       focusRequest.current = '[' + attribute + '="' + CSS.escape(key) + '"]'
     }
-    function focusBranch(row, origin = ['data-canvas-focus', row.key]) {
+    function focusBranch(row, origin = ['data-canvas-select', row.key]) {
       if (!branchFrame) branchOrigin.current = origin
       setBranchFolds(new Map([[row.key, false]]))
       editing.close()
       setPlacing(null)
       setBranch(row.endpoint)
-      requestControl('data-canvas-open', row.key)
+      requestControl('data-canvas-select', row.key)
     }
     function returnToCanvas() {
       if (branchOrigin.current) requestControl(...branchOrigin.current)
@@ -325,7 +357,7 @@ export function createFreeCanvas({ React, tr, controller }) {
       if (row.depth > 5) {
         let parent = row.parent
         while (parent && !frames.graph.nodes.has(parent.key)) parent = parent.parent
-        focusBranch(parent ?? row, ['data-canvas-links', ''])
+        focusBranch(parent ?? row, ['data-canvas-tools-toggle', ''])
         requestControl('data-canvas-select', row.key)
         return
       }
@@ -341,10 +373,12 @@ export function createFreeCanvas({ React, tr, controller }) {
       editing.close()
       const origin = listOrigin.current
       if (origin?.isConnected) origin.focus({ preventScroll: true })
-      else toolbar.current?.querySelector('[data-canvas-links]')?.focus({ preventScroll: true })
+      else surface.current?.closest('.cb-root')?.querySelector('[data-canvas-tools-toggle]')?.focus({ preventScroll: true })
     }
     function showList(links, origin) {
-      listOrigin.current = origin || surface.current.ownerDocument.activeElement
+      listOrigin.current = toolbar.current?.contains(origin)
+        ? surface.current.closest('.cb-root')?.querySelector('[data-canvas-tools-toggle]')
+        : origin || surface.current.ownerDocument.activeElement
       editing.show(links)
     }
     function openOutline(endpoint, addChild = false) {
@@ -373,7 +407,7 @@ export function createFreeCanvas({ React, tr, controller }) {
     }, [target, frames, visibleIds])
     React.useLayoutEffect(() => {
       if (!focusRequest.current) return
-      const control = surface.current.querySelector(focusRequest.current) ?? toolbar.current?.querySelector(focusRequest.current)
+      const control = surface.current.closest('.cb-root')?.querySelector(focusRequest.current)
       if (!control) return
       focusRequest.current = null
       control.focus({ preventScroll: true })
@@ -387,10 +421,9 @@ export function createFreeCanvas({ React, tr, controller }) {
       if (branch && !branchFrame) setBranch(null)
     }, [branch, branchFrame])
     const controls = {
-      branchKey: branchFrame?.row.key,
       editing, selected: selectedKey,
-      select: row => { if (editing.source) editing.connect(editing.source, row.key); else editing.pick(row.key) },
-      focus: focusBranch, open: openOutline, proxy: (key, links) => showList(links),
+      select: row => editing.pick(row.key),
+      open: openOutline, proxy: showList,
       fold(row) {
         const current = branchFrame ? branchModel : frames
         const update = branchFrame ? setBranchFolds : setFolds
@@ -432,14 +465,23 @@ export function createFreeCanvas({ React, tr, controller }) {
     const crumbs = trail.length > 4 ? [trail[0], null, ...trail.slice(-2)] : trail
     return h('div', { className:'cb-canvas-shell' },
       h('div',{ className:'cb-free-canvas', ref:surface, tabIndex:0, role:'region', 'aria-label':tr('canvasView'),
-      onPointerDown, onKeyDown:onKey, onFocusCapture:e => { if (!preserveCamera.current && e.target.matches(':focus-visible')) reveal(e.target) },
+      onPointerDown, onPointerMove, onPointerLeave:() => preview.clear(), onScrollCapture:preview.repaint, onKeyDown:onKey,
+      onFocusCapture:e => {
+        if (!e.target.matches(':focus-visible')) return
+        if (!preserveCamera.current) reveal(e.target)
+        const origin = sourcePort()
+        if (origin && e.target.matches('[data-port]')) {
+          const box = e.target.getBoundingClientRect()
+          preview.point(origin, box.x + box.width / 2, box.y + box.height / 2)
+        } else preview.clear()
+      },
       onContextMenu:e => {
         if (editing.source || gesture.current) { e.preventDefault(); gesture.current?.(); editing.cancel(); return }
         const wire = e.target.closest('[data-wire]'), port = e.target.closest('[data-port]')
         if (!wire && !port) return
         e.preventDefault()
         const graph = (branchModel || frames).graph
-        const links = wire ? graph.wires.get(wire.dataset.wire)?.links : graph.links.filter(link =>
+        const links = wire ? (branchConnections || connections).wires.find(item => item.key === wire.dataset.wire)?.links : graph.links.filter(link =>
           [link.a, link.b, link.start, link.end].some(row => row.key === port.dataset.port))
         if (links?.length) showList(links, port)
       },
@@ -450,7 +492,7 @@ export function createFreeCanvas({ React, tr, controller }) {
         const frame = frames?.frames.get(card.id)
         return h('div',{key:card.id, className:'cb-canvas-slot','data-canvas-id':card.id,
           style:{ left:p.x, top:p.y, width:cardWidth,height:p.height }},
-          frame ? h(Frame, { frame, model: frames, connections, controls, note: renderNote(card) }) : renderNote(card))
+          frame ? h(Frame, { frame, model: frames, connections, controls, renderNote: options => renderNote(card, options) }) : renderNote(card))
       }), !branchFrame && connections?.wires.length > 0 && h(WireLayer, {
         model: frames, wires: connections.wires, places: wirePlaces, dragPaint, choose: showList, selected: selectedKey,
       })),
@@ -467,7 +509,9 @@ export function createFreeCanvas({ React, tr, controller }) {
           branchConnections.wires.length > 0 && h(WireLayer, { model: branchModel, wires: branchConnections.wires,
             places: branchPlaces, dragPaint, choose: showList, selected: selectedKey }))),
       frames && h('svg', { className:'cb-canvas-preview', 'aria-hidden':true },
-        h('path', { ref:previewLine, 'data-canvas-preview':'' })),
+        h('defs', null, h('marker', { id:previewMarker, viewBox:'0 0 8 8', refX:8, refY:4, markerWidth:8, markerHeight:8,
+          markerUnits:'userSpaceOnUse', orient:'auto' }, h('polygon', { points:'0,0 8,4 0,8', fill:'var(--cb-accent)' }))),
+        h('path', { ref:previewLine, 'data-canvas-preview':'', markerEnd:editing.directed ? 'url(#' + previewMarker + ')' : undefined })),
       frames && editing.list && h(RelationList, { graph:frames.graph, editing, locate, dismiss:dismissList }),
       placing && h('div',{className:'cb-canvas-prompt',role:'status','data-native-wheel':''},tr('canvasPlace'),' ',
         h('button',{type:'button',className:'cb-link',onClick:() => setPlacing(null)},tr('cancel')))),
@@ -475,21 +519,26 @@ export function createFreeCanvas({ React, tr, controller }) {
         h('span', null, editing.pending ? tr(editing.directed ? 'netLinking' : 'netUndirectedLinking').replace('{title}', () => nodePath(editing.pending)) : editing.notice),
         editing.pending && h('button', { type:'button', className:'cb-link', onClick:editing.cancel }, tr('cancel')),
         editing.canUndo && h('button', { type:'button', className:'cb-link', 'data-canvas-undo':'', onClick:editing.undo }, tr('undo'))),
-      h('div',{className:'cb-canvas-tools',ref:toolbar,'data-native-wheel':''},
+      h('div',{className:'cb-canvas-tools', id:toolsId, popover:'auto', role:'group', 'aria-label':tr('canvasTools'),
+        ref:toolbar,'data-native-wheel':''},
         frames && h(React.Fragment, null,
-          h('button', { type:'button', className:'cb-btn cb-cross-links', 'data-canvas-all-links':'', 'aria-pressed':editing.all,
-            onClick:() => editing.setAll(!editing.all) }, tr('canvasAllLinks')),
+          h('button', { type:'button', className:'cb-btn', 'data-canvas-all-links':'', 'aria-pressed':!editing.all,
+            disabled:!selected && editing.all, onClick:() => editing.setAll(!editing.all) }, tr('canvasSelectionLinks')),
           h('button', { type:'button', className:'cb-btn', 'data-canvas-links':'', 'aria-expanded':editing.list === 'all',
-            onClick:e => editing.list === 'all' ? dismissList() : showList(null, e.currentTarget) }, tr('netLinks')),
-          h('select', { value:editing.directed ? 'directed' : 'undirected', 'data-canvas-mode':'',
+            onClick:e => { toolbar.current.hidePopover(); editing.list === 'all' ? dismissList() : showList(null, e.currentTarget) } }, tr('netLinks')),
+          h('label', { className:'cb-mode-choice' }, tr('netMode'), h('select', { value:editing.directed ? 'directed' : 'undirected', 'data-canvas-mode':'',
             'aria-label':tr('netMode'), title:tr(editing.supports ? 'netMode' : 'netUpdateHost'), disabled:!editing.supports,
             onChange:e => { editing.cancel(); editing.setDirected(e.target.value === 'directed') } },
-            h('option', {value:'directed'}, tr('netDirected')), h('option', {value:'undirected'}, tr('netUndirected'))),
+            h('option', {value:'directed'}, tr('netDirected')), h('option', {value:'undirected'}, tr('netUndirected')))),
+          selected?.hasChildren && selected.key !== branchFrame?.row.key && h('button', {
+            type:'button', className:'cb-btn', 'data-canvas-focus':selected.key,
+            onClick:() => { toolbar.current.hidePopover(); focusBranch(selected) },
+          }, tr('canvasFocusBranch').replace('{title}', () => selected.title)),
           selected && h('button', { type:'button', className:'cb-btn', 'data-canvas-add-child':'',
             disabled: !selected.writable || !controller.mayWriteCard(selected.endpoint.cardId, 'createNode'),
-            onClick:() => openOutline(selected.endpoint, true) }, tr('treeAddChild'))),
-        !branchFrame && h(React.Fragment, null,
-        h('button',{type:'button',className:'cb-btn',onClick:fit},tr('canvasFit')),
+            onClick:() => { toolbar.current.hidePopover(); openOutline(selected.endpoint, true) } }, tr('treeAddChild'))),
+        !branchFrame && h('div', {className:'cb-canvas-zoom'},
+        h('button',{type:'button',className:'cb-btn',onClick:() => { toolbar.current.hidePopover(); fit() }},tr('canvasFit')),
         h('button',{type:'button',className:'cb-btn','aria-label':tr('canvasZoomOut'),onClick:()=>zoom(1/1.25)},'−'),
         h('span',{ref:zoomLabel}, Math.round(camera.current.scale * 100) + '%'),
         h('button',{type:'button',className:'cb-btn','aria-label':tr('canvasZoomIn'),onClick:()=>zoom(1.25)},'+'))))

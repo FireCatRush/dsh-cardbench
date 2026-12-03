@@ -21,6 +21,9 @@ export const MAX_BODY = 4000
 export const MAX_MESSAGE = 4000
 export const MAX_THREAD_TITLE = 120
 
+/** Maximum conditional wait for a visible panel to observe a committed board change. */
+export const BOARD_WAIT_SECONDS = 8
+
 /** Stable error codes surfaced to the client. */
 export const ERRORS = {
   invalid: 'invalid_payload',

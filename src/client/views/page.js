@@ -61,6 +61,7 @@ export function createBoardViews({ React, controller, tr, format, notes, Drawer,
     const s = useStore(selectBoard)
     const panelRef = React.useRef(null)
     const searchRef = React.useRef(null)
+    const canvasToolsId = React.useId()
     const [, setMinute] = React.useState(() => Math.floor(Date.now() / 60000))
 
     React.useEffect(() => {
@@ -148,7 +149,7 @@ export function createBoardViews({ React, controller, tr, format, notes, Drawer,
         onTargetRead: () => { if (getSnapshot().outlineTarget === target) set({ outlineTarget: null }) } })
     }
 
-    function renderNote(card) {
+    function renderNote(card, options) {
       const groupId = cardGroupId(card, s.groups)
       return h(NoteCard, {
         groupId, groupName: groupLabel(groupId, s.groups),
@@ -157,7 +158,7 @@ export function createBoardViews({ React, controller, tr, format, notes, Drawer,
         busy: controller.isCardBusy(card.id),
         // Keep the focused grip mounted while its keyboard move is being saved.
         canMove: controller.mayWriteCard(card.id, 'moveCard') || controller.cardOperation(card.id)?.verb === 'moveCard',
-        timeLabel: relTime(card.updatedAt), localeKey,
+        timeLabel: relTime(card.updatedAt), localeKey, ...options,
       })
     }
 
@@ -178,7 +179,7 @@ export function createBoardViews({ React, controller, tr, format, notes, Drawer,
             controller.filterGroup(ALL_GROUPS)
             set({ query: '' })
           } }, tr('canvasClearFilter'))),
-        h(FreeCanvas, { key: s.boardStatus, cards: s.cards, visible: canvasCards, renderNote, scope: s.boardStatus,
+        h(FreeCanvas, { key: s.boardStatus, toolsId:canvasToolsId, cards: s.cards, visible: canvasCards, renderNote, scope: s.boardStatus,
           target: s.canvasTarget, onRevealCard: revealCard, onOpenNode: openNode }))
     } else if (visible.length === 0 && query) {
       body = h(EmptyState, {
@@ -200,9 +201,9 @@ export function createBoardViews({ React, controller, tr, format, notes, Drawer,
         renderDrawer(selected, true),
         h(SplitResizer, { label: tr('resizePanes'), controls: 'cb-main-detail' }),
         h('nav', { className: 'cb-rail', 'aria-label': tr('cards'), ...arrangement.listProps },
-          visible.map(renderNote)))
+          visible.map(card => renderNote(card))))
     } else {
-      body = h('div', { className: 'cb-grid', ...arrangement.listProps }, visible.map(renderNote))
+      body = h('div', { className: 'cb-grid', ...arrangement.listProps }, visible.map(card => renderNote(card)))
     }
 
     return h('div', { className: 'cb-root', ref: panelRef, tabIndex: -1, onKeyDown: handlePanelKey },
@@ -232,7 +233,10 @@ export function createBoardViews({ React, controller, tr, format, notes, Drawer,
         h('div', { className: 'cb-heading' },
           h('h1', { className: 'cb-title' }, tr(inArchive ? 'archiveBox' : 'title')),
           listed.length > 0 && h('span', { className: 'cb-count' },
-            query || s.groupFilter !== ALL_GROUPS ? tr('matchedCount').replace('{n}', String(matches.length)).replace('{total}', String(listed.length)) : listed.length)),
+            query || s.groupFilter !== ALL_GROUPS ? tr('matchedCount').replace('{n}', String(matches.length)).replace('{total}', String(listed.length)) : listed.length),
+          canvas && listed.length > 0 && h('button', { type:'button', className:'cb-tool-btn cb-canvas-tools-toggle',
+            'data-canvas-tools-toggle':'', popovertarget:canvasToolsId, title:tr('canvasTools'), 'aria-label':tr('canvasTools') },
+          h(Icon, { name:'settings', size:16 }), tr('canvasTools'))),
         h(GroupPicker, { mode:'filter', value:s.groupFilter, onChange:controller.filterGroup }),
         h('label', { className: 'cb-search-box' }, h(Icon, { name: 'search' }), h('input', {
           ref: searchRef,

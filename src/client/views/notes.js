@@ -78,24 +78,19 @@ export function createNoteViews({ React, controller, tr, format, CardBody, DragH
     return message ? h('p', { className: 'cb-note-error', role: 'alert' }, message) : null
   }
 
-  function ChildPreview({ card, compact }) {
-    const children = activeChildren(controller.getBoardTree(card).root)
-    if (!children.length) return null
-    const open = nodeId => openCard(card.id, { cardId: card.id, nodeId })
-    if (compact) return h('button', { type: 'button', className: 'cb-child-count', onClick: () => open(card.id) },
-      tr('childCount').replace('{n}', String(children.length)))
-    return h('div', { className: 'cb-note-children', role: 'group', 'aria-label': tr('treeChild') },
-      h('span', { className: 'cb-child-label' }, tr('childCount').replace('{n}', String(children.length))),
-      children.slice(0, 2).map(child => h('button', {
-        key: child.id, type: 'button', className: 'cb-child-preview', 'data-child-node': child.id,
-        onClick: () => open(child.id), title: child.title,
-      }, child.title)),
-      children.length > 2 && h('button', { type: 'button', className: 'cb-child-count', onClick: () => open(card.id) },
-        tr('remainingChildren').replace('{n}', String(children.length - 2))))
+  function OutlineButton({ card }) {
+    const count = activeChildren(controller.getBoardTree(card).root).length
+    if (!count) return null
+    return h('button', { type: 'button', className: 'cb-child-count', 'data-child-outline':card.id,
+      title:tr('treeOutline'), onClick: () => openCard(card.id, { cardId: card.id, nodeId: card.id }) },
+    tr('childCount').replace('{n}', String(count)))
   }
 
-  function NoteCard({ card, threads, busy, canMove, error, timeLabel, localeKey, groupId, groupName, compact = false, canvas = false, current = false }) {
+  function NoteCard({ card, threads, busy, canMove, error, timeLabel, localeKey, groupId, groupName, compact = false, canvas = false, current = false,
+    titleButton, headerAction, footerAction }) {
     const activeThreads = threads.filter(thread => thread.sessionId && !thread.archivedAt).length
+    const activate = titleButton?.onClick ?? (() => { if (!current) openCard(card.id) })
+    const outline = !canvas && card.status === 'active' && threads.length > 0 && h(OutlineButton, { card })
 
     return h('article', {
       'data-cb-card': card.id,
@@ -106,7 +101,7 @@ export function createNoteViews({ React, controller, tr, format, CardBody, DragH
       onClick: (event) => {
         const control = event.target.closest('button, a, input, select, textarea, label, summary, [contenteditable], [role="button"], [role="link"], [tabindex]')
         if (event.defaultPrevented || (control && event.currentTarget.contains(control))) return
-        if (!current) openCard(card.id)
+        activate()
       },
     },
     h('div', { className: 'cb-note-head' },
@@ -115,17 +110,19 @@ export function createNoteViews({ React, controller, tr, format, CardBody, DragH
           type: 'button',
           className: 'cb-note-open',
           'aria-current': current ? 'true' : undefined,
-          onClick: () => { if (!current) openCard(card.id) },
+          onClick: activate, ...titleButton,
         }, card.title)),
+      headerAction,
       (!canvas || canMove) && h(DragHandle, {
         canvas, label: tr(canvas ? 'canvasMove' : 'moveCard').replace('{title}', () => card.title),
       })),
     !compact && (card.body || card.blocks?.length) ? h(NotePreview, { body: card.body, blocks: card.blocks, preview: true, localeKey }) : null,
-    !canvas && card.status === 'active' && threads.length > 0 && h(ChildPreview, { card, compact }),
+    compact && outline,
     !compact && h(NoteStatusError, { card, error }),
     h(CardOperationStatus, { card, compact: true }),
     h('div', { className: 'cb-note-foot' },
       h('span', { className: 'cb-kind' }, groupName),
+      footerAction || (!compact && outline),
       h('time', { dateTime: card.updatedAt }, timeLabel),
       activeThreads > 0
         ? h('span', { className: 'cb-thread-count' }, tr('threadCount').replace('{n}', String(activeThreads)))

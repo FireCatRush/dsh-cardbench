@@ -1,43 +1,48 @@
 import { nodePath } from '../network-model.js'
+import { createBoardIcon } from './board-icon.js'
 import { canvasWirePath } from '../canvas-frames.js'
 
 export function createFrameViews({ React, tr }) {
   const h = React.createElement
+  const Icon = createBoardIcon(React)
   const button = (label, text, props) => h('button', { type: 'button', title: label, 'aria-label': label, ...props }, text)
 
-  function Frame({ frame, model, connections, controls, note }) {
+  function Frame({ frame, model, connections, controls, renderNote }) {
     const { row, children, boardRoot } = frame
     const { key, endpoint } = row
     const expanded = !model.folded.has(key)
-    const hiddenLinks = connections?.hidden.get(key)
+    const selected = controls.selected === key
+    const hiddenLinks = connections.hidden.get(key)
     const editing = controls.editing
-    const foldLabel = tr(expanded ? 'treeCollapse' : 'treeExpand').replace('{title}', () => row.title)
-    const focusLabel = tr('canvasFocusBranch').replace('{title}', () => row.title)
+    const select = {
+      'aria-label': tr('canvasSelectNode').replace('{title}', () => row.title),
+      'aria-pressed': selected, 'data-canvas-select': key, onClick: () => controls.select(row),
+    }
+    const open = selected && button(tr('netOpen') + ' · ' + row.title, h(Icon, { name: 'open', size: 16 }), {
+      className: 'cb-frame-open', 'data-canvas-open': key, onClick: () => controls.open(endpoint),
+    })
+    const fold = row.hasChildren && button(tr(expanded ? 'treeCollapse' : 'treeExpand').replace('{title}', () => row.title),
+      h(React.Fragment, null, h(Icon, { name: expanded ? 'chevronDown' : 'chevronRight', size: 15 }),
+        boardRoot && tr('treeNodes')), {
+        className: 'cb-frame-fold', 'aria-expanded': expanded, 'data-canvas-fold': key, onClick: () => controls.fold(row),
+      })
+    const proxy = hiddenLinks && button(tr('canvasHiddenLinks').replace('{n}', String(hiddenLinks.length)), '↗ ' + hiddenLinks.length, {
+      className: 'cb-frame-proxy', 'data-canvas-proxy': key, 'aria-haspopup': 'dialog',
+      onClick: e => controls.proxy(hiddenLinks, e.currentTarget),
+    })
     return h('div', {
       className: 'cb-frame' + (boardRoot ? ' cb-frame-card' : ''), 'data-canvas-node': key,
-      'data-selected': controls.selected === key || undefined,
+      'data-selected': selected || undefined,
       style: { height: frame.height, top: frame.top, insetInline: frame.inset },
     },
-    note && h('div', { className: 'cb-frame-note', style: { height: frame.head - 44 } }, note),
-    h('div', { className: 'cb-frame-head' + (frame.doubleRow ? ' cb-frame-double' : '') },
-      button(tr('canvasSelectNode').replace('{title}', () => row.title), '◎', {
-        className: 'cb-frame-select', 'aria-pressed': controls.selected === key, 'data-canvas-select': key,
-        onClick: () => controls.select(row),
-      }),
-      row.hasChildren && button(foldLabel, boardRoot ? (expanded ? '▾  ' : '▸  ') + tr('treeNodes') : expanded ? '▾' : '▸', {
-        className: 'cb-frame-fold', 'aria-expanded': expanded, 'data-canvas-fold': key, onClick: () => controls.fold(row),
-      }),
-      !boardRoot && button(row.title, row.title, { className: 'cb-frame-title', 'data-canvas-open': key,
-        onClick: () => controls.open(endpoint) }),
-      hiddenLinks && button(tr('canvasHiddenLinks').replace('{n}', String(hiddenLinks.length)), '↗ ' + hiddenLinks.length, {
-        className: 'cb-frame-proxy', 'data-canvas-proxy': key, 'aria-haspopup': 'dialog',
-        onClick: () => controls.proxy(key, hiddenLinks),
-      }),
-      row.hasChildren && controls.branchKey !== key && button(focusLabel, '⛶', {
-        className: 'cb-frame-focus', 'data-canvas-focus': key, onClick: () => controls.focus(row),
-      })),
+    boardRoot
+      ? h('div', { className: 'cb-frame-note', style: { height: frame.head } }, renderNote({
+        titleButton: select, headerAction: open, footerAction: h(React.Fragment, null, fold, proxy),
+      }))
+      : h('div', { className: 'cb-frame-head' }, fold,
+        h('button', { type: 'button', className: 'cb-frame-title', title: row.title, ...select }, row.title), proxy, open),
     button(tr(editing.source && editing.directed ? 'netEndPort' : editing.directed ? 'netStartPort' : 'netChooseEndpoint') + ' · ' + row.title, '',
-      { className: 'cb-frame-port', style: { top: boardRoot ? frame.head - 44 : 0 }, 'data-port': key, 'aria-pressed': editing.source === key,
+      { className: 'cb-frame-port', style: { top: (frame.head - 44) / 2 }, 'data-port': key, 'aria-pressed': editing.source === key,
         'aria-disabled': editing.unavailable(row) || undefined, onClick: () => editing.start(row) }),
     children.map(child => h(Frame, { key: child.row.key, frame: child, model, connections, controls })))
   }

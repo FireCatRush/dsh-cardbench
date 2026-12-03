@@ -5,6 +5,15 @@ const button = (scope, name) => scope.getByRole('button', {name, exact:true})
 const endpoint = (scope, attr, key) => scope.locator('[' + attr + '="' + key + '"]')
 const names = ['网格', '并排', '画布']
 
+async function setTools(page, open) {
+  const toggle = page.locator('[data-canvas-tools-toggle]')
+  if ((await page.locator('.cb-canvas-tools').isVisible()) !== open) await toggle.click()
+}
+
+async function setExpanded(button, open) {
+  if ((await button.getAttribute('aria-expanded') === 'true') !== open) await button.click()
+}
+
 async function drawn(path) {
   await path.waitFor({state:'attached'})
   // A horizontal SVG path has zero bounding-box height but still paints its stroke.
@@ -21,6 +30,47 @@ async function writeFrom(page, verb, action) {
   return receipt
 }
 
+function center(box) {
+  return { x: box.x + box.width / 2, y: box.y + box.height / 2 }
+}
+
+// Sample the painted SVG in screen coordinates while the user is still choosing
+// the other end. A successful POST on pointerup alone misses a broken preview.
+async function checkPreview(page, port, writes) {
+  const source = center(await port.boundingBox())
+  const path = page.locator('[data-canvas-preview]')
+  const before = writes.length
+  await page.mouse.move(source.x, source.y)
+  await page.mouse.down()
+  await page.keyboard.press('Escape')
+  await page.mouse.up()
+  assert.equal(await port.getAttribute('aria-pressed'), 'false', 'A synthesized click cannot restart a canceled gesture')
+  for (const gesture of ['drag', 'click']) {
+    await page.mouse.move(source.x, source.y)
+    if (gesture === 'drag') await page.mouse.down()
+    else await page.mouse.click(source.x, source.y)
+    for (const delta of [35, 80]) {
+      const cursor = { x: source.x + delta, y: source.y + delta / 2 }
+      await page.mouse.move(cursor.x, cursor.y)
+      await page.waitForFunction(({ source, cursor }) => {
+        const path = document.querySelector('[data-canvas-preview]')
+        if (!path?.getAttribute('d') || !path.checkVisibility() || getComputedStyle(path).stroke === 'none') return false
+        const matrix = path.getScreenCTM()
+        const close = (length, point) => {
+          const p = path.getPointAtLength(length).matrixTransform(matrix)
+          return Math.hypot(p.x - point.x, p.y - point.y) < 3
+        }
+        return close(0, source) && close(path.getTotalLength(), cursor)
+      }, { source, cursor }, { timeout: 2000 })
+    }
+    await page.keyboard.press('Escape')
+    if (gesture === 'drag') await page.mouse.up()
+    assert(!(await path.getAttribute('d')) || !await path.isVisible(), 'Cancel clears the visible draft')
+    assert.equal(await port.getAttribute('aria-pressed'), 'false')
+    assert.equal(writes.length, before, 'Preview and cancellation never commit an edge')
+  }
+}
+
 export async function checkCanvasInteractions(page, board, edge, writes) {
   page.setDefaultTimeout(5000)
   const layouts = page.getByRole('group', {name:'白板布局'})
@@ -33,43 +83,75 @@ export async function checkCanvasInteractions(page, board, edge, writes) {
   const tile = page.locator('[data-cb-card="c0"]')
   await tile.waitFor()
   assert.deepEqual(await layouts.getByRole('button').allTextContents(), names)
-  assert.equal(await tile.locator('[data-child-node]').count(), 2)
-  await tile.locator('[data-child-node="field"]').click()
+  assert.equal(await tile.locator('[data-child-outline]').count(), 1)
+  assert.equal(await tile.getByText('现场观测', { exact: true }).count(), 0)
+  await button(layouts,'画布').click()
+  assert.equal(await page.locator('.cb-canvas-tools').isVisible(), false)
+  assert.equal(await frame('c0/field').count(), 0)
+  await checkPreview(page, port('c0/c0'), writes)
+  const source = center(await port('c0/c0').boundingBox())
+  const body = center(await frame('c1/c1').boundingBox())
+  await page.mouse.move(source.x,source.y)
+  await page.mouse.down()
+  await page.mouse.move(body.x,body.y,{steps:5})
+  await page.mouse.up()
+  assert.equal(await port('c0/c0').getAttribute('aria-pressed'),'false')
+  assert.deepEqual(writes, [], 'Dropping on a card body must not create a connection to its root')
+  await button(layouts,'网格').click()
+  await tile.locator('[data-child-outline]').click()
+  await page.locator('[data-node-id="field"]').click()
   await page.locator('[data-node-id="field"][aria-selected=true]').waitFor()
   await button(page,'在画布中定位').click()
   await act('select','c0/field').and(page.locator('[aria-pressed=true]')).waitFor()
   assert.equal(await button(layouts,'画布').getAttribute('aria-pressed'), 'true')
+  await setExpanded(act('fold','c0/field'), true)
+  await setExpanded(act('fold','c1/c1'), true)
   const subtree = frame('c0/field')
   await subtree.locator('[data-canvas-node="c0/temp"]').waitFor()
   assert.equal(await frame('c0/hour').count(), 0)
   const fourth = page.locator('[data-canvas-id="c3"]')
-  const position = () => fourth.evaluate(el => [el.offsetLeft, el.offsetTop])
-  const before = await position()
+  const firstSlot = page.locator('[data-canvas-id="c0"]')
+  async function assertReadable() {
+    const first = await firstSlot.boundingBox(), next = await fourth.boundingBox()
+    assert(next.y >= first.y + first.height, 'Unplaced cards in the same column must leave their titles readable')
+  }
+  await assertReadable()
   const cross = wire('c0/temp','c1/report')
-  assert.equal(await cross.count(), 0, 'A child’s relations are outside its expanded parent’s focused view')
+  await drawn(cross)
   const all = page.locator('[data-canvas-all-links]')
+  await setTools(page, true)
   assert.equal(await all.getAttribute('aria-pressed'), 'false')
   await all.click()
+  assert.equal(await cross.count(), 0, 'Selected-only mode excludes unrelated edges')
+  await setTools(page, true)
+  await all.click()
+  await setTools(page, false)
   await drawn(cross)
   await act('fold','c0/field').click()
-  assert.deepEqual(await position(), before, 'A fold must leave its unplaced neighbor at the same world coordinates')
+  await assertReadable()
   assert.equal(await frame('c0/temp').count(), 0)
   await drawn(wire('c0/field','c1/report'))
   await act('proxy','c0/field').click()
   await act('locate','c0/temp').click()
   await drawn(cross)
+  await act('select','c0/field').click()
+  await setTools(page, true)
   await act('focus','c0/field').click()
+  await act('select','c0/temp').click()
   await act('open','c0/temp').click()
   await page.locator('[data-node-id="temp"][aria-selected=true]').waitFor()
   await button(page.getByRole('dialog'),'返回画布').click()
   await page.locator('[data-canvas-home]').click()
   const world = page.locator('.cb-canvas-world')
   const camera = await world.evaluate(el => el.style.transform)
+  await act('select','c0/temp').click()
   await act('open','c0/temp').click()
   await button(page.getByRole('dialog'),'返回画布').click()
   assert.equal(await world.evaluate(el => el.style.transform), camera)
   await drawn(cross)
-  assert.equal(await all.getAttribute('aria-pressed'),'true')
+  await setTools(page, true)
+  assert.equal(await all.getAttribute('aria-pressed'),'false')
+  await setTools(page, false)
   assert(await act('select','c0/temp').getAttribute('aria-pressed') === 'true', 'Return restores the original canvas endpoint')
   assert.deepEqual(writes, [], 'Grid, outline, focus, folds, and canvas navigation are read-only')
 
@@ -85,6 +167,7 @@ export async function checkCanvasInteractions(page, board, edge, writes) {
   await search.fill('样本记录')
   await frame('c1/report').waitFor({state:'detached'})
   const list = page.locator('[data-canvas-links]')
+  await setTools(page, true)
   await list.click()
   const row = endpoint(page, 'data-edge', edge.id)
   const destination = endpoint(row, 'data-canvas-locate','c1/report')
@@ -98,6 +181,7 @@ export async function checkCanvasInteractions(page, board, edge, writes) {
   await frame('c1/report').waitFor({state:'detached'})
   await search.fill('不存在的标题')
   assert.equal(await frame('c0/c0').count(), 0)
+  await setTools(page, true)
   await list.click()
   await destination.click()
   await frame('c1/report').waitFor()
@@ -111,9 +195,11 @@ export async function checkCanvasInteractions(page, board, edge, writes) {
 
   // The production Host verifies endpoint identities, direction conflicts,
   // tombstone revisions on undo, and optimistic position revisions.
-  if (await all.getAttribute('aria-pressed') !== 'true') await all.click()
+  await setTools(page, true)
+  if (await all.getAttribute('aria-pressed') !== 'false') await all.click()
   const mode = page.locator('select[data-canvas-mode]')
   await mode.selectOption('directed')
+  await setTools(page, false)
   await port('c0/review').press('Enter')
   await port('c0/field').press('Enter')
   const within = wire('c0/review','c0/field')
@@ -125,6 +211,7 @@ export async function checkCanvasInteractions(page, board, edge, writes) {
   const shared = within.and(page.locator('[marker-start][marker-end]'))
   await drawn(shared)
   assert.equal(await within.count(), 1)
+  await setTools(page, true)
   await list.click()
   const {edge:removed} = await writeFrom(page,'removeEdge',() => act('remove',reverse.id).click())
   assert(removed.deleted && removed.rev > reverse.rev)
@@ -137,7 +224,9 @@ export async function checkCanvasInteractions(page, board, edge, writes) {
   await drawn(shared)
   if (await act('remove',reverse.id).isVisible()) await page.keyboard.press('Escape')
 
+  await setTools(page, true)
   await mode.selectOption('undirected')
+  await setTools(page, false)
   await port('c0/field').press('Enter')
   await port('c0/review').press('Enter')
   await page.getByText(/这两个端点已有有向关联/).waitFor()
@@ -166,6 +255,8 @@ export async function checkCanvasInteractions(page, board, edge, writes) {
   assert.equal(joined.edge.directed,false)
   assert.equal(await plain.getAttribute('marker-start'), null)
   assert.equal(await plain.getAttribute('marker-end'), null)
+  await setTools(page, true)
+  await button(page,'适应画布').click()
   const from = await port('c0/third').boundingBox(), to = await port('c1/report').boundingBox()
   await page.mouse.move(from.x+from.width/2,from.y+from.height/2)
   await page.mouse.down()
@@ -174,6 +265,8 @@ export async function checkCanvasInteractions(page, board, edge, writes) {
   assert.deepEqual(new Set([dragged.edge.a.nodeId,dragged.edge.b.nodeId]), new Set(['third','report']))
   assert.deepEqual(writes.slice(writeCount).map(item => item.verb), ['moveCard','moveCard','addEdge','addEdge'])
   assert.equal(board.snapshot().positions.length, 1, 'Dragging a port must never move either endpoint card')
+  await act('fold','c0/c0').click()
+  assert.deepEqual(await firstSlot.evaluate(el => [el.offsetLeft, el.offsetTop]), [shifted.position.x, shifted.position.y])
 
   for (const previous of [{view:'network',boardStatus:'archived'}, {section:'tree',boardStatus:'archived'}]) {
     await page.evaluate(nav => {
@@ -181,7 +274,8 @@ export async function checkCanvasInteractions(page, board, edge, writes) {
       sessionStorage.setItem('dsh-cardbench.navigation.v1',JSON.stringify(nav))
     }, previous)
     await page.reload()
-    await port('c0/review').waitFor()
+    await port('c0/c0').waitFor()
+    assert.equal(await act('fold','c0/c0').getAttribute('aria-expanded'), 'false')
     assert.equal(await button(layouts,'画布').getAttribute('aria-pressed'), 'true')
     assert.deepEqual(await layouts.getByRole('button').allTextContents(), names)
   }
@@ -191,8 +285,12 @@ export async function checkCanvasTouch(page, writes) {
   const first = endpoint(page,'data-port','c0/c0')
   const second = endpoint(page,'data-port','c0/field')
   await page.getByRole('searchbox').fill('样本记录')
+  await setExpanded(endpoint(page,'data-canvas-fold','c0/c0'), true)
+  await setTools(page, true)
   await button(page,'适应画布').tap()
+  await setTools(page, true)
   await page.locator('select[data-canvas-mode]').selectOption('directed')
+  await setTools(page, false)
   const before = writes.length
   await first.tap()
   assert.equal(await first.getAttribute('aria-pressed'), 'true', 'Tapping the visible root port must select it as the source')

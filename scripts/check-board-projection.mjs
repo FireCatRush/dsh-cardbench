@@ -20,14 +20,19 @@ ui.set({ cards: [a, b], threads: rows })
 const tree = ui.getBoardTree(a)
 assert.deepEqual(activeChildren(tree.root).map(n => n.id), ['branch', 'restoring'])
 const edge = { id: 'cross', a: { cardId: 'a', nodeId: 'deep' }, b: { cardId: 'b', nodeId: 'b' }, directed: true }
+const restoringCard = { ...b, status: 'archived', pendingAction: 'restore' }
+const pendingGraph = buildNetwork([{ ...a, pendingAction: 'archive' }, restoringCard], [edge], new Set(), ui.getBoardTree)
+assert.equal(pendingGraph.nodes.get('a/a').writable, false)
+assert.equal(pendingGraph.nodes.has('b/b'), false)
+assert.equal(pendingGraph.links.length, 0, 'The list can only offer navigation to cards on the active board')
 for (const folded of [new Set(), new Set(['a/a']), new Set(['a/branch'])]) {
-  const net = buildNetwork([a, b], rows, [edge], folded, ui.getBoardTree)
+  const net = buildNetwork([a, b], [edge], folded, ui.getBoardTree)
   assert.equal(net.nodes.get('a/deep').node, tree.nodes.get('deep'))
-  const wire = [...net.wires.values()][0]
-  assert.equal(wire.end.key, 'b/b')
-  assert.equal(wire.start.key, [...folded][0] || 'a/deep')
-  assert.equal(wire.arrowEnd, true)
-  assert.equal(wire.links[0].edge, edge)
+  const link = net.links[0]
+  assert.equal(link.end.key, 'b/b')
+  assert.equal(link.start.key, [...folded][0] || 'a/deep')
+  assert.equal(link.directed, true)
+  assert.equal(link.edge, edge)
 }
 // A full JSON read after moving a card, and a subsequent edit on the other card.
 assert.equal(reconcileRead(structuredClone(rows), rows, rows), rows)
@@ -50,14 +55,17 @@ const oldParent = { ...archived, id: 'z-archived' }
 const orphanedBranch = { ...deep, id: 'under-archived', parentThreadId: oldParent.id }
 const hierarchy = [branch, deep, oldParent, orphanedBranch, other]
 ui.set({ threads: hierarchy })
-const draw = (folds = new Map(), focus) =>
-  buildCanvasFrames([a,b], hierarchy, [edge], ui.getBoardTree, folds, focus)
+const expanded = new Map([['a/a', false], ['a/branch', false]])
+const draw = (folds = expanded, focus) =>
+  buildCanvasFrames([a,b], [edge], ui.getBoardTree, folds, focus)
+assert.deepEqual([...draw(new Map()).byKey.keys()], ['a/a', 'b/b'])
 const canvas = draw()
 assert.equal(canvas.graph.nodes.get('a/under-archived').parent.key, 'a/z-archived')
 assert.equal(canvas.graph.nodes.get('a/under-archived').visibleAncestor.key, 'a/a')
 assert(canvas.frames.get('a').children.includes(canvas.byKey.get('a/under-archived')))
 assert.equal(draw(new Map(), { cardId: 'a', nodeId: 'branch' }).byKey.has('a/under-archived'), false)
-const foldedCanvas = draw(new Map([['a/branch', true]]))
+const branchFolded = new Map([['a/a', false], ['a/branch', true]])
+const foldedCanvas = draw(branchFolded)
 const projected = canvasConnections(foldedCanvas, new Set(['a', 'b']))
 assert.equal(projected.hidden.get('a/branch')[0].a.key, 'a/deep')
 assert.equal(projected.wires[0].arrowEnd, true)
@@ -70,8 +78,8 @@ const reverse = {id:'reverse', a:inside.b, b:inside.a, directed:true, rev:3}
 const beside = {id:'beside', a:edge.b, b:{cardId:'a',nodeId:'under-archived'}, directed:false, rev:1}
 const edges = [inside, reverse, beside, edge, {...inside, id:'old', deleted:true}]
 const visibleIds = new Set(['a','b'])
-const relations = folds => buildCanvasFrames([a,b], hierarchy, edges, ui.getBoardTree, folds)
-const model = relations(new Map())
+const relations = folds => buildCanvasFrames([a,b], edges, ui.getBoardTree, folds)
+const model = relations(expanded)
 const project = (key, all = false) => canvasConnections(model, visibleIds, key, all)
 assert.deepEqual(project(null).wires, [])
 const storedIds = wires => wires.flatMap(wire => wire.links.map(link => link.edge.id)).sort()
@@ -86,7 +94,7 @@ assert(!plain[0].arrowStart && !plain[0].arrowEnd)
 const inGroup = canvasConnections(model, new Set(['a']), null, true)
 assert.deepEqual(storedIds(inGroup.wires), ['inside','reverse'])
 assert.equal(model.graph.links.length, 4, 'Filtering the canvas must preserve every actual endpoint for list navigation')
-const foldedRelations = canvasConnections(relations(new Map([['a/branch',true]])), visibleIds, 'a/branch', false)
+const foldedRelations = canvasConnections(relations(branchFolded), visibleIds, 'a/branch', false)
 assert.deepEqual(storedIds(foldedRelations.wires), ['cross'])
 assert.deepEqual(foldedRelations.hidden.get('a/branch').map(link => link.edge.id).sort(), ['cross','inside','reverse'])
 ui.disposeOperations()
@@ -117,8 +125,7 @@ if (process.argv.includes('--bench')) {
   }
   console.log(JSON.stringify({ node: process.version, samples: 40, cards: cards.length, threads: threads.length, edges: edges.length,
     fullReadReuse: timed(() => reconcileRead(input, threads, threads)),
-    projectWithoutCache: timed(() => buildNetwork(cards, threads, edges, folded)),
-    projectWithCache: timed(() => buildNetwork(cards, threads, edges, folded, model.getBoardTree)),
+    projectWithCache: timed(() => buildNetwork(cards, edges, folded, model.getBoardTree)),
   }))
   model.disposeOperations()
 }
