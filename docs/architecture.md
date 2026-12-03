@@ -12,12 +12,14 @@ flowchart LR
     Trees --> Preview["子节点计数与卡片大纲"]
     Trees --> Projection["真实端点与可见祖先投影"]
     Projection --> Frames["卡片、缩进节点行与关联线"]
-    Client -->|HTTP| Routes["Host 路由"]
+    Client -->|读取与写回执| Replica["board-replica 客户端副本"]
+    Replica -->|读取快照或增量| Routes["Host 路由"]
+    Client -->|提交修改| Routes
     Routes --> Board["board"]
     Agent["DSH Agent 工具 cardbench"] --> Board
     Producer["其他 Host 插件"] -->|cardbenchBlocks| Board
     Board --> Domain["Cardbench 存储域"]
-    Domain -->|domain/changed| Changes["board-changes 快照修订"]
+    Domain -->|domain/changed| Changes["board-history 有界变更历史"]
     Changes -->|唤醒等待的读取| Routes
     Board --> Native["DSH 工作区与会话服务"]
     Client -->|打开已有会话| Nav["DSH 会话界面"]
@@ -64,6 +66,9 @@ flowchart LR
 
 画布从 Host 读取手动保存的根坐标，按可见树计算节点行高、缩进和端口坐标。未摆放的卡在各自列内避开已摆放的卡和展开的分支。绘图时按当前可见端点聚合同卡及跨卡关系，生成线条、箭头和隐藏计数。分组、搜索、折叠、接线草稿和视野属于当前窗口。拖卡和接线按动画帧绘制预览，放手提交一次位置，选完两个端口提交一次关联。位置写入携带起始修订，冲突时 Host 返回当前坐标和修订。[画布](../src/client/views/free-canvas.js) · [节点和连线布局](../src/client/canvas-frames.js) · [关联操作](../src/client/views/canvas-relations.js)
 
+活动画布中，20 张以内的可见根卡直接挂载。大板根据视口与预留边界挑选根卡，并保留当前交互所需的卡。整板的节点身份、路径和连线几何持续可用，穿过视口的线仍可绘制。「查找卡片或节点」检索完整节点图，定位后再把键盘焦点移交给目标。端口命中按屏幕像素计算，预览和提交使用同一组候选。候选重叠时由用户按路径选择。[节点查找](../src/client/views/canvas-finder.js) · [端口命中](../src/client/canvas-port-hit.js)
+
+
 ## 从节点进入讨论
 
 新增节点时，Host 先保存草稿。首次从节点开聊时，Host 沿父链寻找最近的已绑定祖先作为分叉来源，找不到时创建新会话。开始讨论和继续已有讨论走以下两条路径。[讨论编排](../src/host/discussions.js) · [原生会话启动](../src/host/session-start.js)
@@ -104,6 +109,9 @@ sequenceDiagram
 ### 并发写入
 
 Host 按所属卡串行处理修改节点、讨论和归档等操作。跨卡连线按固定次序取得两张卡的锁。更新正文使用 `card.rev`，移动卡片使用 `position.rev`。客户端另行登记当前动作占用的资源，用户等待一张卡的回执时仍可操作其他卡。可见面板发起带 ETag 的有限等待。存储变更或归档活动变化会唤醒等待者，各窗口独立合并同一宿主的新快照。隐藏或卸载时取消监听，恢复后重新核对。旧 Host 使用定时读取。[Host 队列](../src/host/board.js) · [面板资源](../src/client/operations.js) · [白板刷新](../src/client/board-refresh.js)
+
+Host 监听持久化完成的存储事件。每个实例最多保留 256 次变更、64 KiB 编码操作，允许投影的位置和关联按公开字段写入历史。其他表变动和无法识别的事件构成完整快照边界。读游标同时标识实例、存储变更和归档活动。客户端在副本模块中协调完整读取、增量读取和在途写回执。网络等待可取消，窗口重新可见时做完整核对。所有持久化和冲突裁决仍由原有 Host 服务负责。[变更历史](../src/host/board-history.js) · [客户端副本](../src/client/board-replica.js) · [读取协议](integrations.md)
+
 
 ### 归档与恢复
 

@@ -63,7 +63,7 @@ export function trackCanvasGesture(event, target, { paint, finish, cancel }) {
 // Both halves of the two-click gesture and a captured drag use viewport
 // coordinates. Read the live port on paint so zooms and incoming card moves
 // cannot leave the draft attached to an old world position.
-export function createLinkPreview(pathRef) {
+export function createLinkPreview(pathRef, hits) {
   let origin, target, pointer, frame
   function highlight(port) {
     if (target === port) return
@@ -79,16 +79,15 @@ export function createLinkPreview(pathRef) {
     const box = origin.getBoundingClientRect()
     const x = box.x + box.width / 2 - svg.x, y = box.y + box.height / 2 - svg.y
     path.setAttribute('d', `M ${x} ${y} L ${pointer.x - svg.x} ${pointer.y - svg.y}`)
-    const port = origin.ownerDocument.elementFromPoint(pointer.x, pointer.y)?.closest('[data-port]')
-    highlight(port && port !== origin && origin.closest('.cb-free-canvas').contains(port) &&
-      port.getAttribute('aria-disabled') !== 'true' ? port : null)
+    const ports = hits.at(pointer.x, pointer.y, pointer.type, origin.dataset.port)
+    highlight(ports.length === 1 ? ports[0] : null)
   }
   function repaint() {
     if (origin && frame === undefined) frame = requestAnimationFrame(paint)
   }
-  function point(port, x, y) {
+  function point(port, x, y, type) {
     origin = port
-    pointer = { x, y }
+    pointer = { x, y, type }
     repaint()
   }
   function clear() {

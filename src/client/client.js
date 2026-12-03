@@ -286,6 +286,12 @@
   var MAX_MESSAGE = 4e3;
   var MAX_THREAD_TITLE = 120;
   var BOARD_WAIT_SECONDS = 8;
+  var BOARD_SYNC_VERSION = "1";
+  var BOARD_SYNC_HEADERS = {
+    mode: "x-cardbench-sync",
+    cursor: "x-cardbench-cursor",
+    from: "x-cardbench-from"
+  };
   var ROUTES = {
     cards: "/api/cardbench/cards",
     dispatch: "/api/cardbench/dispatch",
@@ -340,15 +346,37 @@
     async function api(path, options) {
       return decode(await request(path, options), options?.signal);
     }
-    async function readBoard(etag, signal, nativeStatusFor, watch = false) {
+    async function readBoard(etag, signal, nativeStatusFor, watch = false, sync) {
       const deadline = globalThis.AbortSignal?.timeout(12e3);
       const readSignal = signal && deadline ? AbortSignal.any([signal, deadline]) : signal || deadline;
-      const path = nativeStatusFor ? ROUTES.cards + "?" + new URLSearchParams({ nativeStatusFor }) : ROUTES.cards;
+      const query = new URLSearchParams();
+      if (nativeStatusFor) query.set("nativeStatusFor", nativeStatusFor);
+      else if (sync?.since) query.set("since", sync.since);
+      const path = ROUTES.cards + (query.size ? "?" + query : "");
       const headers = etag && !nativeStatusFor ? { "if-none-match": etag } : {};
+      if (sync && !nativeStatusFor) headers[BOARD_SYNC_HEADERS.mode] = BOARD_SYNC_VERSION;
       const preference = "wait=" + BOARD_WAIT_SECONDS;
       if (watch) headers.prefer = preference;
       const response = await request(path, { cache: "no-store", headers, signal: readSignal });
       const live = watch && response.headers?.get("preference-applied") === preference;
+      const mode = response.headers?.get(BOARD_SYNC_HEADERS.mode);
+      if (mode && sync && response.ok) {
+        const cursor = response.headers.get(BOARD_SYNC_HEADERS.cursor);
+        const from = response.headers.get(BOARD_SYNC_HEADERS.from);
+        if (!cursor || cursor.length > 256) return { invalid: true };
+        if (mode === "idle") {
+          return response.status === 204 && cursor === sync.since && from === null ? { mode, cursor, live } : { invalid: true };
+        }
+        const snapshot = mode === "snapshot" && from === null;
+        const delta = mode === "delta" && from && from === sync.since && cursor !== from;
+        if (response.status !== 200 || !snapshot && !delta) return { invalid: true };
+        try {
+          return { mode, cursor, from, data: await decode(response, readSignal), live };
+        } catch (error) {
+          if (readSignal?.aborted) throw error;
+          return { invalid: true };
+        }
+      }
       if (response.status === 304) return { unchanged: true, live };
       return { data: await decode(response, readSignal), etag: response.headers?.get("etag"), live };
     }
@@ -859,15 +887,44 @@
   }
 
   // src/client/board-read.js
-  function sameJson(a, b, depth = 0) {
+  function sameJson(a, b, depth = 0, limit = 32) {
     if (a === b) return true;
-    if (!a || !b || typeof a !== "object" || typeof b !== "object" || depth >= 32) return false;
+    if (!a || !b || typeof a !== "object" || typeof b !== "object" || depth >= limit) return false;
     if (Array.isArray(a)) {
-      return Array.isArray(b) && a.length === b.length && a.every((item, i) => sameJson(item, b[i], depth + 1));
+      return Array.isArray(b) && a.length === b.length && a.every((item, i) => sameJson(item, b[i], depth + 1, limit));
     }
     if (Array.isArray(b)) return false;
     const keys = Object.keys(a);
-    return keys.length === Object.keys(b).length && keys.every((key) => Object.hasOwn(b, key) && sameJson(a[key], b[key], depth + 1));
+    return keys.length === Object.keys(b).length && keys.every((key) => Object.hasOwn(b, key) && sameJson(a[key], b[key], depth + 1, !depth && key === "blocks" ? 67 : limit));
+  }
+  var validId = (id) => typeof id === "string" && /^[a-zA-Z0-9_-]+$/.test(id);
+  var validEdgeId = (id) => typeof id === "string" && /^[a-f0-9]{64}$/.test(id);
+  var endpoint = (value) => validId(value?.cardId) && validId(value.nodeId);
+  var coordinate = (value) => Number.isFinite(value) && Math.abs(value) <= Number.MAX_SAFE_INTEGER;
+  function validRow(table, row) {
+    if (!Number.isSafeInteger(row?.rev) || row.rev < 1) return false;
+    if (table === "positions") return validId(row.id) && coordinate(row.x) && coordinate(row.y) && Number.isSafeInteger(row.z) && row.z >= 0;
+    return validEdgeId(row.id) && endpoint(row.a) && endpoint(row.b) && typeof row.deleted === "boolean" && typeof row.directed === "boolean" && (row.a.cardId !== row.b.cardId || row.a.nodeId !== row.b.nodeId);
+  }
+  function applyBoardOps(base, ops) {
+    if (!Array.isArray(ops) || !ops.length) return null;
+    const edits = /* @__PURE__ */ new Map();
+    for (const op of ops) {
+      if (!op || !["positions", "edges"].includes(op.table) || Object.keys(op).length !== 2) return null;
+      const { table } = op;
+      if (!edits.has(table)) edits.set(table, new Map(base[table].map((row) => [row.id, row])));
+      const rows = edits.get(table);
+      if (Object.hasOwn(op, "put") && validRow(table, op.put)) {
+        const row = op.put, previous = rows.get(row.id);
+        if (previous && row.rev <= previous.rev) {
+          if (!sameJson(row, previous)) return null;
+        } else rows.set(row.id, row);
+      } else if (table === "edges" && validEdgeId(op.remove)) rows.delete(op.remove);
+      else return null;
+    }
+    const next = { ...base };
+    for (const [table, rows] of edits) next[table] = [...rows.values()];
+    return next;
   }
   function reconcileRead(records, initial, current) {
     const existing = new Map(current.map((record) => [record.id, record]));
@@ -887,6 +944,168 @@
     }
     const rows = [...result.values()];
     return rows.length === current.length && rows.every((row, i) => row === current[i]) ? current : rows;
+  }
+
+  // src/client/board-replica.js
+  function createBoardReplica({ readBoard, state, snapshot, publish, errorMessage }) {
+    let serial = 0, accepted = 0, lastFull = 0, generation = 0;
+    let cursor, etag, confirmed, active, foreground;
+    let disposed = false;
+    const pending = /* @__PURE__ */ new Map();
+    const lifetime = new AbortController();
+    function ticket() {
+      return { order: ++serial, initial: state() };
+    }
+    function current(read) {
+      return !disposed && read.order >= accepted;
+    }
+    function invalidate() {
+      cursor = etag = confirmed = void 0;
+      pending.clear();
+      active?.abort();
+    }
+    function acceptFull(data, read, result = {}) {
+      if (!current(read)) return;
+      const clean = snapshot(data, read.initial);
+      accepted = read.order;
+      lastFull = read.order;
+      generation++;
+      pending.clear();
+      if (!clean) {
+        invalidate();
+        return;
+      }
+      cursor = result.cursor;
+      etag = result.etag;
+      confirmed = cursor ? { positions: state().positions, edges: state().edges } : void 0;
+      if (active?.order < read.order) active.abort();
+    }
+    function acceptArchive(data, read) {
+      if (disposed || read.order < lastFull) return false;
+      if (current(read)) acceptFull(data, read);
+      else {
+        const { positions, edges } = state();
+        acceptFull({ ...data, positions, edges }, { order: ++serial, initial: { ...read.initial, positions, edges } });
+      }
+      return true;
+    }
+    function beginWrite() {
+      return { generation, confirmed };
+    }
+    function acceptRow(table, row, write) {
+      if (!row || disposed) return false;
+      const rows = state()[table], shown = rows.find((item) => item.id === row.id);
+      if (sameJson(shown, row)) return true;
+      const before = write.confirmed?.[table].find((item) => item.id === row.id);
+      const now = confirmed?.[table].find((item) => item.id === row.id);
+      if (write.generation !== generation || before !== now) return false;
+      if (shown && shown.rev >= row.rev) return shown.rev > row.rev;
+      if (confirmed) {
+        pending.set(table + ":" + row.id, { table, row });
+        active?.abort();
+      } else invalidate();
+      const next = shown ? rows.map((item) => item === shown ? row : item) : [...rows, row];
+      publish({ [table]: next });
+      return true;
+    }
+    function acceptDelta(result) {
+      const next = applyBoardOps(confirmed, result.data?.ops);
+      if (!next) return false;
+      for (const { table, row } of pending.values()) {
+        const actual = next[table].find((item) => item.id === row.id);
+        if (!actual || actual.rev <= row.rev && !sameJson(actual, row)) return false;
+      }
+      const patch = {};
+      for (const table of ["positions", "edges"]) {
+        if (next[table] === confirmed[table]) continue;
+        const shown = state()[table];
+        next[table] = reconcileRead(next[table], shown, shown);
+        if (next[table] !== shown) patch[table] = next[table];
+      }
+      confirmed = next;
+      cursor = result.cursor;
+      if (result.data.ops.some((op) => Object.hasOwn(op, "remove"))) generation++;
+      pending.clear();
+      if (Object.keys(patch).length) publish(patch);
+      return true;
+    }
+    async function perform({ background, signal, watch, force }) {
+      const read = ticket(), request = new AbortController();
+      request.order = read.order;
+      active?.abort();
+      active = request;
+      const cancellation = AbortSignal.any([request.signal, lifetime.signal, ...signal ? [signal] : []]);
+      if (!background) publish({ phase: "loading", error: null });
+      let strong = !!force || !background;
+      try {
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const since = strong ? void 0 : cursor;
+          const result = await readBoard(strong ? void 0 : etag, cancellation, void 0, !!watch, { since });
+          if (cancellation.aborted || !current(read)) return true;
+          if (result.mode === "snapshot" || !result.mode && !result.invalid && !result.unchanged) {
+            acceptFull(result.data, read, result);
+            return result.live;
+          }
+          if (result.mode === "delta" && confirmed && since === cursor && result.from === cursor && acceptDelta(result)) {
+            accepted = read.order;
+            return result.live;
+          }
+          if (result.mode === "idle" && since && since === cursor && !pending.size || result.unchanged && !strong && !since && etag) {
+            accepted = read.order;
+            if (state().phase !== "ready") publish({ phase: "ready", error: null });
+            return result.live;
+          }
+          cursor = etag = confirmed = void 0;
+          pending.clear();
+          strong = true;
+        }
+        throw new Error(errorMessage());
+      } catch (error) {
+        if (cancellation.aborted || !current(read)) return true;
+        cursor = etag = confirmed = void 0;
+        if (!background || !state().cards.length) publish({ phase: "error", error: errorMessage(error) });
+        return false;
+      } finally {
+        if (active === request) active = void 0;
+      }
+    }
+    async function load(options = {}) {
+      if (disposed) return false;
+      if (options.background && foreground) {
+        await foreground;
+        if (disposed || options.signal?.aborted) return false;
+        if (!options.force) return true;
+      }
+      const reading = perform(options);
+      if (options.background && !options.force) return reading;
+      foreground = reading;
+      try {
+        return await reading;
+      } finally {
+        if (foreground === reading) foreground = void 0;
+      }
+    }
+    return {
+      ticket,
+      acceptArchive,
+      beginWrite,
+      acceptRow,
+      invalidate,
+      load,
+      sameGeneration(write) {
+        return write.generation === generation;
+      },
+      supersede() {
+        lastFull = accepted = ++serial;
+        generation++;
+        invalidate();
+      },
+      dispose() {
+        disposed = true;
+        invalidate();
+        lifetime.abort();
+      }
+    };
   }
 
   // src/client/controller.js
@@ -915,13 +1134,6 @@
       }
     }
     const listeners = /* @__PURE__ */ new Set();
-    let boardETag;
-    let waitingCursor;
-    function invalidateBoardETag() {
-      boardETag = void 0;
-      waitingCursor?.abort();
-      waitingCursor = void 0;
-    }
     const navigationKey = "dsh-cardbench.navigation.v1";
     let navigation;
     try {
@@ -968,16 +1180,24 @@
     function getSnapshot() {
       return state;
     }
+    const replica = createBoardReplica({
+      readBoard,
+      state: getSnapshot,
+      snapshot: acceptBoard,
+      publish: (patch) => set(patch, true),
+      errorMessage: (error) => error ? messageOf(error) : tr("errBoardFormat")
+    });
+    const { load } = replica;
     const { findCard, getNodesFor, getThreadsFor, getBoardTree } = createBoardModel(getSnapshot);
     function subscribe(listener) {
       listeners.add(listener);
       return () => listeners.delete(listener);
     }
     let composerAttempt, disposed = false;
-    function set(patch) {
+    function set(patch, fromReplica = false) {
       if (disposed) return;
       if (patch.composer === "" && state.composer !== "") composerAttempt = void 0;
-      if (boardETag && boardTables.some((key) => Object.hasOwn(patch, key) && patch[key] !== state[key])) invalidateBoardETag();
+      if (!fromReplica && boardTables.some((key) => Object.hasOwn(patch, key) && patch[key] !== state[key])) replica.invalidate();
       const scopeChanged = state.revealedCardId && ["query", "groupFilter", "view", "boardStatus"].some((key) => Object.hasOwn(patch, key) && patch[key] !== state[key]);
       state = { ...state, ...scopeChanged ? { revealedCardId: null, canvasTarget: null } : {}, ...patch };
       for (const listener of [...listeners]) listener();
@@ -1103,9 +1323,14 @@
         return a.updatedAt < b.updatedAt ? 1 : -1;
       });
     }
-    function upsert(card, allowInsert = false) {
+    function canInsertAfter(write) {
+      if (!write || replica.sameGeneration(write)) return true;
+      void load({ background: true, force: true });
+      return false;
+    }
+    function upsert(card, allowInsert = false, write) {
       const existing = findCard(card.id);
-      if (!existing && !allowInsert || existing?.rev > card.rev) return;
+      if (!existing && (!allowInsert || !canInsertAfter(write)) || existing?.rev > card.rev) return;
       set({ cards: sortCards([card, ...state.cards.filter((item) => item.id !== card.id)]) });
     }
     function groupState(groups) {
@@ -1155,18 +1380,17 @@
       });
       return next.length === state.archiveOperations.length && next.every((row, i) => row === state.archiveOperations[i]) ? state.archiveOperations : next;
     }
-    let readOrder = 0, lastAcceptedRead = 0, archiveFacts = {};
-    function acceptBoard(data, initial, etag, order) {
+    let archiveFacts = {};
+    function acceptBoard(data, initial) {
       if (!Array.isArray(data?.cards) || ["threads", "groups", "positions", "edges", "deletions", "archiveOperations"].some(
         (field) => data[field] !== void 0 && !Array.isArray(data[field])
       )) {
         throw new Error(tr("errBoardFormat"));
       }
-      if (order < lastAcceptedRead) return;
-      lastAcceptedRead = order;
       archiveFacts = { archiveOperations: data.archiveOperations, nativeArchiveStatus: data.nativeArchiveStatus };
       const mergedCards = reconcileRead(data.cards, initial.cards, state.cards);
-      const cards = mergedCards === state.cards ? mergedCards : sortCards(mergedCards);
+      const sorted = mergedCards === state.cards ? mergedCards : sortCards(mergedCards);
+      const cards = sorted === state.cards || sorted.length === state.cards.length && sorted.every((card, i) => card === state.cards[i]) ? state.cards : sorted;
       const canCacheSnapshot = boardTables.every((key) => initial[key] === state[key]);
       const lostOpenCard = state.openCardId && !cards.some((card) => card.id === state.openCardId);
       if (lostOpenCard) navigationVersion++;
@@ -1183,55 +1407,13 @@
         archiveOperations: hostArchives(data),
         kinds: Array.isArray(data?.kinds) && data.kinds.length > 0 ? data.kinds : KINDS.slice(),
         ...groupState(reconcileRead(data.groups ?? DEFAULT_GROUPS, initial.groups, state.groups))
-      });
-      boardETag = canCacheSnapshot ? etag : void 0;
+      }, true);
       for (const [id, target] of archiveTargets) {
         const outcome = archiveOutcomeFor(target, archiveRow(target), data);
         if (outcome === "confirmed" || outcome === "missing") rememberArchive(id, target);
         else if (outcome !== "unknown" && outcome !== state.archiveChecks[id]?.outcome) rememberArchive(id, target, outcome);
       }
-    }
-    let latestRead = 0, foregroundRead;
-    async function load(options = {}) {
-      if (options.background && foregroundRead) {
-        if (options.watch) {
-          await foregroundRead;
-          return true;
-        }
-        return;
-      }
-      const reading = readSnapshot(options);
-      if (options.background) return reading;
-      foregroundRead = reading;
-      try {
-        return await reading;
-      } finally {
-        if (foregroundRead === reading) foregroundRead = void 0;
-      }
-    }
-    async function readSnapshot({ background = false, signal, watch = false }) {
-      const request = ++latestRead;
-      const order = ++readOrder;
-      const initial = state;
-      const cursor = watch && boardETag ? (waitingCursor ??= new AbortController()).signal : null;
-      const readSignal = cursor && signal ? AbortSignal.any([cursor, signal]) : cursor || signal;
-      if (!background) set({ phase: "loading", error: null });
-      try {
-        const result = await readBoard(boardETag, readSignal, void 0, watch);
-        if (cursor?.aborted) return true;
-        if (request !== latestRead || order < lastAcceptedRead || signal?.aborted) return result.live;
-        if (result.unchanged) {
-          if (state.phase !== "ready") set({ phase: "ready", error: null });
-          return result.live;
-        }
-        acceptBoard(result.data, initial, result.etag, order);
-        return result.live;
-      } catch (error) {
-        if (cursor?.aborted) return true;
-        if (request === latestRead && order >= lastAcceptedRead && !signal?.aborted && (!background || !state.cards.length)) {
-          set({ phase: "error", error: messageOf(error) });
-        }
-      }
+      return canCacheSnapshot;
     }
     function send(verb, payload, ifRev) {
       const body = { verb, payload, ifRev };
@@ -1276,9 +1458,7 @@
       }
       const ids = new Set(data.deletedNodeIds);
       const removed = (end) => end.cardId === cardId && (data.deletedCard || ids.has(end.nodeId));
-      latestRead++;
-      lastAcceptedRead = ++readOrder;
-      invalidateBoardETag();
+      replica.supersede();
       set({
         cards: data.deletedCard ? state.cards.filter((card) => card.id !== cardId) : state.cards,
         threads: state.threads.filter((row) => row.cardId !== cardId || !data.deletedCard && !ids.has(row.id)),
@@ -1291,50 +1471,45 @@
       await load({ background: true });
       return data;
     }
-    function mergePosition(position) {
-      const prior = state.positions.find((record) => record.id === position.id);
-      if (!prior || prior.rev < position.rev) {
-        set({ positions: [...state.positions.filter((record) => record.id !== position.id), position] });
-      }
-    }
     function moveCard(id, x, y, ifRev) {
       return cardWrite([id], "moveCard", () => placeCard(id, x, y, ifRev));
     }
     async function placeCard(id, x, y, ifRev) {
+      const write = replica.beginWrite();
       try {
         const result = await send("moveCard", { id, x, y }, ifRev);
         if (result?.position?.id !== id || !Number.isInteger(result.position.rev)) throw new Error(tr("errIncompleteResponse"));
-        mergePosition(result.position);
+        if (!replica.acceptRow("positions", result.position, write)) await load({ background: true, force: true });
       } catch (error) {
-        if (error.data?.position?.id === id) mergePosition(error.data.position);
-        else void load({ background: true });
+        if (error.data?.position?.id === id) replica.acceptRow("positions", error.data.position, write);
+        await load({ background: true, force: true });
         showToast(error.code === "stale_revision" ? tr("canvasConflict") : messageOf(error), null, null);
       }
     }
     async function changeEdge(verb, a, b, expectedRev, directed) {
+      const write = replica.beginWrite();
       const same2 = (p, q) => p.cardId === q.cardId && p.nodeId === q.nodeId;
       const prior = state.edges.find((edge) => edge.directed === directed && (same2(edge.a, a) && same2(edge.b, b) || !directed && same2(edge.a, b) && same2(edge.b, a)));
-      function accept(edge) {
-        if (!edge || state.edges.some((row) => row.id === edge.id && row.rev >= edge.rev)) return;
-        set({ edges: [...state.edges.filter((row) => row.id !== edge.id), edge] });
-      }
       try {
         const result = await send(verb, { a, b, directed }, expectedRev ?? prior?.rev ?? 0);
         if (!result?.ok || typeof result.changed !== "boolean" || !Object.hasOwn(result, "edge") || result.changed && !Number.isSafeInteger(result.edge?.rev)) throw new Error(tr("errIncompleteResponse"));
         if (result.edge && result.edge.directed !== directed) {
-          void load({ background: true });
+          await load({ background: true, force: true });
           throw new Error(tr("netUpdateHost"));
         }
-        accept(result.edge);
+        if (result.edge && !replica.acceptRow("edges", result.edge, write)) {
+          await load({ background: true, force: true });
+          return null;
+        }
         return result;
       } catch (error) {
-        accept(error.data?.edge);
+        if (error.data?.edge) replica.acceptRow("edges", error.data.edge, write);
         if (error.code === "edge_type_conflict") {
-          for (const conflict of error.data.conflicts ?? []) accept(conflict);
-          void load({ background: true });
+          for (const conflict of error.data.conflicts ?? []) replica.acceptRow("edges", conflict, write);
+          await load({ background: true, force: true });
           showToast(tr(directed ? "netTypeConflictDirected" : "netTypeConflictUndirected"));
         } else if (error.code === "stale_revision") {
-          if (!error.data?.edge) void load({ background: true });
+          await load({ background: true, force: true });
           showToast(tr("netChangedElsewhere"));
         } else {
           showToast(messageOf(error));
@@ -1359,6 +1534,7 @@
       }
     }
     async function createNote() {
+      const write = replica.beginWrite();
       const draft = state.composer;
       const kind = state.composerKind;
       const version = navigationVersion;
@@ -1376,8 +1552,8 @@
         if (!data?.ok || !data.card?.id) throw new Error(tr("errIncompleteResponse"));
         const sameAttempt = composerAttempt === attempt;
         if (sameAttempt) composerAttempt = void 0;
-        upsert(data.card, true);
-        if (placement && data.card.status === "active" && !data.card.pendingAction && !state.positions.some((p) => p.id === data.card.id)) {
+        upsert(data.card, true, write);
+        if (placement && findCard(data.card.id)?.status === "active" && !data.card.pendingAction && !state.positions.some((p) => p.id === data.card.id)) {
           void moveCard(data.card.id, placement.x, placement.y, 0);
         }
         if (!sameAttempt || state.composer !== draft || state.composerKind !== kind && !resetGroup(kind)) return;
@@ -1470,31 +1646,33 @@
         set({ drawerError: messageOf(error) });
       }
     }
-    function setThread(thread, allowInsert = false) {
+    function setThread(thread, allowInsert = false, write) {
       const existing = state.threads.find((item) => item.id === thread.id);
-      if (!existing && !allowInsert || !findCard(thread.cardId) || existing?.rev > thread.rev) return;
+      if (!findCard(thread.cardId) || !existing && (!allowInsert || !canInsertAfter(write)) || existing?.rev > thread.rev) return;
       set({ threads: [thread, ...state.threads.filter((item) => item.id !== thread.id)] });
     }
     async function createIdeaNode(cardId, parentThreadId, title, nodeId) {
+      const write = replica.beginWrite();
       const data = await send("createNode", { id: cardId, parentThreadId: parentThreadId ?? cardId, title, nodeId });
-      setThread(data.thread, true);
+      setThread(data.thread, true, write);
       return data.thread;
     }
-    function applyBinding(data) {
+    function applyBinding(data, write) {
       if (data?.card) upsert(data.card);
-      if (data?.thread) setThread(data.thread, true);
+      if (data?.thread) setThread(data.thread, true, write);
     }
     async function chatWithNode(cardId, nodeId, message, isCurrent = () => true) {
+      const write = replica.beginWrite();
       const version = navigationVersion;
       const tabVersion = detailTabVersion;
       let data;
       try {
         data = await post(ROUTES.discuss, { cardId, nodeId, message });
       } catch (error) {
-        applyBinding(error.data);
+        applyBinding(error.data, write);
         throw error;
       }
-      applyBinding(data);
+      applyBinding(data, write);
       if (isCurrentDetail(version, cardId) && tabVersion === detailTabVersion && isCurrent()) {
         if (!openSession(data.sessionId)) throw new Error(state.drawerError);
       } else {
@@ -1555,10 +1733,9 @@
       const { kind, record, action } = target;
       const cardId = kind === "card" ? record.id : record.cardId;
       const version = navigationVersion;
-      let initial = state, order = checking ? ++readOrder : 0;
+      let read = checking ? replica.ticket() : void 0;
       function beginCheck() {
-        initial = state;
-        order = ++readOrder;
+        read = replica.ticket();
         handle.setPhase("confirming");
       }
       const ids = kind === "card" ? getThreadsFor(cardId).map((row) => row.sessionId) : [record.sessionId].filter(Boolean);
@@ -1570,8 +1747,7 @@
           onWriteEnd: (confirmed) => stopNavigation?.(!confirmed)
         });
         if (handle.signal.aborted || result.outcome === "cancelled") return;
-        const superseded = result.snapshot && order < lastAcceptedRead;
-        if (result.snapshot && !superseded) acceptBoard(result.snapshot, initial, void 0, order);
+        const superseded = result.snapshot && !replica.acceptArchive(result.snapshot, read);
         const current = archiveRow(target);
         if (!current || current.cardId !== record.cardId || kind !== "card" && current.sessionId !== record.sessionId) {
           rememberArchive(cardId, target);
@@ -1736,6 +1912,7 @@
       saveAttempts();
     }
     async function submitDiscussion() {
+      const write = replica.beginWrite();
       const card = findCard(state.openCardId);
       const draft = state.discussDraft;
       const message = draft.trim();
@@ -1759,7 +1936,7 @@
         if (forking) payload.sourceThreadId = sourceThreadId;
         const data = await post(ROUTES.discuss, payload);
         if (!data?.sessionId || typeof data.sessionId !== "string") throw new Error(tr("errIncompleteResponse"));
-        applyBinding(data);
+        applyBinding(data, write);
         forgetAttempt(operationId);
         if (isCurrentDetail(version, card.id) && state.discussDraft === draft && state.forkThreadId === sourceThreadId) {
           set({ discussDraft: "", discussMode: "new", forkThreadId: null });
@@ -1770,7 +1947,7 @@
         }
         showToast(tr("discussionStarted"), tr("openDiscussion"), () => openSession(data.sessionId));
       } catch (error) {
-        applyBinding(error.data);
+        applyBinding(error.data, write);
         if (isCurrentDetail(version, card.id)) set({ drawerError: messageOf(error) });
         else showToast(messageOf(error), null, null);
         if (error?.data?.sessionId) {
@@ -1782,6 +1959,7 @@
       }
     }
     async function recoverDiscussion(card, recovery) {
+      const write = replica.beginWrite();
       const pending = card.pendingDiscussion;
       if (!pending || findCard(card.id)?.pendingDiscussion?.operationId !== pending.operationId) return;
       set({ drawerError: null });
@@ -1790,11 +1968,11 @@
         if (data?.card?.id !== card.id || recovery === "resume" && typeof data.sessionId !== "string") {
           throw new Error(tr("errIncompleteResponse"));
         }
-        applyBinding(data);
+        applyBinding(data, write);
         forgetAttempt(pending.operationId);
         if (data.sessionId) showToast(tr("discussionRecovered"), tr("openDiscussion"), () => openSession(data.sessionId));
       } catch (error) {
-        applyBinding(error.data);
+        applyBinding(error.data, write);
         showToast(messageOf(error), null, null);
       }
     }
@@ -1803,6 +1981,7 @@
       archiveTargets.clear();
       set({ archiveChecks: /* @__PURE__ */ Object.create(null), archiveOperations: [] });
       operations.dispose();
+      replica.dispose();
       disposed = true;
       clearTimeout(toastTimer);
       stopArchiveNavigation(clientServices);
@@ -3332,10 +3511,19 @@
   var groups_default = '.cb-group-picker { min-width: 0; max-width: min(100%, 17rem); }\n.cb-group-trigger { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n.cb-group-pop {\n  position: fixed; inset: auto; z-index: 40; margin: 0; box-sizing: border-box;\n  width: 260px; padding: 10px; overflow: auto; overscroll-behavior: contain;\n  border: 1px solid var(--dsw-alias-border-l2); border-radius: 12px;\n  color: var(--dsw-alias-label-primary); background: var(--cb-surface);\n  box-shadow: 0 6px 22px color-mix(in srgb,var(--dsw-alias-label-primary) 15%,transparent);\n  font: inherit;\n}\n.cb-group-pop strong { display: block; margin: 2px 6px 6px; }\n.cb-group-option { display: flex; align-items: center; gap: 6px; width: 100%; text-align: start;\n  min-height: 34px; padding: 4px 8px; border: 0; border-radius: 6px; background: none; color: inherit; font: inherit; overflow-wrap: anywhere; }\n.cb-group-option:hover, .cb-group-option[aria-selected="true"] { background: var(--cb-tonal); }\n.cb-group-name { flex: 1; }\n.cb-group-footer { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; padding-top: 8px; margin-top: 6px; border-top: 1px solid var(--dsw-alias-border-l1); }\n.cb-group-field { display: grid; gap: 4px; }\n.cb-group-field input { width: 100%; box-sizing: border-box; font: inherit; }\n.cb-group-pop p { margin: 8px 2px; overflow-wrap: anywhere; }\n.cb-group-pop [role="alert"] { color: var(--dsw-alias-state-error-primary, var(--dsw-alias-label-primary)); }\n@media (pointer: coarse) { .cb-group-option, .cb-group-footer button { min-height: 44px; } }\n';
 
   // src/client/board-refresh.js
-  function watchBoard(load, { page = document, host = window, interval = 15e3 } = {}) {
+  function watchBoard(load, {
+    page = document,
+    host = window,
+    interval = 15e3,
+    verifyInterval = 3e5,
+    now = Date.now,
+    random = Math.random
+  } = {}) {
     let timer;
     let request;
     let active = true;
+    const nextCheck = () => now() + verifyInterval * (0.8 + random() * 0.2);
+    let verifyAt = nextCheck();
     function schedule(live) {
       clearTimeout(timer);
       if (active && page.visibilityState !== "hidden") timer = setTimeout(refresh, live ? 0 : interval);
@@ -3345,8 +3533,10 @@
       const current = new AbortController();
       request = current;
       let live = false;
+      const force = now() >= verifyAt;
+      if (force) verifyAt = nextCheck();
       try {
-        live = await load({ background: true, signal: current.signal, watch: true });
+        live = await load({ background: true, signal: current.signal, watch: true, force });
       } finally {
         if (request === current) {
           request = null;
@@ -3359,10 +3549,17 @@
         clearTimeout(timer);
         request?.abort();
         request = null;
-      } else void refresh();
+      } else reconnect();
+    }
+    function reconnect() {
+      verifyAt = 0;
+      request?.abort();
+      request = null;
+      void refresh();
     }
     page.addEventListener("visibilitychange", visibilityChanged);
     host.addEventListener("focus", refresh);
+    host.addEventListener("online", reconnect);
     void refresh();
     return () => {
       active = false;
@@ -3370,6 +3567,7 @@
       request?.abort();
       page.removeEventListener("visibilitychange", visibilityChanged);
       host.removeEventListener("focus", refresh);
+      host.removeEventListener("online", reconnect);
     };
   }
 
@@ -3437,7 +3635,7 @@
     win.addEventListener("blur", stop);
     return stop;
   }
-  function createLinkPreview(pathRef) {
+  function createLinkPreview(pathRef, hits) {
     let origin, target, pointer, frame;
     function highlight(port) {
       if (target === port) return;
@@ -3453,15 +3651,15 @@
       const box = origin.getBoundingClientRect();
       const x = box.x + box.width / 2 - svg.x, y = box.y + box.height / 2 - svg.y;
       path.setAttribute("d", `M ${x} ${y} L ${pointer.x - svg.x} ${pointer.y - svg.y}`);
-      const port = origin.ownerDocument.elementFromPoint(pointer.x, pointer.y)?.closest("[data-port]");
-      highlight(port && port !== origin && origin.closest(".cb-free-canvas").contains(port) && port.getAttribute("aria-disabled") !== "true" ? port : null);
+      const ports = hits.at(pointer.x, pointer.y, pointer.type, origin.dataset.port);
+      highlight(ports.length === 1 ? ports[0] : null);
     }
     function repaint() {
       if (origin && frame === void 0) frame = requestAnimationFrame(paint);
     }
-    function point(port, x, y) {
+    function point(port, x, y, type) {
       origin = port;
-      pointer = { x, y };
+      pointer = { x, y, type };
       repaint();
     }
     function clear() {
@@ -3474,6 +3672,51 @@
     return { point, clear, repaint };
   }
 
+  // src/client/canvas-port-hit.js
+  function createPortHitTest(surface) {
+    let buckets;
+    const band = 64;
+    function measure(stage, bounds) {
+      buckets = /* @__PURE__ */ new Map();
+      for (const port of stage.querySelectorAll("[data-port]")) {
+        const box = port.getBoundingClientRect();
+        if (!box.width || !box.height) continue;
+        const x = box.x + box.width / 2 - bounds.x, y = box.y + box.height / 2 - bounds.y;
+        const item = { port, x, y, w: box.width, h: box.height };
+        const radius = Math.max(44, box.height) / 2;
+        for (let k = Math.floor((y - radius) / band); k <= Math.floor((y + radius) / band); k++) {
+          if (!buckets.has(k)) buckets.set(k, []);
+          buckets.get(k).push(item);
+        }
+      }
+    }
+    function at(clientX, clientY, pointerType, source) {
+      const stage = surface.current;
+      if (!stage) return [];
+      const doc = stage.ownerDocument;
+      const face = doc.elementFromPoint(clientX, clientY);
+      if (!stage.contains(face) || face.closest(".cb-canvas-proxies, .cb-canvas-prompt, dialog, nav")) return [];
+      if (!source && face.closest("button, input, a, select") && !face.closest("[data-port]")) return [];
+      const bounds = stage.getBoundingClientRect();
+      if (!buckets) measure(stage, bounds);
+      const x = clientX - bounds.x, y = clientY - bounds.y;
+      const minimum = pointerType === "touch" || doc.defaultView.matchMedia("(pointer: coarse)").matches ? 44 : 24;
+      const slot = face.closest("[data-canvas-id]");
+      const matches = [];
+      for (const item of buckets.get(Math.floor(y / band)) || []) {
+        const p = item.port;
+        if (p.dataset.port === source || p.getAttribute("aria-disabled") === "true" || Math.abs(x - item.x) > Math.max(minimum, item.w) / 2 || Math.abs(y - item.y) > Math.max(minimum, item.h) / 2 || slot && !slot.contains(p)) continue;
+        const cx = Math.max(bounds.left + 1, Math.min(bounds.right - 1, bounds.left + item.x));
+        const cy = Math.max(bounds.top + 1, Math.min(bounds.bottom - 1, bounds.top + item.y));
+        if (doc.elementFromPoint(cx, cy)?.closest("[data-port]") === p) matches.push(p);
+      }
+      return matches;
+    }
+    return { at, invalidate() {
+      buckets = void 0;
+    } };
+  }
+
   // src/client/canvas-camera.js
   function viewportPoint(viewport, event) {
     const bounds = viewport.getBoundingClientRect();
@@ -3481,6 +3724,24 @@
   }
   function worldPoint(camera, point) {
     return { x: (point.x - camera.x) / camera.scale, y: (point.y - camera.y) / camera.scale };
+  }
+  function rootRenderBounds(camera, width, height) {
+    const padding = 96, tile = 128;
+    const step = camera.scale * tile;
+    return {
+      left: Math.floor((-camera.x - padding) / step) * tile,
+      top: Math.floor((-camera.y - padding) / step) * tile,
+      right: Math.ceil((width - camera.x + padding) / step) * tile,
+      bottom: Math.ceil((height - camera.y + padding) / step) * tile
+    };
+  }
+  function rootsInBounds(cards, places, bounds, pinned) {
+    const mounted = cards.filter((card) => {
+      if (pinned.has(card.id)) return true;
+      const p = places.get(card.id);
+      return p.x < bounds.right && p.x + p.width > bounds.left && p.y < bounds.bottom && p.y + p.height > bounds.top;
+    });
+    return mounted.length >= cards.length * 0.8 ? cards : mounted;
   }
   function zoomAt(camera, point, factor, minScale) {
     const scale = Math.max(Math.min(camera.scale, minScale), Math.min(3, camera.scale * factor));
@@ -3565,12 +3826,12 @@
         const { node, parent, visibleAncestor, foldedInto } = stack.pop();
         const pending = pendingThreadAction(node.thread);
         const archived = isArchivedNode(node);
-        const endpoint = { cardId: card.id, nodeId: node.id };
-        const key = endpointKey(endpoint);
+        const endpoint2 = { cardId: card.id, nodeId: node.id };
+        const key = endpointKey(endpoint2);
         const title = labels2.get(node === root ? card : node) ?? node.title;
         const row = {
           key,
-          endpoint,
+          endpoint: endpoint2,
           node,
           parent,
           visibleAncestor,
@@ -3918,7 +4179,7 @@
     }
     function Frame({ frame, model, connections, controls, renderNote }) {
       const { row, children, boardRoot } = frame;
-      const { key, endpoint } = row;
+      const { key, endpoint: endpoint2 } = row;
       const expanded = !model.folded.has(key);
       const selected = controls.selected === key;
       const hiddenLinks = connections.hidden.get(key);
@@ -3932,7 +4193,7 @@
       const open = selected && button(tr("netOpen") + " · " + row.title, h(Icon, { name: "open", size: 16 }), {
         className: "cb-frame-open",
         "data-canvas-open": key,
-        onClick: () => controls.open(endpoint)
+        onClick: () => controls.open(endpoint2)
       });
       const fold = row.hasChildren && button(
         tr(expanded ? "treeCollapse" : "treeExpand").replace("{title}", () => row.title),
@@ -4072,6 +4333,7 @@
       const [all, setAll] = React.useState(true);
       const [directed, setDirected] = React.useState(true);
       const [source, setSource] = React.useState(null);
+      const [choices, setChoices] = React.useState(null);
       const [list, setList] = React.useState(null);
       const [notice, setNotice] = React.useState("");
       const [undo, setUndo] = React.useState(null);
@@ -4091,6 +4353,7 @@
       React.useEffect(() => {
         if (blocked2) {
           setSource(null);
+          setChoices(null);
           setNotice(tr("networkWriteBlocked"));
         }
       }, [blocked2]);
@@ -4117,7 +4380,7 @@
         const a = graph?.nodes.get(from), b = graph?.nodes.get(to);
         setSource(null);
         select(from);
-        if (unavailable(a) || unavailable(b)) {
+        if (unavailable(a) || unavailable(b) || !visibleIds.has(a.endpoint.cardId) || !visibleIds.has(b.endpoint.cardId)) {
           setNotice(tr("networkWriteBlocked"));
           return;
         }
@@ -4140,6 +4403,30 @@
         setSource(row.key);
         setNotice("");
         setList(null);
+      }
+      function finishPorts(from, ports) {
+        const keys = ports.map((p) => p.dataset.port);
+        if (keys.length > 1) {
+          setChoices({ from, keys });
+          return;
+        }
+        if (keys.length === 1) {
+          choosePort(from, keys[0]);
+          return;
+        }
+        setSource(null);
+        setNotice(tr("netMissedPort"));
+      }
+      function choosePort(from, key) {
+        setChoices(null);
+        const row = graph?.nodes.get(key);
+        if (unavailable(row) || !visibleIds.has(row.endpoint.cardId)) {
+          setSource(null);
+          setNotice(tr("networkWriteBlocked"));
+          return;
+        }
+        if (from) connect(from, key);
+        else start(row);
       }
       function pick(key) {
         select(key);
@@ -4171,8 +4458,12 @@
         connect,
         supports,
         unavailable,
+        choices,
+        choosePort,
+        finishPorts,
         cancel: () => {
           setSource(null);
+          setChoices(null);
           setNotice("");
         },
         list,
@@ -4234,7 +4525,133 @@
         })
       );
     }
-    return { useRelations, RelationList };
+    function PortChoices({ graph, editing }) {
+      const dialog = React.useRef(null);
+      React.useLayoutEffect(() => {
+        const el = dialog.current;
+        el.showModal();
+        return () => el.close();
+      }, []);
+      return h(
+        "dialog",
+        {
+          ref: dialog,
+          className: "cb-port-choices",
+          "aria-label": tr("netChoosePort"),
+          onCancel: (e) => {
+            e.preventDefault();
+            editing.cancel();
+          }
+        },
+        h("strong", null, tr("netChoosePort")),
+        editing.choices.keys.map((key) => {
+          const row = graph.nodes.get(key);
+          return row && button(
+            nodePath2(row),
+            () => editing.choosePort(editing.choices.from, key),
+            { key, "data-port-choice": key, title: key, disabled: editing.unavailable(row) }
+          );
+        }),
+        button(tr("cancel"), editing.cancel)
+      );
+    }
+    return { useRelations, RelationList, PortChoices };
+  }
+
+  // src/client/views/canvas-finder.js
+  var batch = 30;
+  function createCanvasFinder({ React, tr }) {
+    const h = React.createElement;
+    return function CanvasFinder({ nodes, onFinish }) {
+      const dialog = React.useRef(null), input = React.useRef(null), list = React.useRef(null);
+      const nextFocus = React.useRef(null);
+      const [query, setQuery] = React.useState("");
+      const [limit, setLimit] = React.useState(batch);
+      const found = React.useMemo(() => {
+        const term = query.trim().toLowerCase(), matches = [];
+        for (const row of nodes.values()) {
+          if (term && !row.title.toLowerCase().includes(term)) continue;
+          matches.push(row);
+          if (matches.length > limit) break;
+        }
+        return matches;
+      }, [nodes, query, limit]);
+      React.useLayoutEffect(() => {
+        dialog.current.showModal();
+        input.current.focus();
+      }, []);
+      React.useLayoutEffect(() => {
+        if (nextFocus.current === null) return;
+        list.current.children[nextFocus.current]?.focus();
+        nextFocus.current = null;
+      }, [found]);
+      function finish(row) {
+        dialog.current.close();
+        onFinish(row);
+      }
+      return h(
+        "dialog",
+        {
+          className: "cb-canvas-finder",
+          ref: dialog,
+          "aria-label": tr("canvasFind"),
+          onCancel: (e) => {
+            e.preventDefault();
+            finish(null);
+          }
+        },
+        h(
+          "header",
+          null,
+          h("strong", null, tr("canvasFind")),
+          h("button", { type: "button", className: "cb-icon-btn", "aria-label": tr("close"), onClick: () => finish(null) }, "×")
+        ),
+        h(
+          "label",
+          null,
+          tr("canvasFindByName"),
+          h("input", {
+            type: "search",
+            ref: input,
+            value: query,
+            onChange: (e) => {
+              setQuery(e.target.value);
+              setLimit(batch);
+            },
+            onKeyDown: (e) => {
+              if (e.nativeEvent.isComposing || !found.length) return;
+              if (e.key === "Enter") {
+                e.preventDefault();
+                finish(found[0]);
+              }
+              if (e.key === "ArrowDown") {
+                e.preventDefault();
+                list.current.firstElementChild.focus();
+              }
+            }
+          })
+        ),
+        !found.length && h("p", { role: "status" }, tr("noMatch")),
+        h(
+          "div",
+          { className: "cb-canvas-find-results", ref: list },
+          found.slice(0, limit).map((row) => h("button", {
+            type: "button",
+            key: row.key,
+            "data-canvas-find-node": row.key,
+            onClick: () => finish(row)
+          }, nodePath2(row)))
+        ),
+        found.length > limit && h("button", {
+          type: "button",
+          className: "cb-link",
+          onClick: () => {
+            nextFocus.current = limit;
+            setLimit(limit + batch);
+          }
+        }, tr("canvasMoreNodes"))
+      );
+    };
   }
 
   // src/client/views/free-canvas.js
@@ -4289,7 +4706,8 @@
   function createFreeCanvas({ React, tr, controller }) {
     const h = React.createElement;
     const { Frame, WireLayer, ArrowMarker } = createFrameViews({ React, tr });
-    const { useRelations, RelationList } = createCanvasRelations({ React, tr, controller });
+    const { useRelations, RelationList, PortChoices } = createCanvasRelations({ React, tr, controller });
+    const CanvasFinder = createCanvasFinder({ React, tr });
     return function FreeCanvas({ cards, visible, renderNote, scope, target, onOpenNode, onRevealCard, toolsId }) {
       const positions = controller.useStore((state) => state.positions);
       const threads = controller.useStore((state) => state.threads);
@@ -4299,7 +4717,9 @@
       const [branchFolds, setBranchFolds] = React.useState(() => /* @__PURE__ */ new Map());
       const listOrigin = React.useRef(null), handledTarget = React.useRef(null);
       const previewLine = React.useRef(null), branchBox = React.useRef(null);
-      const preview = React.useMemo(() => createLinkPreview(previewLine), []);
+      const surface = React.useRef(null);
+      const hits = React.useMemo(() => createPortHitTest(surface), []);
+      const preview = React.useMemo(() => createLinkPreview(previewLine, hits), [hits]);
       const previewMarker = "cb-link-arrow-" + React.useId();
       const [branchWidth, setBranchWidth] = React.useState(frameWidth);
       const dragPaint = React.useRef(null), focusRequest = React.useRef(null);
@@ -4342,12 +4762,18 @@
         return () => observer.disconnect();
       }, [Boolean(branchFrame)]);
       const places = React.useMemo(() => layout(cards, positions, frames?.frames, scope), [cards, positions, frames, scope]);
-      const surface = React.useRef(null);
+      const focusedControl = React.useRef(null);
       const toolbar = React.useRef(null);
       const world = React.useRef(null);
       const zoomLabel = React.useRef(null);
       const camera = React.useRef(null);
       if (!camera.current) camera.current = readCamera(scope);
+      const windowed = scope === "active" && visible.length > 20;
+      const latestBounds = React.useRef(null);
+      if (windowed && !latestBounds.current) latestBounds.current = rootRenderBounds(camera.current, window.innerWidth, window.innerHeight);
+      const scene = React.useRef(null);
+      const [, setRenderBounds] = React.useState(null);
+      const [finding, setFinding] = React.useState(false);
       const gesture = React.useRef(null);
       const keyboardGrip = React.useRef(null);
       const skipClick = React.useRef(false);
@@ -4362,6 +4788,26 @@
         }
         return next;
       }, [pending, places]);
+      const ordered = React.useMemo(
+        () => visible.slice().sort((a, b) => (places.get(a.id).z || 0) - (places.get(b.id).z || 0)),
+        [visible, places]
+      );
+      let drawOrder = ordered, pinned = null;
+      if (windowed && !branchFrame) {
+        const stage = surface.current;
+        pinned = new Set(pending.keys());
+        pinned.add(picked?.endpoint.cardId);
+        pinned.add(frames.graph.nodes.get(editing.source)?.endpoint.cardId);
+        pinned.add(placing?.id);
+        if (stage?.contains(stage.ownerDocument.activeElement)) {
+          pinned.add(stage.ownerDocument.activeElement.closest("[data-canvas-id]")?.dataset.canvasId);
+        }
+        pinned.add(stage?.querySelector("[data-canvas-id][data-held]")?.dataset.canvasId);
+        drawOrder = rootsInBounds(ordered, displayPlaces, latestBounds.current, pinned);
+      }
+      React.useLayoutEffect(() => {
+        scene.current = pinned && { ordered, places: displayPlaces, pinned, mounted: drawOrder };
+      });
       const wirePlaces = React.useMemo(() => connections?.wires.length ? new Map(visible.map((card) => [card.id, displayPlaces.get(card.id)])) : null, [connections, visible, displayPlaces]);
       const visibleKey = React.useMemo(() => visible.map((card) => card.id).sort().join("|"), [visible]);
       function saveCamera() {
@@ -4370,9 +4816,25 @@
         } catch {
         }
       }
+      function syncBounds(next) {
+        if (!windowed) return;
+        const stage = surface.current;
+        if (!stage) return;
+        const rect = rootRenderBounds(next, stage.clientWidth, stage.clientHeight);
+        const previous = latestBounds.current;
+        if (previous && rect.left === previous.left && rect.top === previous.top && rect.right === previous.right && rect.bottom === previous.bottom) return;
+        latestBounds.current = rect;
+        const current = scene.current;
+        if (!current) return;
+        const nextCards = rootsInBounds(current.ordered, current.places, rect, current.pinned);
+        if (nextCards.length === current.mounted.length && nextCards.every((card, i) => card === current.mounted[i])) return;
+        setRenderBounds(rect);
+      }
       function displayCamera(next, save = false) {
+        hits.invalidate();
         camera.current = next;
         paintCamera(world.current, zoomLabel.current, next);
+        syncBounds(next);
         preview.repaint();
         if (save) saveCamera();
       }
@@ -4402,11 +4864,18 @@
       React.useLayoutEffect(() => {
         displayCamera(camera.current);
         const stopWheel = watchCanvasWheel(surface.current, zoom, () => Boolean(gesture.current), saveCamera);
+        const observer = new ResizeObserver(() => {
+          hits.invalidate();
+          syncBounds(camera.current);
+          preview.repaint();
+        });
+        observer.observe(surface.current);
         return () => {
+          observer.disconnect();
           gesture.current?.();
           stopWheel();
         };
-      }, [scope]);
+      }, [scope, windowed]);
       React.useLayoutEffect(() => {
         setPlacing(null);
         const { x, y, scale } = camera.current;
@@ -4456,10 +4925,11 @@
       function onPointerMove(e) {
         if (!e.isPrimary || !editing.source || e.pointerType === "touch" && !e.buttons) return;
         const port = sourcePort();
-        if (port) preview.point(port, e.clientX, e.clientY);
+        if (port && !editing.choices) preview.point(port, e.clientX, e.clientY, e.pointerType);
       }
       React.useLayoutEffect(() => {
-        if (!editing.source) {
+        hits.invalidate();
+        if (!editing.source || editing.choices) {
           preview.clear();
           return;
         }
@@ -4476,29 +4946,28 @@
         keyboardGrip.current = null;
         skipClick.current = false;
         if (placing || !e.isPrimary || e.button !== 0) return;
-        const port = e.target.closest("[data-port]");
-        if (port) {
+        if (editing.choices || e.target.closest(".cb-canvas-proxies, dialog")) return;
+        const ports = frames ? hits.at(e.clientX, e.clientY, e.pointerType, editing.source) : [];
+        const nativePort = e.target.closest("[data-port]");
+        if (ports.length || nativePort) {
+          const port = ports[0] || nativePort;
+          if (!ports.length && !editing.source) return;
           const row = frames.graph.nodes.get(port.dataset.port);
-          if (editing.unavailable(row)) return;
-          const source = editing.source || row.key;
+          const source = editing.source || (ports.length === 1 ? row.key : null);
           const startX2 = e.clientX, startY2 = e.clientY;
           gesture.current?.();
-          if (!editing.source) editing.start(row);
-          preview.point(sourcePort() || port, startX2, startY2);
+          if (!editing.source && source) editing.start(row);
+          if (source) preview.point(sourcePort() || port, startX2, startY2, e.pointerType);
           gesture.current = trackCanvasGesture(e, port, {
             finish(dx, dy, moved) {
               gesture.current = null;
               skipClick.current = true;
               const current = liveEditing.current;
               if (current.source !== source) return;
-              if (!moved) {
-                if (editing.source) current.connect(source, row.key);
-                if (e.pointerType === "touch") preview.clear();
-                return;
-              }
-              const destination = port.ownerDocument.elementFromPoint(startX2 + dx, startY2 + dy)?.closest("[data-port]");
-              if (destination && surface.current?.contains(destination)) current.connect(source, destination.dataset.port);
-              else current.cancel();
+              if (!source) current.finishPorts(null, ports);
+              else if (!moved && editing.source && !ports.length && nativePort?.dataset.port === source) current.cancel();
+              else if (moved || editing.source) current.finishPorts(source, hits.at(startX2 + dx, startY2 + dy, e.pointerType, source));
+              if (e.pointerType === "touch") preview.clear();
             },
             cancel() {
               gesture.current = null;
@@ -4540,7 +5009,7 @@
             skipClick.current = Boolean(p) || moved;
             if (!moved) {
               if (p) setPlacing(p);
-              else if (editing.source) editing.cancel();
+              else if (editing.source) editing.finishPorts(editing.source, []);
               return;
             }
             if (p) {
@@ -4562,9 +5031,10 @@
           e.stopPropagation();
           return;
         }
-        if (e.target.closest(".cb-canvas-tools, .cb-canvas-prompt, .cb-canvas-proxies")) return;
-        if (editing.source && e.target.matches(".cb-canvas-branch, .cb-branch-frame")) {
-          editing.cancel();
+        if (e.target.closest(".cb-canvas-tools, .cb-canvas-prompt, .cb-canvas-proxies, dialog")) return;
+        if (editing.source && !e.target.closest("button, a, input, select") && e.target.closest(".cb-frame, .cb-branch-frame, .cb-canvas-branch")) {
+          e.stopPropagation();
+          editing.finishPorts(editing.source, []);
           return;
         }
         if (placing) {
@@ -4652,8 +5122,8 @@
         listOrigin.current = toolbar.current?.contains(origin) ? surface.current.closest(".cb-root")?.querySelector("[data-canvas-tools-toggle]") : origin || surface.current.ownerDocument.activeElement;
         editing.show(links);
       }
-      function openOutline(endpoint, addChild = false) {
-        onOpenNode?.(endpoint, addChild, {
+      function openOutline(endpoint2, addChild = false) {
+        onOpenNode?.(endpoint2, addChild, {
           camera: { ...camera.current },
           folds: [...folds],
           branch,
@@ -4672,8 +5142,8 @@
           locate(row);
         }
         if (!target || handledTarget.current === target || !frames) return;
-        const endpoint = frames.graph.nodes.get(endpointKey(target)) ?? frames.frames.get(target.cardId)?.row;
-        if (!endpoint) return;
+        const endpoint2 = frames.graph.nodes.get(endpointKey(target)) ?? frames.frames.get(target.cardId)?.row;
+        if (!endpoint2) return;
         if (!visibleIds.has(target.cardId)) {
           onRevealCard?.(target.cardId);
           return;
@@ -4681,10 +5151,10 @@
         handledTarget.current = target;
         const view = target.canvasView;
         if (!view) {
-          locate(endpoint);
+          locate(endpoint2);
           return;
         }
-        editing.pick(endpoint.key);
+        editing.pick(endpoint2.key);
         editing.restore(view);
         setFolds(new Map(view.folds));
         setBranchFolds(new Map(view.branchFolds));
@@ -4692,9 +5162,17 @@
         branchOrigin.current = view.branchOrigin;
         if (view.camera) displayCamera(view.camera, true);
         preserveCamera.current = true;
-        requestControl("data-canvas-select", endpoint.key);
+        requestControl("data-canvas-select", endpoint2.key);
       }, [target, frames, visibleIds]);
       React.useLayoutEffect(() => {
+        const previous = focusedControl.current;
+        if (previous && !previous.isConnected) {
+          focusedControl.current = null;
+          const stage = surface.current;
+          if (!focusRequest.current && stage.ownerDocument.activeElement === stage.ownerDocument.body) {
+            stage.focus({ preventScroll: true });
+          }
+        }
         if (!focusRequest.current) return;
         const control = surface.current.closest(".cb-root")?.querySelector(focusRequest.current);
         if (!control) return;
@@ -4723,7 +5201,7 @@
         }
       };
       function onKey(e) {
-        if (e.key === "Escape" && editing.source) {
+        if (e.key === "Escape" && (editing.source || editing.choices)) {
           e.preventDefault();
           e.stopPropagation();
           editing.cancel();
@@ -4760,7 +5238,6 @@
           displayCamera({ ...from, x: from.x - delta[0] * step * 3, y: from.y - delta[1] * step * 3 }, true);
         }
       }
-      const drawOrder = visible.slice().sort((a, b) => (places.get(a.id).z || 0) - (places.get(b.id).z || 0));
       const trail = [];
       for (let row = branchFrame?.row; row; row = row.parent) trail.push(row);
       trail.reverse();
@@ -4779,9 +5256,13 @@
             onPointerDown,
             onPointerMove,
             onPointerLeave: () => preview.clear(),
-            onScrollCapture: preview.repaint,
+            onScrollCapture: () => {
+              hits.invalidate();
+              preview.repaint();
+            },
             onKeyDown: onKey,
             onFocusCapture: (e) => {
+              focusedControl.current = e.target;
               if (!e.target.matches(":focus-visible")) return;
               if (!preserveCamera.current) reveal(e.target);
               const origin = sourcePort();
@@ -4864,6 +5345,7 @@
             h("path", { ref: previewLine, "data-canvas-preview": "", markerEnd: editing.directed ? "url(#" + previewMarker + ")" : void 0 })
           ),
           frames && editing.list && h(RelationList, { graph: frames.graph, editing, locate, dismiss: dismissList }),
+          frames && editing.choices && h(PortChoices, { graph: frames.graph, editing }),
           placing && h(
             "div",
             { className: "cb-canvas-prompt", role: "status", "data-native-wheel": "" },
@@ -4872,6 +5354,11 @@
             h("button", { type: "button", className: "cb-link", onClick: () => setPlacing(null) }, tr("cancel"))
           )
         ),
+        frames && finding && h(CanvasFinder, { nodes: frames.graph.nodes, onFinish: (row) => {
+          setFinding(false);
+          if (row) locate(row);
+          else surface.current.closest(".cb-root")?.querySelector("[data-canvas-tools-toggle]")?.focus({ preventScroll: true });
+        } }),
         frames && (editing.pending || editing.notice || editing.canUndo) && h(
           "div",
           { className: "cb-canvas-prompt cb-relation-status", role: "status" },
@@ -4893,6 +5380,11 @@
           frames && h(
             React.Fragment,
             null,
+            h("button", { type: "button", className: "cb-btn", "aria-haspopup": "dialog", onClick: () => {
+              toolbar.current.hidePopover();
+              editing.close();
+              setFinding(true);
+            } }, tr("canvasFind")),
             h("button", {
               type: "button",
               className: "cb-btn",
@@ -6719,6 +7211,8 @@
       netAdded: "已关联",
       netRemoved: "已解除关联",
       netRemove: "解除关联",
+      netChoosePort: "选择要连接的节点",
+      netMissedPort: "未连接。请松手到节点右侧圆点，或依次点两个圆点。",
       netStartPort: "选择为起点",
       netEndPort: "连接到此终点",
       netSourcePort: "起点",
@@ -6854,6 +7348,9 @@
       canvasTools: "画布工具",
       canvasSelectionLinks: "只看所选节点的关联",
       canvasSelectNode: "选择「{title}」",
+      canvasFind: "查找卡片或节点",
+      canvasFindByName: "按名称查找",
+      canvasMoreNodes: "显示更多节点",
       canvasCrossLinks: "跨卡关联",
       canvasFocusBranch: "聚焦「{title}」",
       canvasHiddenLinks: "{n} 条隐藏关联",
@@ -7058,6 +7555,8 @@
       netAdded: "Connected",
       netRemoved: "Connection removed",
       netRemove: "Disconnect",
+      netChoosePort: "Choose a connection endpoint",
+      netMissedPort: "No connection made. Release on a node’s right-hand dot, or tap two dots in order.",
       netStartPort: "Choose as source",
       netEndPort: "Connect to this target",
       netSourcePort: "Source",
@@ -7193,6 +7692,9 @@
       canvasTools: "Canvas tools",
       canvasSelectionLinks: "Only connections to selection",
       canvasSelectNode: "Select “{title}”",
+      canvasFind: "Find a card or node",
+      canvasFindByName: "Search by name",
+      canvasMoreNodes: "Show more nodes",
       canvasCrossLinks: "Cross-card connections",
       canvasFocusBranch: "Focus on “{title}”",
       canvasHiddenLinks: "{n} hidden connections",
@@ -8098,7 +8600,7 @@
   var split_resizer_default = '.cb-split-resizer { display: none; }\n@container cardbench (width > 660px) {\n  .cb-split {\n    grid-template-columns: minmax(0, var(--cb-primary-width, 65%)) 12px minmax(0, 1fr);\n    grid-template-areas: "detail resizer rail";\n    column-gap: 0;\n  }\n  .cb-split-resizer {\n    grid-area: resizer;\n    display: grid;\n    place-items: center;\n    cursor: col-resize;\n    touch-action: none;\n    user-select: none;\n    outline-offset: -2px;\n  }\n  .cb-split-resizer::after {\n    content: "";\n    width: 3px;\n    height: 32px;\n    border-radius: 3px;\n    background: var(--dsw-alias-border-l1);\n  }\n  .cb-split-resizer:is(:hover, :focus-visible, [data-dragging])::after {\n    background: var(--cb-accent);\n  }\n  .cb-split-resizer:focus-visible { outline: 2px solid var(--dsw-alias-border-selected); }\n}\n';
 
   // src/client/free-canvas.css
-  var free_canvas_default = '.cb-scroll-canvas { display:flex; flex-direction:column; padding:0 var(--cb-gutter) 8px; }\n.cb-canvas-shell { flex:1 0 215px; min-width:0; display:flex; flex-direction:column; }\n.cb-free-canvas {\n  flex:1 0 170px; min-width:0; position:relative; isolation:isolate; overflow:clip;\n  border:1px solid var(--dsw-alias-border-l1); border-radius:var(--cb-radius);\n  background:var(--dsw-alias-bg-base);\n}\n.cb-canvas-ground {\n  position:absolute; inset:0; cursor:grab; touch-action:none;\n  background-image:radial-gradient(circle,var(--dsw-alias-border-l2) 1px,transparent 1.1px);\n  background-size:18px 18px;\n}\n.cb-canvas-ground:active { cursor:grabbing; }\n.cb-canvas-world { position:absolute; inset:0; transform-origin:0 0; pointer-events:none; }\n.cb-canvas-slot { position:absolute; pointer-events:auto; z-index:1; }\n.cb-canvas-slot:has(.cb-frame-fold[aria-expanded=true]) { z-index:2; }\n.cb-canvas-slot:has([data-selected]), .cb-canvas-slot:focus-within { z-index:3; }\n.cb-canvas-slot[data-held] { z-index:4; pointer-events:none; }\n.cb-canvas-slot .cb-note { height:100%; overflow:hidden; }\n.cb-canvas-slot .cb-note-open { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; overflow:hidden; }\n.cb-canvas-slot .cb-note-body, .cb-canvas-slot .cb-blocks { min-height:0; overflow:hidden; }\n.cb-canvas-slot .cb-note-foot { margin-top:auto; flex-shrink:0; }\n.cb-canvas-prompt {\n  position:absolute; inset-block-start:8px; inset-inline-start:8px; max-width:calc(100% - 24px);\n  padding:4px; display:flex; align-items:center; gap:4px;\n  color:var(--cb-ink); background:var(--dsw-alias-bg-layer-1);\n  border:1px solid var(--dsw-alias-border-l1); border-radius:8px;\n}\n.cb-free-canvas[data-placing] .cb-canvas-ground { cursor:crosshair; }\n.cb-canvas-tools-toggle { gap:5px; align-self:center; }\n.cb-canvas-tools {\n  box-sizing:border-box; position:fixed; inset:auto; margin:4px 0;\n  position-area:bottom span-right; position-try-fallbacks:flip-inline, flip-block;\n  width:min(240px, 96cqw); max-height:min(360px, 68dvh); overflow:auto;\n  padding:8px; border:1px solid var(--dsw-alias-border-l2); border-radius:var(--cb-radius);\n  background:var(--dsw-alias-bg-layer-1); color:var(--cb-ink);\n  box-shadow:0 6px 24px var(--dsw-alias-border-l2); font:inherit;\n}\n.cb-canvas-tools:popover-open { display:grid; gap:4px; }\n.cb-canvas-tools .cb-btn { padding:6px 8px; text-align:start; border:0; justify-content:flex-start; }\n.cb-canvas-tools .cb-btn[aria-pressed=true] { background:var(--cb-tonal); color:var(--cb-on-tonal); }\n.cb-mode-choice, .cb-canvas-zoom { display:flex; align-items:center; justify-content:space-between; gap:4px; }\n.cb-mode-choice { padding:5px 8px; font-size:13px; }\n.cb-mode-choice select {\n  color:var(--cb-ink); background:var(--dsw-alias-bg-layer-1); font:inherit; padding:4px;\n  border:1px solid var(--dsw-alias-border-l2); border-radius:5px;\n}\n.cb-canvas-zoom:not(:first-child) { padding-top:4px; border-top:1px solid var(--dsw-alias-border-l1); }\n.cb-canvas-zoom span { font-size:12px; font-variant-numeric:tabular-nums; }\n\n.cb-frame { position:absolute; box-sizing:border-box; min-width:0; color:var(--cb-ink); }\n.cb-frame-card, .cb-branch-frame {\n  border-radius:var(--cb-radius); background:var(--dsw-alias-bg-layer-1);\n  box-shadow:0 0 0 1px var(--dsw-alias-border-l2), 0 2px 6px var(--dsw-alias-border-l1);\n}\n.cb-frame-note .cb-note {\n  height:100%; min-height:0; border:0; background:transparent; padding:12px;\n}\n.cb-frame-note .cb-note-foot { min-height:25px; padding-top:4px; flex-wrap:nowrap; gap:4px; }\n.cb-frame-note .cb-kind { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; margin-inline-end:auto; }\n.cb-frame-note .cb-note-foot:has(.cb-frame-fold, .cb-frame-proxy) :is(time, .cb-thread-count) { display:none; }\n.cb-frame-note .cb-note-title { flex:1; }\n.cb-frame-note .cb-note-head { gap:2px; }\n.cb-frame-head {\n  box-sizing:border-box; height:44px; display:flex; align-items:center; gap:2px;\n  padding:0 12px 0 4px; min-width:0; border-top:1px solid var(--dsw-alias-border-l1);\n}\n.cb-frame button:is(.cb-frame-open, .cb-frame-fold, .cb-frame-proxy, .cb-frame-title) {\n  display:inline-flex; gap:3px; align-items:center; justify-content:center;\n  min-height:28px; padding:3px 5px; border:0; border-radius:5px;\n  cursor:pointer; background:transparent; color:var(--dsw-alias-label-secondary); font:inherit;\n}\n.cb-frame button:is(.cb-frame-open, .cb-frame-fold, .cb-frame-proxy, .cb-frame-title):is(:hover, :focus-visible) {\n  color:var(--cb-ink); background:var(--dsw-alias-interactive-bg-hover);\n}\n.cb-frame button.cb-frame-title {\n  display:block; flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;\n  text-align:start; color:var(--cb-ink); font-weight:500;\n}\n.cb-frame .cb-frame-fold, .cb-frame .cb-frame-proxy { flex:none; font-size:12px; white-space:nowrap; }\n.cb-frame .cb-frame-proxy { color:var(--cb-action); }\n.cb-frame-head .cb-frame-fold { width:26px; }\n.cb-frame[data-selected] > .cb-frame-head { border-radius:5px; background:var(--cb-tonal); }\n.cb-frame-card[data-selected] { outline:2px solid var(--cb-accent); }\n.cb-frame-wires { position:absolute; top:0; left:0; width:1px; height:1px; overflow:visible; z-index:5; pointer-events:none; }\n.cb-frame-wires.cb-frame-hits { z-index:0; }\n.cb-branch-frame > .cb-frame { z-index:1; }\n.cb-frame-wires [data-canvas-wire] { fill:none; stroke:var(--cb-accent); stroke-width:1.8; }\n.cb-frame-wires [data-emphasis] { stroke-width:2.8; }\n.cb-frame-wires [data-proxy] { stroke-dasharray:5 4; }\n.cb-frame-wire-hit { fill:none; stroke:transparent; stroke-width:12; pointer-events:stroke; cursor:pointer; }\n.cb-canvas-branch {\n  position:absolute; inset:0; padding:12px; box-sizing:border-box; overflow:auto;\n  background:var(--dsw-alias-bg-base); color:var(--cb-ink);\n}\n.cb-canvas-trail {\n  display:flex; gap:5px 8px; align-items:center; flex-wrap:wrap; margin-bottom:12px;\n  color:var(--dsw-alias-label-secondary); overflow-wrap:anywhere;\n}\n.cb-canvas-trail .cb-link { margin:0; }\n.cb-branch-frame { position:relative; max-width:640px; margin-inline:auto; }\n.cb-canvas-proxies {\n  position:absolute; top:8px; inset-inline-end:8px; z-index:4; box-sizing:border-box;\n  width:min(360px,calc(100% - 16px)); max-height:calc(100% - 64px); overflow:auto;\n  padding:10px; border:1px solid var(--dsw-alias-border-l2); border-radius:10px;\n  color:var(--cb-ink); background:var(--dsw-alias-bg-layer-1);\n}\n.cb-canvas-proxies header, .cb-canvas-pair { display:flex; align-items:center; gap:6px; }\n.cb-canvas-proxies header { justify-content:space-between; }\n.cb-canvas-pair { margin-top:5px; border-top:1px solid var(--dsw-alias-border-l1); padding-top:5px; flex-wrap:wrap; }\n.cb-canvas-pair button {\n  min-width:0; padding:3px; background:transparent; cursor:pointer; text-align:start;\n  color:var(--cb-action); border:none; font:inherit; overflow-wrap:anywhere;\n}\n.cb-frame-port {\n  position:absolute; inset-inline-end:-11px; width:22px; height:44px; padding:0; border:0;\n  background:transparent; color:var(--cb-accent); cursor:crosshair; touch-action:none; z-index:1;\n}\n.cb-frame-port::after {\n  content:""; display:block; margin:auto; width:10px; height:10px; box-sizing:border-box;\n  background:var(--dsw-alias-bg-layer-1); border:2px solid currentColor; border-radius:50%;\n}\n.cb-frame-port:hover::after, .cb-frame-port[aria-pressed=true]::after { background:currentColor; }\n.cb-frame-port[data-link-target]::after {\n  background:currentColor; outline:2px solid currentColor; outline-offset:3px;\n}\n.cb-frame-port[aria-disabled=true] { color:var(--dsw-alias-label-secondary); cursor:default; }\n.cb-canvas-preview { position:absolute; inset:0; width:100%; height:100%; z-index:4; pointer-events:none; }\n.cb-canvas-preview path { fill:none; stroke:var(--cb-accent); stroke-width:2; stroke-dasharray:5 3; }\n.cb-canvas-proxies { z-index:6; }\n.cb-relation-status { position:static; flex:none; max-width:100%; border:0; padding:2px 4px; font-size:12px; }\n.cb-relation-status span { white-space:nowrap; min-width:0; overflow:hidden; text-overflow:ellipsis; }\n.cb-relation-status button { flex:none; }\n.cb-canvas-branch { padding:12px 34px 12px 12px; }\n.cb-canvas-pair [data-canvas-remove] { margin-inline-start:auto; }\n@media (pointer:coarse) {\n  .cb-frame button:is(.cb-frame-open, .cb-frame-fold, .cb-frame-proxy, .cb-frame-title),\n  .cb-canvas-trail button, .cb-canvas-proxies button, .cb-canvas-tools select { min-height:44px; min-width:44px; }\n  .cb-frame-port { inset-inline-end:-22px; width:44px; }\n  .cb-frame-head { padding-inline-end:22px; }\n}\n';
+  var free_canvas_default = '.cb-scroll-canvas { display:flex; flex-direction:column; padding:0 var(--cb-gutter) 8px; }\n.cb-canvas-shell { flex:1 0 215px; min-width:0; display:flex; flex-direction:column; }\n.cb-free-canvas {\n  flex:1 0 170px; min-width:0; position:relative; isolation:isolate; overflow:clip;\n  border:1px solid var(--dsw-alias-border-l1); border-radius:var(--cb-radius);\n  background:var(--dsw-alias-bg-base);\n}\n.cb-canvas-ground {\n  position:absolute; inset:0; cursor:grab; touch-action:none;\n  background-image:radial-gradient(circle,var(--dsw-alias-border-l2) 1px,transparent 1.1px);\n  background-size:18px 18px;\n}\n.cb-canvas-ground:active { cursor:grabbing; }\n.cb-canvas-world { position:absolute; inset:0; transform-origin:0 0; pointer-events:none; }\n.cb-canvas-slot { position:absolute; pointer-events:auto; z-index:1; }\n.cb-canvas-slot:has(.cb-frame-fold[aria-expanded=true]) { z-index:2; }\n.cb-canvas-slot:has([data-selected]), .cb-canvas-slot:focus-within { z-index:3; }\n.cb-canvas-slot[data-held] { z-index:4; pointer-events:none; }\n.cb-canvas-slot .cb-note { height:100%; overflow:hidden; }\n.cb-canvas-slot .cb-note-open { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; overflow:hidden; }\n.cb-canvas-slot .cb-note-body, .cb-canvas-slot .cb-blocks { min-height:0; overflow:hidden; }\n.cb-canvas-slot .cb-note-foot { margin-top:auto; flex-shrink:0; }\n.cb-canvas-prompt {\n  position:absolute; inset-block-start:8px; inset-inline-start:8px; max-width:calc(100% - 24px);\n  padding:4px; display:flex; align-items:center; gap:4px;\n  color:var(--cb-ink); background:var(--dsw-alias-bg-layer-1);\n  border:1px solid var(--dsw-alias-border-l1); border-radius:8px;\n}\n.cb-free-canvas[data-placing] .cb-canvas-ground { cursor:crosshair; }\n.cb-canvas-tools-toggle { gap:5px; align-self:center; }\n.cb-canvas-tools {\n  box-sizing:border-box; position:fixed; inset:auto; margin:4px 0;\n  position-area:bottom span-right; position-try-fallbacks:flip-inline, flip-block;\n  width:min(240px, 96cqw); max-height:min(360px, 68dvh); overflow:auto;\n  padding:8px; border:1px solid var(--dsw-alias-border-l2); border-radius:var(--cb-radius);\n  background:var(--dsw-alias-bg-layer-1); color:var(--cb-ink);\n  box-shadow:0 6px 24px var(--dsw-alias-border-l2); font:inherit;\n}\n.cb-canvas-tools:popover-open { display:grid; gap:4px; }\n.cb-canvas-tools .cb-btn { padding:6px 8px; text-align:start; border:0; justify-content:flex-start; }\n.cb-canvas-tools .cb-btn[aria-pressed=true] { background:var(--cb-tonal); color:var(--cb-on-tonal); }\n.cb-canvas-finder {\n  box-sizing:border-box; width:min(30rem, calc(100% - 24px)); max-height:min(70dvh, 36rem);\n  overflow:auto; padding:14px; border:1px solid var(--dsw-alias-border-l2); border-radius:var(--cb-radius);\n  color:var(--cb-ink); background:var(--dsw-alias-bg-layer-1); font:inherit;\n}\n.cb-canvas-finder header { display:flex; align-items:center; justify-content:space-between; gap:8px; }\n.cb-canvas-finder label { display:grid; gap:4px; margin:8px 0; }\n.cb-canvas-finder input {\n  box-sizing:border-box; width:100%; min-height:36px; padding:5px 8px; border:1px solid var(--dsw-alias-border-l2);\n  border-radius:5px; color:var(--cb-ink); background:var(--dsw-alias-bg-base); font:inherit;\n}\n.cb-canvas-find-results { display:grid; }\n.cb-canvas-find-results button {\n  min-width:0; min-height:36px; padding:5px 7px; border:0; border-top:1px solid var(--dsw-alias-border-l1);\n  background:transparent; color:var(--cb-ink); cursor:pointer; font:inherit; text-align:start; overflow-wrap:anywhere;\n}\n.cb-canvas-find-results button:is(:hover, :focus-visible) { background:var(--cb-tonal); color:var(--cb-on-tonal); }\n@media (pointer:coarse) {\n  .cb-canvas-finder :is(input, button) { min-height:44px; }\n}\n.cb-mode-choice, .cb-canvas-zoom { display:flex; align-items:center; justify-content:space-between; gap:4px; }\n.cb-mode-choice { padding:5px 8px; font-size:13px; }\n.cb-mode-choice select {\n  color:var(--cb-ink); background:var(--dsw-alias-bg-layer-1); font:inherit; padding:4px;\n  border:1px solid var(--dsw-alias-border-l2); border-radius:5px;\n}\n.cb-canvas-zoom:not(:first-child) { padding-top:4px; border-top:1px solid var(--dsw-alias-border-l1); }\n.cb-canvas-zoom span { font-size:12px; font-variant-numeric:tabular-nums; }\n\n.cb-frame { position:absolute; box-sizing:border-box; min-width:0; color:var(--cb-ink); }\n.cb-frame-card, .cb-branch-frame {\n  border-radius:var(--cb-radius); background:var(--dsw-alias-bg-layer-1);\n  box-shadow:0 0 0 1px var(--dsw-alias-border-l2), 0 2px 6px var(--dsw-alias-border-l1);\n}\n.cb-frame-note .cb-note {\n  height:100%; min-height:0; border:0; background:transparent; padding:12px;\n}\n.cb-frame-note .cb-note-foot { min-height:25px; padding-top:4px; flex-wrap:nowrap; gap:4px; }\n.cb-frame-note .cb-kind { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; margin-inline-end:auto; }\n.cb-frame-note .cb-note-foot:has(.cb-frame-fold, .cb-frame-proxy) :is(time, .cb-thread-count) { display:none; }\n.cb-frame-note .cb-note-title { flex:1; }\n.cb-frame-note .cb-note-head { gap:2px; }\n.cb-frame-head {\n  box-sizing:border-box; height:44px; display:flex; align-items:center; gap:2px;\n  padding:0 12px 0 4px; min-width:0; border-top:1px solid var(--dsw-alias-border-l1);\n}\n.cb-frame button:is(.cb-frame-open, .cb-frame-fold, .cb-frame-proxy, .cb-frame-title) {\n  display:inline-flex; gap:3px; align-items:center; justify-content:center;\n  min-height:28px; padding:3px 5px; border:0; border-radius:5px;\n  cursor:pointer; background:transparent; color:var(--dsw-alias-label-secondary); font:inherit;\n}\n.cb-frame button:is(.cb-frame-open, .cb-frame-fold, .cb-frame-proxy, .cb-frame-title):is(:hover, :focus-visible) {\n  color:var(--cb-ink); background:var(--dsw-alias-interactive-bg-hover);\n}\n.cb-frame button.cb-frame-title {\n  display:block; flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;\n  text-align:start; color:var(--cb-ink); font-weight:500;\n}\n.cb-frame .cb-frame-fold, .cb-frame .cb-frame-proxy { flex:none; font-size:12px; white-space:nowrap; }\n.cb-frame .cb-frame-proxy { color:var(--cb-action); }\n.cb-frame-head .cb-frame-fold { width:26px; }\n.cb-frame[data-selected] > .cb-frame-head { border-radius:5px; background:var(--cb-tonal); }\n.cb-frame-card[data-selected] { outline:2px solid var(--cb-accent); }\n.cb-frame-wires { position:absolute; top:0; left:0; width:1px; height:1px; overflow:visible; z-index:5; pointer-events:none; }\n.cb-frame-wires.cb-frame-hits { z-index:0; }\n.cb-branch-frame > .cb-frame { z-index:1; }\n.cb-frame-wires [data-canvas-wire] { fill:none; stroke:var(--cb-accent); stroke-width:1.8; }\n.cb-frame-wires [data-emphasis] { stroke-width:2.8; }\n.cb-frame-wires [data-proxy] { stroke-dasharray:5 4; }\n.cb-frame-wire-hit { fill:none; stroke:transparent; stroke-width:12; pointer-events:stroke; cursor:pointer; }\n.cb-canvas-branch {\n  position:absolute; inset:0; padding:12px; box-sizing:border-box; overflow:auto;\n  background:var(--dsw-alias-bg-base); color:var(--cb-ink);\n}\n.cb-canvas-trail {\n  display:flex; gap:5px 8px; align-items:center; flex-wrap:wrap; margin-bottom:12px;\n  color:var(--dsw-alias-label-secondary); overflow-wrap:anywhere;\n}\n.cb-canvas-trail .cb-link { margin:0; }\n.cb-branch-frame { position:relative; max-width:640px; margin-inline:auto; }\n.cb-canvas-proxies {\n  position:absolute; top:8px; inset-inline-end:8px; z-index:4; box-sizing:border-box;\n  width:min(360px,calc(100% - 16px)); max-height:calc(100% - 64px); overflow:auto;\n  padding:10px; border:1px solid var(--dsw-alias-border-l2); border-radius:10px;\n  color:var(--cb-ink); background:var(--dsw-alias-bg-layer-1);\n}\n.cb-canvas-proxies header, .cb-canvas-pair { display:flex; align-items:center; gap:6px; }\n.cb-canvas-proxies header { justify-content:space-between; }\n.cb-canvas-pair { margin-top:5px; border-top:1px solid var(--dsw-alias-border-l1); padding-top:5px; flex-wrap:wrap; }\n.cb-canvas-pair button {\n  min-width:0; padding:3px; background:transparent; cursor:pointer; text-align:start;\n  color:var(--cb-action); border:none; font:inherit; overflow-wrap:anywhere;\n}\n.cb-frame-port {\n  position:absolute; inset-inline-end:-11px; width:22px; height:44px; padding:0; border:0;\n  background:transparent; color:var(--cb-accent); cursor:crosshair; touch-action:none; z-index:1;\n}\n.cb-frame-port::after {\n  content:""; display:block; margin:auto; width:10px; height:10px; box-sizing:border-box;\n  background:var(--dsw-alias-bg-layer-1); border:2px solid currentColor; border-radius:50%;\n}\n.cb-frame-port:hover::after, .cb-frame-port[aria-pressed=true]::after { background:currentColor; }\n.cb-frame-port[data-link-target]::after {\n  background:currentColor; outline:2px solid currentColor; outline-offset:3px;\n}\n.cb-frame-port[aria-disabled=true] { color:var(--dsw-alias-label-secondary); cursor:default; }\n.cb-canvas-preview { position:absolute; inset:0; width:100%; height:100%; z-index:4; pointer-events:none; }\n.cb-canvas-preview path { fill:none; stroke:var(--cb-accent); stroke-width:2; stroke-dasharray:5 3; }\n.cb-canvas-proxies { z-index:6; }\n.cb-port-choices {\n  max-width:min(400px,90vw); max-height:75vh; overflow:auto; padding:12px;\n  color:var(--cb-ink); background:var(--dsw-alias-bg-layer-1); border:1px solid var(--dsw-alias-border-l2); border-radius:8px;\n}\n.cb-port-choices[open] { display:grid; gap:6px; }\n.cb-port-choices .cb-btn { min-height:44px; text-align:start; overflow-wrap:anywhere; }\n.cb-relation-status { position:static; flex:none; max-width:100%; border:0; padding:2px 4px; font-size:12px; }\n.cb-relation-status span { white-space:nowrap; min-width:0; overflow:hidden; text-overflow:ellipsis; }\n.cb-relation-status button { flex:none; }\n.cb-canvas-branch { padding:12px 34px 12px 12px; }\n.cb-canvas-pair [data-canvas-remove] { margin-inline-start:auto; }\n@media (pointer:coarse) {\n  .cb-frame button:is(.cb-frame-open, .cb-frame-fold, .cb-frame-proxy, .cb-frame-title),\n  .cb-canvas-trail button, .cb-canvas-proxies button, .cb-canvas-tools select { min-height:44px; min-width:44px; }\n  .cb-frame-port { inset-inline-end:-22px; width:44px; }\n  .cb-frame-head { padding-inline-end:22px; }\n}\n';
 
   // src/client/idea-tree.css
   var idea_tree_default = ".cb-outline {\n  container: cardbench-outline / inline-size;\n  min-width: 0;\n}\n.cb-idea-tree {\n  display: grid;\n  grid-template-columns: minmax(188px, .85fr) minmax(0, 1.65fr);\n  align-items: start;\n  gap: clamp(12px, 1.6cqi, 24px);\n  min-width: 0;\n}\n.cb-tree-map, .cb-tree-detail {\n  min-width: 0;\n  box-sizing: border-box;\n  border: 1px solid var(--dsw-alias-border-l1);\n  border-radius: 16px;\n  background: var(--dsw-alias-bg-layer-1);\n}\n.cb-tree-map { overflow: hidden; background: var(--dsw-alias-bg-base); }\n.cb-tree-heading {\n  margin: 0;\n  padding: 16px 18px 6px;\n  font-size: 14px;\n  font-weight: 600;\n}\n.cb-tree-rows { padding: 6px; max-height: 65vh; overflow: auto; }\n.cb-tree-row {\n  position: relative;\n  display: flex;\n  align-items: center;\n  min-height: 40px;\n  padding-inline-start: calc(4px + var(--cb-tree-indent) * clamp(6px, .85cqi, 13px));\n  border-radius: 12px;\n}\n.cb-tree-row:hover { background: var(--dsw-alias-bg-layer-2); }\n.cb-tree-row[data-selected] {\n  background: var(--cb-tonal);\n  color: var(--cb-on-tonal);\n}\n.cb-tree-row button, .cb-tree-path button {\n  color: inherit; font: inherit; background: transparent; border: 0; cursor: pointer;\n}\n.cb-tree-row button:focus-visible, .cb-tree-path button:focus-visible,\n.cb-tree-form :is(textarea, input):focus-visible {\n  outline: 2px solid var(--dsw-alias-border-selected); outline-offset: -1px;\n}\n.cb-tree-toggle, .cb-tree-leaf {\n  display: grid;\n  place-items: center;\n  width: 28px;\n  flex: 0 0 28px;\n  height: 32px;\n  box-sizing: border-box;\n}\n.cb-tree-toggle { padding: 0; border-radius: 50%; }\n.cb-tree-toggle:hover { background: var(--dsw-alias-bg-layer-2); }\n.cb-tree-chevron {\n  width: 7px; height: 7px;\n  border: solid currentColor;\n  border-width: 0 1.5px 1.5px 0;\n  transform: rotate(-45deg);\n}\n.cb-tree-chevron[data-expanded] { transform: rotate(45deg) translate(-1px, -1px); }\n.cb-tree-leaf::before {\n  content: '';\n  width: 6px; height: 9px;\n  border-inline-start: 1px solid var(--dsw-alias-border-l2);\n  border-bottom: 1px solid var(--dsw-alias-border-l2);\n  transform: translateY(-2px);\n}\n.cb-tree-select {\n  flex: 1; min-width: 0;\n  display: flex; align-items: center; gap: 7px;\n  text-align: start; padding: 7px 10px 7px 2px; min-height: 36px;\n  border-radius: 8px;\n}\n.cb-tree-row-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n.cb-tree-row[data-selected] .cb-tree-row-title { font-weight: 600; }\n.cb-tree-tag {\n  flex: none; padding: 1px 7px; color: var(--dsw-alias-label-secondary); font-size: 12px;\n  border-radius: 999px; border: 1px solid var(--dsw-alias-border-l1);\n}\n.cb-tree-session-icon {\n  position: relative; flex: none; width: 10px; height: 7px; border-radius: 3px;\n  border: 1px solid var(--dsw-alias-label-secondary); margin-inline-start: auto;\n}\n.cb-tree-session-icon::after {\n  content: ''; position: absolute; left: 2px; bottom: -3px; height: 3px;\n  border-inline-start: 1px solid var(--dsw-alias-label-secondary); transform: skew(-25deg);\n}\n.cb-tree-detail { padding: clamp(16px, 2.2cqi, 32px); }\n.cb-tree-path { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 16px; }\n.cb-tree-path, .cb-tree-meta { color: var(--dsw-alias-label-secondary); font-size: 12px; }\n.cb-tree-path button { padding: 4px; border-radius: 6px; text-align: start; }\n.cb-tree-path button:hover { background: var(--dsw-alias-bg-layer-2); }\n.cb-tree-path > * { max-width: 100%; overflow-wrap: anywhere; }\n.cb-tree-meta { display: flex; gap: 8px; align-items: center; }\n.cb-tree-node-title { margin: 4px 0 16px; line-height: 1.3; font-size: clamp(20px, 2.2cqi, 26px); font-weight: 550; overflow-wrap: anywhere; }\n.cb-tree-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }\n.cb-tree-actions .cb-link { margin: 0; }\n.cb-tree-form {\n  display: grid; gap: 12px; margin-top: 16px; padding: 14px;\n  border-radius: 12px; background: var(--dsw-alias-bg-base);\n}\n.cb-tree-form label { display: grid; min-width: 0; gap: 4px; color: var(--dsw-alias-label-secondary); font-size: 12px; }\n.cb-tree-context { margin: 0; color: var(--dsw-alias-label-secondary); font-size: 12px; overflow-wrap: anywhere; }\n.cb-tree-form :is(input, textarea) {\n  box-sizing: border-box; min-width: 0; width: 100%; padding: 10px 12px;\n  border: 1px solid var(--dsw-alias-border-l2); border-radius: 10px;\n  background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); font: inherit; font-size: 14px;\n}\n.cb-tree-form textarea { resize: vertical; min-height: 68px; }\n.cb-tree-detail .cb-drawer-error { margin: 10px 0 0; overflow-wrap: anywhere; }\n.cb-turn-history { margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--dsw-alias-border-l1); }\n.cb-turn-history header { display: flex; align-items: baseline; flex-wrap: wrap; gap: 10px; }\n.cb-turn-history h3 { margin: 0; font-size: 14px; font-weight: 600; }\n.cb-turn-history .cb-link { margin: 0; }\n.cb-turn-content { margin-top: 9px; }\n.cb-turn-meta { display: flex; flex-wrap: wrap; gap: 4px 9px; color: var(--dsw-alias-label-secondary); font-size: 12px; }\n.cb-turn-meta strong { color: var(--dsw-alias-label-primary); }\n.cb-turn-records h4 { margin: 12px 0 4px; font-size: 12px; color: var(--dsw-alias-label-secondary); }\n.cb-turn-text {\n  white-space: pre-wrap;\n  overflow-wrap: anywhere;\n  margin: 3px 0 7px;\n  padding-inline-start: 8px;\n  border-inline-start: 2px solid var(--dsw-alias-border-l2);\n}\n.cb-turn-empty { margin: 4px 0; font-size: 12px; color: var(--dsw-alias-label-secondary); }\n.cb-turn-error { margin: 5px 0; color: var(--dsw-alias-state-error-primary); overflow-wrap: anywhere; }\n.cb-turn-content > .cb-btn { margin-top: 5px; }\n@container cardbench-outline (max-width: 650px) {\n  .cb-idea-tree { grid-template-columns: minmax(0, 1fr); align-content: start; gap: 8px; }\n  .cb-tree-rows { max-height: 34vh; }\n  .cb-tree-detail { padding: 16px; }\n  .cb-tree-path { margin-bottom: 9px; }\n}\n@media (pointer: coarse) {\n  .cb-tree-toggle, .cb-tree-leaf { width: 44px; flex-basis: 44px; height: 44px; }\n  .cb-tree-select, .cb-tree-path button { min-height: 44px; }\n}\n";

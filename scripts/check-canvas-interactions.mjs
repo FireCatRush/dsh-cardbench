@@ -97,6 +97,7 @@ export async function checkCanvasInteractions(page, board, edge, writes) {
   await page.mouse.up()
   assert.equal(await port('c0/c0').getAttribute('aria-pressed'),'false')
   assert.deepEqual(writes, [], 'Dropping on a card body must not create a connection to its root')
+  await page.getByRole('status').filter({hasText:'未连接。请松手到节点右侧圆点'}).waitFor()
   await button(layouts,'网格').click()
   await tile.locator('[data-child-outline]').click()
   await page.locator('[data-node-id="field"]').click()
@@ -209,7 +210,12 @@ export async function checkCanvasInteractions(page, board, edge, writes) {
   // A peer removes the edge after this window's last snapshot. Only the Host
   // can confirm whether a repeat gesture is a duplicate or has a stale base.
   const snapshot = board.snapshot()
-  const freeze = route => route.fulfill({json:snapshot})
+  let submitted = false
+  function unfreeze(request) {
+    if (request.url().endsWith(ROUTES.dispatch) && request.postDataJSON()?.verb === 'addEdge') submitted = true
+  }
+  page.on('request', unfreeze)
+  const freeze = route => submitted ? route.continue() : route.fulfill({json:snapshot})
   await page.route('**/api/cardbench/cards', freeze)
   try {
     const { edge: tombstone } = await board.removeEdge({ ...forward, ifRev:forward.rev })
@@ -225,7 +231,10 @@ export async function checkCanvasInteractions(page, board, edge, writes) {
     const retried = await writeFrom(page,'addEdge',() => port('c0/field').click())
     assert(retried.changed && retried.edge.rev > tombstone.rev)
     forward = retried.edge
-  } finally { await page.unroute('**/api/cardbench/cards', freeze) }
+  } finally {
+    page.off('request', unfreeze)
+    await page.unroute('**/api/cardbench/cards', freeze)
+  }
   await drawn(within)
   await port('c0/review').click()
   const duplicate = await writeFrom(page,'addEdge',() => port('c0/field').click())
@@ -303,6 +312,45 @@ export async function checkCanvasInteractions(page, board, edge, writes) {
     assert.equal(await button(layouts,'画布').getAttribute('aria-pressed'), 'true')
     assert.deepEqual(await layouts.getByRole('button').allTextContents(), names)
   }
+  // A real zoomed canvas where the native button is only 9px wide.
+  const sibling = board.snapshot().threads.find(row => row.id === 'review')
+  await board.renameThread(sibling.id,sibling.rev,'现场观测')
+  await page.evaluate(() => sessionStorage.setItem('dsh-cardbench.canvas.camera.v1.active',
+    JSON.stringify({x:70, y:24, scale:0.4096})))
+  await page.reload()
+  await setExpanded(act('fold','c0/c0'), true)
+  const fromPort = port('c1/c1')
+  const beforeHits = writes.length
+  async function ambiguousDrop() {
+    const start = center(await fromPort.boundingBox())
+    await page.mouse.move(start.x,start.y)
+    await page.mouse.down()
+    const a = center(await port('c0/field').boundingBox()), b = center(await port('c0/review').boundingBox())
+    await page.mouse.move((a.x+b.x)/2, (a.y+b.y)/2, {steps:6})
+    await page.mouse.up()
+    const dialog = page.getByRole('dialog', {name:'选择要连接的节点'})
+    await dialog.waitFor()
+    assert.deepEqual(await dialog.locator('[data-port-choice]').evaluateAll(els => els.map(el => el.dataset.portChoice).sort()),
+      ['c0/field','c0/review'])
+    assert.equal(await dialog.locator('[data-port-choice="c0/field"]').innerText(), '样本记录 › [#ield] 现场观测')
+    assert.equal(await dialog.locator('[data-port-choice="c0/review"]').innerText(), '样本记录 › [#view] 现场观测')
+    return dialog
+  }
+  await ambiguousDrop()
+  await page.keyboard.press('Escape')
+  const dialog = await ambiguousDrop()
+  assert.equal(writes.length, beforeHits)
+  const chosen = await writeFrom(page,'addEdge',() => dialog.locator('[data-port-choice="c0/review"]').click())
+  assert.deepEqual(new Set([chosen.edge.a.nodeId, chosen.edge.b.nodeId]), new Set(['c1','review']))
+  await fromPort.click()
+  const targetBox = await port('c2/c2').boundingBox(), target = center(targetBox)
+  assert(targetBox.width < 16)
+  await page.mouse.move(target.x+8,target.y)
+  await port('c2/c2').and(page.locator('[data-link-target]')).waitFor()
+  const offset = await writeFrom(page,'addEdge',() => page.mouse.click(target.x+8,target.y))
+  assert.deepEqual(new Set([offset.edge.a.nodeId, offset.edge.b.nodeId]), new Set(['c1','c2']))
+  assert.equal(writes.length, beforeHits + 2)
+  await board.renameThread(sibling.id,board.snapshot().threads.find(row => row.id === sibling.id).rev,sibling.title)
 }
 
 export async function checkCanvasTouch(page, writes) {
@@ -326,5 +374,9 @@ export async function checkCanvasTouch(page, writes) {
   const receipt = await writeFrom(page,'addEdge',() => second.tap())
   assert.deepEqual([receipt.edge.a.nodeId, receipt.edge.b.nodeId, receipt.edge.directed], ['c0','field',true])
   assert.deepEqual(writes.slice(before).map(item => item.verb), ['addEdge'])
+  await second.tap()
+  const root = await first.boundingBox(), middle = center(root)
+  const returned = await writeFrom(page,'addEdge',() => page.touchscreen.tap(middle.x - 20, middle.y))
+  assert.deepEqual([returned.edge.a.nodeId, returned.edge.b.nodeId], ['field','c0'])
   assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
 }

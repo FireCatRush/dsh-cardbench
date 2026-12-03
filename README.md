@@ -2,17 +2,15 @@
 
 Cardbench 是 DeepSeek Harness（DSH）的白板插件。把一个问题贴成便签，按分组收集资料，再把任务拆成可以单独讨论的节点。大纲保留任务的父子层级，画布可以连接不同分支、不同卡片上的节点。
 
-## 试用 0.0.4 候选版
-
-已拿到候选包时，在 DSH 的「插件 → 添加插件 → 安装第三方插件」选择本地 `.tgz` 的绝对路径，安装后刷新插件列表。建议使用独立的测试 profile。0.0.3 的卡片、节点、会话绑定、跨卡关联和已保存的画布坐标沿用 v5 数据格式。
+## 使用 0.0.4 的白板
 
 在白板顶部选择「网格」「并排」或「画布」。网格和并排列表把子节点数量放在卡片底部。点数量进入大纲，再选要讨论的节点。
 
 **摆卡与接线共用一张画布。** 打开时先看便签标题和正文，点卡底的「节点」展开一层大纲。拖动卡片手柄移动整张卡，松手后，打开同一白板的其他可见窗口会跟随更新。已摆放的卡保留坐标，未摆放的卡给展开的分支留出空间。
 
-从卡片或节点右侧的圆点拖到另一个圆点，或依次点两个圆点即可接线。选好起点后，虚线跟随鼠标，按 `Esc` 可取消。键盘可用 `Tab` 和 `Enter` 选两端。默认显示可见卡片间及卡内的关联。点「画布工具」可切换有向或无向、只看所选节点的关联、打开关联列表或调整缩放。双向关联可单独解除一个方向并撤销。
+从卡片或节点右侧的圆点拖到另一个圆点，或依次点两个圆点即可接线。选好起点后，虚线跟随鼠标，按 `Esc` 可取消。键盘可用 `Tab` 和 `Enter` 选两端。默认显示可见卡片间及卡内的关联。点「画布工具」可切换有向或无向、只看所选节点的关联、打开关联列表或调整缩放。缩小后若指针同时指向多个圆点，松手会列出节点的完整路径，选定后才会创建关联。双向关联可单独解除一个方向并撤销。
 
-收起分支后，点隐藏关联的数量可定位到真实节点。另一端在当前分组或搜索范围之外时，可从关联列表临时显示目标卡，再返回筛选结果。在画布点标题选中节点，再点旁边的打开按钮进入大纲。「返回画布」回到刚才的视野。本分支的 `docs/acceptance-0.0.4.md` 收录本次实图与验收记录。
+要找未连线或在屏幕外的节点，打开「画布工具 → 查找卡片或节点」，输入名称后按 `Enter` 定位。收起分支后，点隐藏关联的数量可定位到真实节点。另一端在当前分组或搜索范围之外时，可从关联列表临时显示目标卡，再返回筛选结果。在画布点标题选中节点，再点旁边的打开按钮进入大纲。「返回画布」回到刚才的视野。
 
 ### 在白板里升级或切换版本
 
@@ -22,25 +20,25 @@ Cardbench 是 DeepSeek Harness（DSH）的白板插件。把一个问题贴成�
 
 版本目录来自项目的 GitHub Releases。DSH 主机先从配置的软件包镜像查找所选版本，再尝试正式发布附件。两种来源都按发布附件的 SHA-256 校验。目前 npm 和 npmmirror 尚未收录 Cardbench，首次获取版本列表和安装包需要主机能访问 GitHub。[正式发布记录](https://github.com/FireCatRush/dsh-cardbench/releases)
 
-0.0.2、0.0.3 和本候选版共用 v5 白板格式。0.0.1 需要 v1 数据，要查看旧白板请使用与该版本匹配的备份。切回 0.0.1 至 0.0.3 后，可从 DSH「插件」页安装新版。
+0.0.2 至 0.0.4共用 v5 白板格式。0.0.1 需要 v1 数据，要查看旧白板请使用与该版本匹配的备份。切回 0.0.1 至 0.0.3 后，可从 DSH「插件」页安装新版。
 
 若当前 profile 链接到开发目录，选择版本后点「准备正式包」。先复制面板给出的已校验安装包路径，再从 DSH「插件」页卸载当前链接、添加插件，并粘贴该路径。安装只切换此 profile 的插件来源，源码目录仍可继续开发。
 
-## 安装已发布的 0.0.3
+## 安装 0.0.4
 
-![0.0.3 的并排布局，右侧选中「样本记录」，左侧展示卡片描述、编辑铅笔和更多菜单](https://raw.githubusercontent.com/FireCatRush/dsh-cardbench/v0.0.3/docs/assets/card-overview.png)
+![白板的并排布局，右侧选中「样本记录」，左侧展示卡片描述、编辑铅笔和更多菜单](https://raw.githubusercontent.com/FireCatRush/dsh-cardbench/v0.0.4/docs/assets/card-overview.png)
 
 支持的 DSH 版本范围为 `>=0.2.2-rc.5 <0.3.0-0`。桌面版和 Web 版均从 DSH 的插件页安装。
 
-1. 下载安装包，将 `.tgz` 文件保存在**运行 DSH 的机器**上。[下载 Cardbench 0.0.3](https://github.com/FireCatRush/dsh-cardbench/releases/download/v0.0.3/dsh-cardbench-0.0.3.tgz)
-2. 打开「插件 → 添加插件 → 安装第三方插件」，在「包名或地址」填入安装包的绝对路径，例如 `D:\Plugins\dsh-cardbench-0.0.3.tgz`。
+1. 下载安装包，将 `.tgz` 文件保存在**运行 DSH 的机器**上。[下载 Cardbench 0.0.4](https://github.com/FireCatRush/dsh-cardbench/releases/download/v0.0.4/dsh-cardbench-0.0.4.tgz)
+2. 打开「插件 → 添加插件 → 安装第三方插件」，在「包名或地址」填入安装包的绝对路径，例如 `D:\Plugins\dsh-cardbench-0.0.4.tgz`。
 3. 安装并启用 Cardbench，从 DSH 左栏打开「白板」。
 
-**从旧版升级**时，在原 DSH 实例中按相同步骤安装新版，刷新插件列表，确认版本为 0.0.3。从 0.0.2 升级会沿用第 5 版存储格式，已有卡片正文会显示在「卡片概览 → 描述」中，节点和讨论可在「节点大纲」中找到。从 0.0.1 升级时，已有的想法、提醒、参考会沿用为分组。如需保留回退选项，请在升级前备份白板数据、原生会话、项目文件和 DSH 工作区登记信息。路径见本文末尾的「命令行与数据位置」。
+**从旧版升级**时，在原 DSH 实例中按相同步骤安装新版，刷新插件列表，确认版本为 0.0.4。从 0.0.2 或 0.0.3 升级会沿用第 5 版存储格式，已有卡片正文会显示在「卡片概览 → 描述」中，节点和讨论可在「节点大纲」中找到。从 0.0.1 升级时，已有的想法、提醒、参考会沿用为分组。如需保留回退选项，请在升级前备份白板数据、原生会话、项目文件和 DSH 工作区登记信息。路径见本文末尾的「命令行与数据位置」。
 
 ## 贴卡、分组与布局
 
-在白板底部输入便签。首行是标题，按 `Shift+Enter` 换行写正文，按 `Enter` 贴上。正文支持代码块。脚本、Agent 和其他 DSH 插件也可以向卡片写入数据块，并在原位置更新。[数据接入指南](https://github.com/FireCatRush/dsh-cardbench/blob/v0.0.3/docs/integrations.md)
+在白板底部输入便签。首行是标题，按 `Shift+Enter` 换行写正文，按 `Enter` 贴上。正文支持代码块。脚本、Agent 和其他 DSH 插件也可以向卡片写入数据块，并在原位置更新。[数据接入指南](https://github.com/FireCatRush/dsh-cardbench/blob/v0.0.4/docs/integrations.md)
 
 - **分组。** 点输入框旁的分组名称，在向上展开的列表中选一组，或点「＋ 新建分组」。每张卡可选一个分组，也可选「未分组」。已有卡可在详情中改组。白板顶部的分组筛选可以只看一组，选「全部分组」回到全板。
 - **管理分组。** 在分组列表中打开「管理分组」即可改名或删除。删除前会列出组内的在板卡和归档卡数量。确认后，原成员转入「未分组」，归档状态保留。
@@ -58,13 +56,11 @@ Cardbench 是 DeepSeek Harness（DSH）的白板插件。把一个问题贴成�
 
 在同一张卡内切回概览查看描述，再回到大纲，刚才选中的节点和未提交的节点表单会保留。使用「并排」布局时，点右侧另一张卡可接着看它的大纲。换卡前，先保存想保留的节点草稿。
 
-![「样本记录」卡片的大纲已展开，选中「现场观测」下的「气温变化」，可以开始讨论或新增子节点](https://raw.githubusercontent.com/FireCatRush/dsh-cardbench/v0.0.3/docs/assets/card-outline.png)
+![「样本记录」卡片的大纲已展开，选中「现场观测」下的「气温变化」，可以开始讨论或新增子节点](https://raw.githubusercontent.com/FireCatRush/dsh-cardbench/v0.0.4/docs/assets/card-outline.png)
 
-## 在 0.0.3 的关系图上接线
+## 在画布上连接节点
 
-在 0.0.3 选白板顶部的「节点」。从卡片概览点「查看关系图」可定位到根节点。在图中点一个节点的名称，再点「打开节点」，即可回到所属卡片的大纲并选中它。点「新增子节点」可直接在该节点下添加任务。0.0.4 候选版的接线步骤见本文开头的试用说明。
-
-在「新建关联」选择类型，可以拖动圆形端口接线，也可以依次点两个端口，或用 `Tab` 和 `Enter` 依次选中。接线途中按 `Esc` 或点右键可取消。
+在「画布工具」选择有向或无向关联。从大纲点「在画布中定位」可展开当前节点。
 
 | 想表达的关系 | 操作和结果 |
 | --- | --- |
@@ -72,9 +68,9 @@ Cardbench 是 DeepSeek Harness（DSH）的白板插件。把一个问题贴成�
 | 两项互相指向 | 在 A → B 的基础上从 B 连回 A，画布和列表合为一条 A ↔ B。每个方向可单独解除。 |
 | 两项相关 | 选「无向」，从任一端开始都得到同一条 A — B。要在有向、无向之间切换，先解除这对节点的现有关联。 |
 
-![全局关系图中，「秋季观测计划」与「样本记录」双向关联，「回访计划」指向「现场观测」，「整理周报」与「气温变化」之间为无向关联](https://raw.githubusercontent.com/FireCatRush/dsh-cardbench/v0.0.3/docs/assets/node-network.png)
+![统一画布上的卡片、端口与随指针移动的接线预览](https://raw.githubusercontent.com/FireCatRush/dsh-cardbench/v0.0.4/docs/assets/canvas-link-preview-004.png)
 
-拖动卡名可以调整关系图布局，拖动空白处可平移。滚轮在指针处缩放，点缩放百分比可还原视野。折叠分支后，节点旁会显示隐藏关联的数量。「关联列表」保留两端的完整路径，可用来展开并定位节点。
+拖动卡片手柄摆放卡片，拖动空白处平移视野。滚轮在指针处缩放。折叠分支后，节点旁会显示隐藏关联的数量。「关联列表」保留两端的完整路径，可用来展开并定位节点。
 
 右键点连线或端口可以解除关联。若匹配多条，会列出每条关联的路径和方向供选择。也可在「关联列表」点「解除关联」。刚解除的关联可以撤销。归档的节点暂时从关系图隐藏，两端恢复后关联会再次显示。
 
@@ -102,7 +98,7 @@ Cardbench 是 DeepSeek Harness（DSH）的白板插件。把一个问题贴成�
 
 ```powershell
 # 安装或更新
-dsh plugin --profile desktop add "D:\Plugins\dsh-cardbench-0.0.3.tgz"
+dsh plugin --profile desktop add "D:\Plugins\dsh-cardbench-0.0.4.tgz"
 
 # 核对已安装版本
 dsh plugin --profile desktop list --depth 0 --json
@@ -115,7 +111,7 @@ dsh plugin --profile desktop remove dsh-cardbench
 
 </details>
 
-[0.0.3 发布页](https://github.com/FireCatRush/dsh-cardbench/releases/tag/v0.0.3) · [版本变更日志](https://github.com/FireCatRush/dsh-cardbench/blob/v0.0.3/CHANGELOG.md) · [本地开发指南](https://github.com/FireCatRush/dsh-cardbench/blob/v0.0.3/AGENTS.md) · [架构与 UML](https://github.com/FireCatRush/dsh-cardbench/blob/v0.0.3/docs/architecture.md)
+[0.0.4 发布页](https://github.com/FireCatRush/dsh-cardbench/releases/tag/v0.0.4) · [版本变更日志](https://github.com/FireCatRush/dsh-cardbench/blob/v0.0.4/CHANGELOG.md) · [本地开发指南](https://github.com/FireCatRush/dsh-cardbench/blob/v0.0.4/AGENTS.md) · [架构与 UML](https://github.com/FireCatRush/dsh-cardbench/blob/v0.0.4/docs/architecture.md)
 
 ## 许可
 

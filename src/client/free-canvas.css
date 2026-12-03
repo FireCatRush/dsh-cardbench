@@ -39,6 +39,26 @@
 .cb-canvas-tools:popover-open { display:grid; gap:4px; }
 .cb-canvas-tools .cb-btn { padding:6px 8px; text-align:start; border:0; justify-content:flex-start; }
 .cb-canvas-tools .cb-btn[aria-pressed=true] { background:var(--cb-tonal); color:var(--cb-on-tonal); }
+.cb-canvas-finder {
+  box-sizing:border-box; width:min(30rem, calc(100% - 24px)); max-height:min(70dvh, 36rem);
+  overflow:auto; padding:14px; border:1px solid var(--dsw-alias-border-l2); border-radius:var(--cb-radius);
+  color:var(--cb-ink); background:var(--dsw-alias-bg-layer-1); font:inherit;
+}
+.cb-canvas-finder header { display:flex; align-items:center; justify-content:space-between; gap:8px; }
+.cb-canvas-finder label { display:grid; gap:4px; margin:8px 0; }
+.cb-canvas-finder input {
+  box-sizing:border-box; width:100%; min-height:36px; padding:5px 8px; border:1px solid var(--dsw-alias-border-l2);
+  border-radius:5px; color:var(--cb-ink); background:var(--dsw-alias-bg-base); font:inherit;
+}
+.cb-canvas-find-results { display:grid; }
+.cb-canvas-find-results button {
+  min-width:0; min-height:36px; padding:5px 7px; border:0; border-top:1px solid var(--dsw-alias-border-l1);
+  background:transparent; color:var(--cb-ink); cursor:pointer; font:inherit; text-align:start; overflow-wrap:anywhere;
+}
+.cb-canvas-find-results button:is(:hover, :focus-visible) { background:var(--cb-tonal); color:var(--cb-on-tonal); }
+@media (pointer:coarse) {
+  .cb-canvas-finder :is(input, button) { min-height:44px; }
+}
 .cb-mode-choice, .cb-canvas-zoom { display:flex; align-items:center; justify-content:space-between; gap:4px; }
 .cb-mode-choice { padding:5px 8px; font-size:13px; }
 .cb-mode-choice select {
@@ -128,6 +148,12 @@
 .cb-canvas-preview { position:absolute; inset:0; width:100%; height:100%; z-index:4; pointer-events:none; }
 .cb-canvas-preview path { fill:none; stroke:var(--cb-accent); stroke-width:2; stroke-dasharray:5 3; }
 .cb-canvas-proxies { z-index:6; }
+.cb-port-choices {
+  max-width:min(400px,90vw); max-height:75vh; overflow:auto; padding:12px;
+  color:var(--cb-ink); background:var(--dsw-alias-bg-layer-1); border:1px solid var(--dsw-alias-border-l2); border-radius:8px;
+}
+.cb-port-choices[open] { display:grid; gap:6px; }
+.cb-port-choices .cb-btn { min-height:44px; text-align:start; overflow-wrap:anywhere; }
 .cb-relation-status { position:static; flex:none; max-width:100%; border:0; padding:2px 4px; font-size:12px; }
 .cb-relation-status span { white-space:nowrap; min-width:0; overflow:hidden; text-overflow:ellipsis; }
 .cb-relation-status button { flex:none; }

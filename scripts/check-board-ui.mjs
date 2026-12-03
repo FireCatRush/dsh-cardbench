@@ -9,6 +9,8 @@ import { createBoard } from '../src/host/board.js'
 import { registerRoutes } from '../src/host/routes.js'
 import { checkCanvasInteractions, checkCanvasTouch } from './check-canvas-interactions.mjs'
 
+import { checkCanvasViewport } from './check-canvas-viewport.mjs'
+
 const root = fileURLToPath(new URL('../', import.meta.url))
 const deps = process.argv[2] || join(root, 'dist/ui-qa')
 const requireQA = createRequire(join(resolve(deps), 'package.json'))
@@ -195,6 +197,7 @@ try {
   await dialog.getByRole('alert').filter({hasText:'安装来源或版本已经改变'}).waitFor()
   assert.deepEqual(prepared, ['0.0.3','0.0.1','0.0.5'])
   assert.deepEqual(await mobile.evaluate(() => window.versionFixture.installs), ['0.0.3'], 'Preparing a development package must never call native installation')
+  await checkCanvasViewport(page, storage, board, writes)
   assert.deepEqual(errors, [])
   console.log('OK: unified canvas, real Host writes and three top-level layouts in Chrome ' + browser.version())
   console.log('OK: all three version entries on a 320px touch panel, on-demand reads, offline retry, missing asset, confirmed downgrade and activation receipt')

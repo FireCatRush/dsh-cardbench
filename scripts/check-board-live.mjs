@@ -13,7 +13,7 @@ const domain = { table(name) {
   const rows = tables.get(name)
   function put(key, row) {
     rows.set(key, row)
-    bus.emit('domain/changed', { domain: 'cardbench', table: name, key })
+    bus.emit('domain/changed', { domain: 'cardbench', table: name, key, operation: 'put', value: row })
     return row
   }
   return { entries: () => rows.entries(), get: key => rows.get(key), put,
@@ -37,8 +37,9 @@ const panels = []
 try {
   globalThis.fetch = async (path, init) => {
     const request = new Request(new URL(path, 'http://board.test'), init)
-    if (request.headers.has('prefer') && request.headers.has('if-none-match')) waiting.add(request)
-    try { return await routes.get(path)(request) }
+    const url = new URL(request.url)
+    if (request.headers.has('prefer') && url.searchParams.has('since')) waiting.add(request)
+    try { return await routes.get(url.pathname)(request) }
     finally { waiting.delete(request) }
   }
   const a = await board.createCard({title:'First'}, 'human')

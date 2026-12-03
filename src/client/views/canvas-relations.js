@@ -14,6 +14,7 @@ export function createCanvasRelations({ React, tr, controller }) {
     const [all, setAll] = React.useState(true)
     const [directed, setDirected] = React.useState(true)
     const [source, setSource] = React.useState(null)
+    const [choices, setChoices] = React.useState(null)
     const [list, setList] = React.useState(null)
     const [notice, setNotice] = React.useState('')
     const [undo, setUndo] = React.useState(null)
@@ -30,7 +31,7 @@ export function createCanvasRelations({ React, tr, controller }) {
     // A position write briefly locks the card. It does not change the chosen endpoint.
     const blocked = Boolean(source && (!supports || !pending?.writable || !visibleIds.has(pending.endpoint.cardId)))
     React.useEffect(() => {
-      if (blocked) { setSource(null); setNotice(tr('networkWriteBlocked')) }
+      if (blocked) { setSource(null); setChoices(null); setNotice(tr('networkWriteBlocked')) }
     }, [blocked])
 
     async function write(verb, a, b, revision, type) {
@@ -51,7 +52,9 @@ export function createCanvasRelations({ React, tr, controller }) {
       const a = graph?.nodes.get(from), b = graph?.nodes.get(to)
       setSource(null)
       select(from)
-      if (unavailable(a) || unavailable(b)) { setNotice(tr('networkWriteBlocked')); return }
+      if (unavailable(a) || unavailable(b) || !visibleIds.has(a.endpoint.cardId) || !visibleIds.has(b.endpoint.cardId)) {
+        setNotice(tr('networkWriteBlocked')); return
+      }
       if (a === b) { setNotice(''); return }
       void write('addEdge', a, b, undefined, directed)
     }
@@ -59,6 +62,21 @@ export function createCanvasRelations({ React, tr, controller }) {
       if (source) { connect(source, row.key); return }
       if (unavailable(row)) { setNotice(tr('networkWriteBlocked')); return }
       select(row.key); setSource(row.key); setNotice(''); setList(null)
+    }
+    function finishPorts(from, ports) {
+      const keys = ports.map(p => p.dataset.port)
+      if (keys.length > 1) { setChoices({ from, keys }); return }
+      if (keys.length === 1) { choosePort(from, keys[0]); return }
+      setSource(null); setNotice(tr('netMissedPort'))
+    }
+    function choosePort(from, key) {
+      setChoices(null)
+      const row = graph?.nodes.get(key)
+      if (unavailable(row) || !visibleIds.has(row.endpoint.cardId)) {
+        setSource(null); setNotice(tr('networkWriteBlocked')); return
+      }
+      if (from) connect(from,key)
+      else start(row)
     }
     function pick(key) { select(key); setSource(null); setNotice('') }
     function show(links) {
@@ -70,7 +88,8 @@ export function createCanvasRelations({ React, tr, controller }) {
       setList(view.list ?? null); setSource(null); setNotice('')
     }
     return { picked, pick, all, setAll, directed, setDirected, source, pending, start, connect, supports, unavailable,
-      cancel: () => { setSource(null); setNotice('') }, list, show, close: () => setList(null), notice: notice || undoNotice, canUndo,
+      choices, choosePort, finishPorts,
+      cancel: () => { setSource(null); setChoices(null); setNotice('') }, list, show, close: () => setList(null), notice: notice || undoNotice, canUndo,
       remove: link => write('removeEdge', link.a, link.b, link.edge.rev, link.directed),
       undo: () => write('addEdge', undoA, undoB, undo.rev, undo.directed === true), restore }
   }
@@ -98,5 +117,21 @@ export function createCanvasRelations({ React, tr, controller }) {
             'aria-label': tr('netRemove') + ' · ' + description, disabled: editing.unavailable(a) || editing.unavailable(b) }))
       }))
   }
-  return { useRelations, RelationList }
+  function PortChoices({ graph, editing }) {
+    const dialog = React.useRef(null)
+    React.useLayoutEffect(() => {
+      const el = dialog.current
+      el.showModal()
+      return () => el.close()
+    }, [])
+    return h('dialog', { ref:dialog, className:'cb-port-choices', 'aria-label':tr('netChoosePort'),
+      onCancel:e => { e.preventDefault(); editing.cancel() } },
+      h('strong', null, tr('netChoosePort')),
+      editing.choices.keys.map(key => {
+        const row = graph.nodes.get(key)
+        return row && button(nodePath(row), () => editing.choosePort(editing.choices.from, key),
+          { key, 'data-port-choice':key, title:key, disabled:editing.unavailable(row) })
+      }), button(tr('cancel'), editing.cancel))
+  }
+  return { useRelations, RelationList, PortChoices }
 }
