@@ -92,12 +92,11 @@ try {
   assert.deepEqual(body, { verb: 'addEdge', payload: { a: ends[1], b: ends[0], directed: false }, ifRev: 3 })
   const concurrent = { ...forward, rev: 8, deleted: false }
   addRequest.reply({ error: 'edge_type_conflict', conflicts: [concurrent] }, 409)
-  assert.equal(await add, null)
-  assert.deepEqual(mixed.getSnapshot().edges.find(e => e.id === 'forward'), concurrent)
-  assert.equal(mixed.getSnapshot().toast.message, 'netTypeConflictUndirected')
   const refreshed = await nextCall()
+  assert.deepEqual(mixed.getSnapshot().edges.find(e => e.id === 'forward'), concurrent)
   refreshed.reply({ ...source, edges: [concurrent, { ...reverse, rev: 3, deleted: true }, neutral], edgeTypes: ['directed', 'undirected'] })
-  await tick()
+  assert.equal(await add, null)
+  assert.equal(mixed.getSnapshot().toast.message, 'netTypeConflictUndirected')
   assert.deepEqual(mixed.getSnapshot().edges.filter(e => !e.deleted), [concurrent])
   mixed.disposeOperations()
 
@@ -167,9 +166,12 @@ try {
   const openedSessions = []
   const detail = open({ uiWorkspace: { openSession: id => openedSessions.push(id) } })
   detail.changeView('split')
-  detail.openNetwork()
+  detail.openCanvas()
   detail.openCard(a.id, { cardId: a.id, nodeId: child.id, addChild: true })
+  assert.equal(detail.getSnapshot().view, 'canvas')
   assert.equal(detail.getSnapshot().detailTab, 'outline')
+  assert.equal(detail.getSnapshot().canvasReturn.nodeId, child.id)
+  detail.changeView('split')
   detail.openCard(b.id)
   assert.equal(detail.getSnapshot().detailTab, 'outline')
   assert.equal(detail.getSnapshot().outlineTarget, null)
@@ -185,7 +187,7 @@ try {
   assert.equal(detail.getSnapshot().toast.actionLabel, 'openDiscussion')
   assert.equal(detail.getSnapshot().discussDraft, '')
   const nodeChat = detail.chatWithNode(a.id, child.id, 'First question'), nodeReply = await nextCall()
-  detail.openNetwork(a.id)
+  detail.openCanvas(a.id)
   detail.openCard(a.id, { cardId: a.id, nodeId: child.id })
   nodeReply.reply({ ok: true, sessionId: 'late-node-session' })
   await nodeChat

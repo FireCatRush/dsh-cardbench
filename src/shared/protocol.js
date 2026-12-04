@@ -21,6 +21,17 @@ export const MAX_BODY = 4000
 export const MAX_MESSAGE = 4000
 export const MAX_THREAD_TITLE = 120
 
+/** Maximum conditional wait for a visible panel to observe a committed board change. */
+export const BOARD_WAIT_SECONDS = 8
+
+/** Opt in to ordered canvas changes on the existing board read endpoint. */
+export const BOARD_SYNC_VERSION = '1'
+export const BOARD_SYNC_HEADERS = {
+  mode: 'x-cardbench-sync',
+  cursor: 'x-cardbench-cursor',
+  from: 'x-cardbench-from',
+}
+
 /** Stable error codes surfaced to the client. */
 export const ERRORS = {
   invalid: 'invalid_payload',
@@ -53,4 +64,7 @@ export const ROUTES = {
   dispatch: '/api/cardbench/dispatch',
   discuss: '/api/cardbench/discuss',
   latestTurn: '/api/cardbench/latest-turn',
+  releaseVersions: '/api/cardbench/release-versions',
+  releasePackage: '/api/cardbench/release-package',
+  releaseInstall: '/api/cardbench/release-install',
 }

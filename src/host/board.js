@@ -13,6 +13,7 @@ import { groupDirectory } from './groups.js'
 import { createCanvas } from './canvas.js'
 import { nodeDeletion } from './node-delete.js'
 import { migrateRelations } from './directed-edges.js'
+import { changeCounter } from './board-changes.js'
 
 function byUpdatedAtDesc(a, b) {
   if (a.updatedAt === b.updatedAt) return a.id < b.id ? 1 : -1
@@ -44,7 +45,7 @@ export function createBoard(ctx, domain) {
   const threads = domain.table(DOMAIN.threads)
   const operations = new Map()
   const archiveOperations = new Set()
-  let archiveRevision = 0
+  const archiveActivity = changeCounter()
   const deletion = nodeDeletion(ctx, domain, serial)
   const groups = groupDirectory(domain, withLock)
   const canvas = createCanvas(domain, cards, threads, withLock)
@@ -80,10 +81,10 @@ export function createBoard(ctx, domain) {
   // live request from a durable pendingAction left by a stopped or failed one.
   function trackArchive(target, completion) {
     archiveOperations.add(target)
-    archiveRevision++
+    archiveActivity.changed()
     return completion.finally(() => {
       archiveOperations.delete(target)
-      archiveRevision++
+      archiveActivity.changed()
     })
   }
 
@@ -100,7 +101,8 @@ export function createBoard(ctx, domain) {
   }
 
   return {
-    get archiveRevision() { return archiveRevision },
+    archiveActivity,
+    canReadCanvasChanges: () => !deletion.hasPending() && archiveOperations.size === 0,
     async nativeArchiveStatus(nodeId) {
       requireId(nodeId, 'nativeStatusFor must be a node ID')
       const thread = threads.get(nodeId)

@@ -1,13 +1,8 @@
-import { createHash } from 'node:crypto'
 import { pendingThreadAction } from '../shared/thread-status.js'
-import { coordinate, endpoint, requireId } from './records.js'
+import { coordinate, endpoint, positionKey, publicEdge, publicPosition, requireId } from './records.js'
 import { BoardError, invalid } from './errors.js'
 import { writableCard } from './tree.js'
 import { edgeIdentity } from './directed-edges.js'
-
-function digest(value) {
-  return createHash('sha256').update(value).digest('hex')
-}
 
 function checkBaseRevision(current, expected, field) {
   if (!Number.isSafeInteger(expected) || expected < 0) invalid('invalid starting revision')
@@ -61,8 +56,8 @@ export function createCanvas(domain, cards, threads, withLock) {
   return {
     snapshot: () => ({
       edgeTypes: ['directed', 'undirected'],
-      edges: Array.from(edges?.entries() ?? [], ([, edge]) => edge),
-      positions: Array.from(positions?.entries() ?? [], ([, position]) => position),
+      edges: Array.from(edges?.entries() ?? [], ([, edge]) => publicEdge(edge)),
+      positions: Array.from(positions?.entries() ?? [], ([, position]) => publicPosition(position)),
     }),
     addEdge: input => changeEdge(input, false),
     removeEdge: input => changeEdge(input, true),
@@ -70,7 +65,7 @@ export function createCanvas(domain, cards, threads, withLock) {
       const id = requireId(input?.id)
       const x = coordinate(input.x)
       const y = coordinate(input.y)
-      const key = digest(id)
+      const key = positionKey(id)
       return withLock(id, async () => {
         writableCard(cards, id)
         const current = positions.get(key)

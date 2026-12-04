@@ -8,6 +8,30 @@ export function worldPoint(camera, point) {
   return { x: (point.x - camera.x) / camera.scale, y: (point.y - camera.y) / camera.scale }
 }
 
+// Round outwards so small camera movements need only transform the world.
+// The padding is in screen pixels, including when the board is zoomed out.
+export function rootRenderBounds(camera, width, height) {
+  const padding = 96, tile = 128
+  const step = camera.scale * tile
+  return {
+    left: Math.floor((-camera.x - padding) / step) * tile,
+    top: Math.floor((-camera.y - padding) / step) * tile,
+    right: Math.ceil((width - camera.x + padding) / step) * tile,
+    bottom: Math.ceil((height - camera.y + padding) / step) * tile,
+  }
+}
+
+export function rootsInBounds(cards, places, bounds, pinned) {
+  const mounted = cards.filter(card => {
+    if (pinned.has(card.id)) return true
+    const p = places.get(card.id)
+    return p.x < bounds.right && p.x + p.width > bounds.left &&
+      p.y < bounds.bottom && p.y + p.height > bounds.top
+  })
+  // At overview zoom, retain the small remainder instead of churning slots.
+  return mounted.length >= cards.length * .8 ? cards : mounted
+}
+
 export function zoomAt(camera, point, factor, minScale) {
   // Fit can take a very large board below the normal lower bound.
   const scale = Math.max(Math.min(camera.scale, minScale), Math.min(3, camera.scale * factor))
@@ -18,7 +42,7 @@ export function zoomAt(camera, point, factor, minScale) {
 
 export function paintCamera(world, label, camera) {
   world.style.transform = 'translate(' + camera.x + 'px,' + camera.y + 'px) scale(' + camera.scale + ')'
-  label.textContent = Math.round(camera.scale * 100) + '%'
+  if (label) label.textContent = Math.round(camera.scale * 100) + '%'
 }
 
 function ownsScroll(target, viewport) {

@@ -206,6 +206,19 @@ export function coordinate(value) {
   return value
 }
 
+/** v5 stores positions by a digest, while the public row is keyed by card ID. */
+export function positionKey(cardId) {
+  return createHash('sha256').update(cardId).digest('hex')
+}
+
+export function publicPosition({ id, x, y, z, rev }) {
+  return { id, x, y, z, rev }
+}
+
+export function publicEdge({ id, a, b, directed, rev, deleted }) {
+  return { id, a: endpoint(a), b: endpoint(b), ...(directed === undefined ? {} : { directed }), rev, deleted }
+}
+
 function validateEdge(edge) {
   if (!/^[a-f0-9]{64}$/.test(edge?.id) || typeof edge.deleted !== 'boolean') invalid('invalid edge')
   endpoint(edge.a)

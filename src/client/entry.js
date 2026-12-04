@@ -10,6 +10,7 @@ import groupStyles from './groups.css'
 import { createBoardViews } from './views/page.js'
 import { createIdeaTreeView } from './views/idea-tree.js'
 import { createSplitResizer } from './split-resizer.js'
+import { createVersionActions } from './version-actions.js'
 import { labels } from './labels.js'
 import boardStyles from './board.css'
 import resizerStyles from './split-resizer.css'
@@ -25,7 +26,7 @@ window.__ModuleLoader__.load({
     return {
       inject: ['slots', 'locale'],
       apply(ctx) {
-        const clientServices = { uiWorkspace: null, workspaces: null }
+        const clientServices = { uiWorkspace: null, workspaces: null, pluginManager: null }
         /** Set by `apply`; falls back to the key so a missing dictionary never throws. */
         let translate = (key) => key
         function tr(key) {
@@ -54,6 +55,7 @@ window.__ModuleLoader__.load({
         const stylesheet = [boardStyles, resizerStyles, treeStyles, canvasStyles, groupStyles].join('\n')
         const { WhiteboardPage, SidebarIcon } = createBoardViews({
           React, controller, tr, format, notes, Drawer, useArrangement, stylesheet, SplitResizer,
+          versionActions: createVersionActions(tr, () => clientServices.pluginManager),
         })
 
         globalThis.__CARD_BENCH__ = { phase: 'apply', at: new Date().toISOString(), seats: {} }
@@ -87,6 +89,14 @@ window.__ModuleLoader__.load({
             })
           } catch (error) { noteSeat('cardbenchRenderers', false, error) }
         }
+
+        // The native RPC runs with the current DSH peer's plugin-management permissions.
+        ctx.inject(['remote', 'remote.pluginManager'], scope => {
+          scope.effect(() => {
+            clientServices.pluginManager = scope.remote.pluginManager
+            return () => { clientServices.pluginManager = null }
+          }, 'cardbench: version management')
+        })
 
         // Follow native archives even when the optional session navigation UI is unavailable.
         try {

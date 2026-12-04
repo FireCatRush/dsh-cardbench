@@ -158,6 +158,7 @@ function memoryDomain() {
 await checkArchiveActivity(memoryDomain())
 await import('./check-archive-requests.mjs')
 await import('./check-client-operations.mjs')
+await import('./check-release-versions.mjs')
 for (const check of [checkGroups, checkCanvas]) {
   const domain = memoryDomain()
   await check(createBoard({}, domain), domain)
@@ -299,6 +300,9 @@ async function checkConcurrentCardEdits() {
 }
 await checkConcurrentCardEdits()
 await import('./check-board-reads.mjs')
+await import('./check-board-live.mjs')
+await import('./check-board-sync.mjs')
+await import('./check-board-replica.mjs')
 console.log('OK: concurrent edits and renames retain drafts; over-limit notes keep the complete text until corrected')
 
 async function checkNodeArchives() {
@@ -407,6 +411,7 @@ await import('./check-node-recovery.mjs')
 await import('./check-discussion-replay.mjs')
 await import('./check-card-create.mjs')
 await import('./check-node-tree.mjs')
+await import('./check-board-projection.mjs')
 await checkNodeDeletion()
 await checkSessionDeletion()
 

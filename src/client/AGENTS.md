@@ -11,7 +11,7 @@
 
 ## 渲染和刷新
 
-- 视图只订阅它展示的状态。[board-refresh.js](board-refresh.js) 只轮询可见面板，合并在途请求，在隐藏和卸载时取消读取。
+- 视图只订阅它展示的状态。[board-refresh.js](board-refresh.js) 在可见面板等待 Host 变更，合并在途请求，在隐藏和卸载时取消读取。旧 Host 按间隔轮询。
 - [card-drag.js](card-drag.js) 和 [split-resizer.js](split-resizer.js) 用 `requestAnimationFrame` 合并指针移动反馈，在操作结束时提交位置或宽度。取消和卸载都要释放监听器、指针捕获和动画帧。
-- 自由画布的卡片位置由 Host 保存。两个画布的缩放和平移只改变客户端视图，拖动时使用世界坐标。关系图绘制时可合并可见线条，关联写入和撤销都使用真实端点、类型和修订号。[坐标换算](canvas-camera.js) · [关系图投影](network-model.js)
+- 画布的卡片位置由 Host 保存，拖动整卡只写根坐标。缩放、平移、折叠和筛选外定位只改变本窗口的视图。画布可以合并可见线条；关联写入和撤销使用真实端点、类型和修订号。[坐标换算](canvas-camera.js) · [关联投影](network-model.js)
 - 数据块按 `type` 和 `version` 从 [content.js](content.js) 的注册表选择渲染器。渲染器缺失或抛错时保留原始 JSON 展示。

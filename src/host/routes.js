@@ -1,10 +1,11 @@
-import { randomUUID } from 'node:crypto'
-import { DOMAIN, ERRORS, ROUTES } from '../shared/protocol.js'
+import { setTimeout as delay } from 'node:timers/promises'
+import { BOARD_SYNC_HEADERS, BOARD_SYNC_VERSION, BOARD_WAIT_SECONDS, ERRORS, ROUTES } from '../shared/protocol.js'
+import { boardHistory } from './board-history.js'
 import { BoardError, invalid } from './errors.js'
 import { publicBoardResult } from './discussion-journal.js'
 
-function json(status, body, headers) {
-  return new Response(JSON.stringify(publicBoardResult(body)), {
+function jsonText(status, text, headers) {
+  return new Response(text, {
     status,
     headers: {
       'content-type': 'application/json; charset=utf-8',
@@ -13,6 +14,10 @@ function json(status, body, headers) {
       ...headers,
     },
   })
+}
+
+function json(status, body, headers) {
+  return jsonText(status, JSON.stringify(publicBoardResult(body)), headers)
 }
 
 function failure(error) {
@@ -81,20 +86,51 @@ async function dispatch(board, request) {
 
 /** Register each admitted Fetch endpoint independently using the shared board service. */
 export function registerRoutes(ctx, withBoard) {
-  const instanceId = randomUUID()
-  let revision = 0
-  ctx.on?.('domain/changed', change => { if (change.domain === DOMAIN.name) revision++ })
+  const history = boardHistory()
+  ctx.on?.('domain/changed', history.record)
+  const lifetime = new AbortController()
+  ctx.effect(() => () => { lifetime.abort(); history.clear() }, 'cardbench: release waiting board reads')
   async function readCards(board, request) {
-    const nodeId = new URL(request.url).searchParams.get('nativeStatusFor')
+    const query = new URL(request.url).searchParams
+    const nodeId = query.get('nativeStatusFor')
     if (nodeId !== null) {
       const nativeArchiveStatus = await board.nativeArchiveStatus(nodeId)
       return json(200, { ok: true, ...board.snapshot(), nativeArchiveStatus })
     }
-    const etag = '"' + instanceId + '.' + revision + '.' + (board.archiveRevision ?? 0) + '"'
-    if (ctx.on && request.headers.get('if-none-match') === etag) {
-      return new Response(null, { status: 304, headers: { etag, 'cache-control': 'no-store' } })
+    const { archiveActivity } = board
+    const incremental = ctx.on && request.headers.get(BOARD_SYNC_HEADERS.mode) === BOARD_SYNC_VERSION
+    const previous = incremental ? query.get('since') : request.headers.get('if-none-match')
+    const cursor = () => history.cursor(archiveActivity?.revision ?? 0)
+    const validator = () => incremental ? cursor() : '"' + cursor() + '"'
+    const preference = 'wait=' + BOARD_WAIT_SECONDS
+    const live = ctx.on && request.headers.get('prefer') === preference
+    if (live && previous === validator()) {
+      const untilChange = AbortSignal.any([request.signal, lifetime.signal, history.signal, archiveActivity.signal])
+      try { await delay(BOARD_WAIT_SECONDS * 1000, undefined, { signal: untilChange }) }
+      catch (error) { if (!untilChange.aborted) throw error }
+      request.signal.throwIfAborted()
+      lifetime.signal.throwIfAborted()
     }
-    return json(200, { ok: true, ...board.snapshot() }, ctx.on ? { etag } : {})
+    const current = validator()
+    const headers = { 'cache-control': 'no-store' }
+    if (live) headers['preference-applied'] = preference
+    if (incremental) {
+      // Read the deletion journal synchronously with the cursor. A native quarantine or closed
+      // domain must surface even on idle reads, and multi-step operations use the public snapshot.
+      const canSendDelta = board.canReadCanvasChanges()
+      headers[BOARD_SYNC_HEADERS.cursor] = current
+      if (previous === current) {
+        headers[BOARD_SYNC_HEADERS.mode] = 'idle'
+        return new Response(null, { status: 204, headers })
+      }
+      const delta = canSendDelta && history.delta(previous, archiveActivity.revision)
+      if (delta) return jsonText(200, delta, { ...headers, [BOARD_SYNC_HEADERS.mode]: 'delta', [BOARD_SYNC_HEADERS.from]: previous })
+      headers[BOARD_SYNC_HEADERS.mode] = 'snapshot'
+    } else if (ctx.on) {
+      headers.etag = current
+      if (previous === current) return new Response(null, { status: 304, headers })
+    }
+    return json(200, { ok: true, ...board.snapshot() }, headers)
   }
   const routes = [
     { path: ROUTES.cards, method: 'GET', handle: readCards },

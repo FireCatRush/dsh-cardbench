@@ -1,4 +1,4 @@
-import { ROUTES } from '../shared/protocol.js'
+import { BOARD_SYNC_HEADERS, BOARD_SYNC_VERSION, BOARD_WAIT_SECONDS, ROUTES } from '../shared/protocol.js'
 
 function isTextRecord(record) {
   return Number.isSafeInteger(record?.seq) && typeof record.text === 'string'
@@ -52,15 +52,36 @@ export function createTransport(tr) {
     return decode(await request(path, options), options?.signal)
   }
 
-  async function readBoard(etag, signal, nativeStatusFor) {
+  async function readBoard(etag, signal, nativeStatusFor, watch = false, sync) {
     const deadline = globalThis.AbortSignal?.timeout(12000)
     const readSignal = signal && deadline ? AbortSignal.any([signal, deadline]) : (signal || deadline)
-    const path = nativeStatusFor ? ROUTES.cards + '?' + new URLSearchParams({ nativeStatusFor }) : ROUTES.cards
-    const response = await request(path, {
-      cache: 'no-store', headers: etag && !nativeStatusFor ? { 'if-none-match': etag } : {}, signal: readSignal,
-    })
-    if (response.status === 304) return { unchanged: true }
-    return { data: await decode(response, readSignal), etag: response.headers?.get('etag') }
+    const query = new URLSearchParams()
+    if (nativeStatusFor) query.set('nativeStatusFor', nativeStatusFor)
+    else if (sync?.since) query.set('since', sync.since)
+    const path = ROUTES.cards + (query.size ? '?' + query : '')
+    const headers = etag && !nativeStatusFor ? { 'if-none-match': etag } : {}
+    if (sync && !nativeStatusFor) headers[BOARD_SYNC_HEADERS.mode] = BOARD_SYNC_VERSION
+    const preference = 'wait=' + BOARD_WAIT_SECONDS
+    if (watch) headers.prefer = preference
+    const response = await request(path, { cache: 'no-store', headers, signal: readSignal })
+    const live = watch && response.headers?.get('preference-applied') === preference
+    const mode = response.headers?.get(BOARD_SYNC_HEADERS.mode)
+    if (mode && sync && response.ok) {
+      const cursor = response.headers.get(BOARD_SYNC_HEADERS.cursor)
+      const from = response.headers.get(BOARD_SYNC_HEADERS.from)
+      if (!cursor || cursor.length > 256) return { invalid: true }
+      if (mode === 'idle') {
+        return response.status === 204 && cursor === sync.since && from === null
+          ? { mode, cursor, live } : { invalid: true }
+      }
+      const snapshot = mode === 'snapshot' && from === null
+      const delta = mode === 'delta' && from && from === sync.since && cursor !== from
+      if (response.status !== 200 || (!snapshot && !delta)) return { invalid: true }
+      try { return { mode, cursor, from, data: await decode(response, readSignal), live } }
+      catch (error) { if (readSignal?.aborted) throw error; return { invalid: true } }
+    }
+    if (response.status === 304) return { unchanged: true, live }
+    return { data: await decode(response, readSignal), etag: response.headers?.get('etag'), live }
   }
 
   function messageOf(error) {

@@ -7,23 +7,12 @@ import { createOperations } from './operations.js'
 import { KINDS as KIND_ORDER, MAX_BODY, MAX_TITLE, ROUTES as API } from '../shared/protocol.js'
 import { ALL_GROUPS, DEFAULT_GROUPS, cardGroupId } from '../shared/groups.js'
 import { pendingThreadAction } from '../shared/thread-status.js'
+import { createBoardModel } from './board-model.js'
+import { reconcileRead } from './board-read.js'
+import { createBoardReplica } from './board-replica.js'
 
 const boardTables = ['cards', 'threads', 'groups', 'positions', 'edges', 'deletions']
-const closedDetail = { openCardId: null, detailTab: 'overview', outlineTarget: null, drawerEdit: null, drawerError: null }
-
-/** Keep local writes confirmed after a board read began, unless the read has a newer revision. */
-function reconcileRead(records, initial, current) {
-  if (initial === current) return records
-  const original = new Map(initial.map(record => [record.id, record]))
-  const result = new Map(records.map(record => [record.id, record]))
-  for (const record of current) {
-    const fromRead = result.get(record.id)
-    if (record !== original.get(record.id) && (!fromRead || record.rev > fromRead.rev)) {
-      result.set(record.id, record)
-    }
-  }
-  return [...result.values()]
-}
+const closedDetail = { openCardId: null, detailTab: 'overview', outlineTarget: null, canvasReturn: null, drawerEdit: null, drawerError: null }
 
 /** Own the panel state and transport for one loaded DSH client. */
 export function createBoardController(React, tr, clientServices) {
@@ -36,6 +25,7 @@ export function createBoardController(React, tr, clientServices) {
   function readView() {
     try {
       const view = window.localStorage.getItem(viewKey)
+      if (view === 'network') return 'canvas'
       return view === 'split' || view === 'canvas' ? view : 'grid'
     } catch {
       return 'grid'
@@ -44,8 +34,8 @@ export function createBoardController(React, tr, clientServices) {
 
   function changeView(view) {
     if (view === state.view) return
-    if (view !== 'split') closeDrawer()
-    set({ view })
+    if (!['grid', 'split', 'canvas'].includes(view)) return
+    navigate({ view, canvasTarget: null, ...(view !== 'split' ? closedDetail : { canvasReturn: null }) })
     try {
       window.localStorage.setItem(viewKey, view)
     } catch {
@@ -54,12 +44,14 @@ export function createBoardController(React, tr, clientServices) {
   }
 
   const listeners = new Set()
-  let boardETag
+  const pendingPlacements = new Map()
   const navigationKey = 'dsh-cardbench.navigation.v1'
   let navigation
   try {
     navigation = JSON.parse(window.sessionStorage.getItem(navigationKey))
   } catch { /* Some DSH clients disable browser storage. */ }
+  const wasNetwork = navigation?.view === 'network' || navigation?.section === 'tree'
+  const savedView = ['grid', 'split', 'canvas'].includes(navigation?.view) ? navigation.view : readView()
   let state = {
     phase: 'idle',
     cards: [],
@@ -73,10 +65,11 @@ export function createBoardController(React, tr, clientServices) {
     kinds: KIND_ORDER.slice(),
     groups: DEFAULT_GROUPS,
     groupFilter: ALL_GROUPS,
-    boardStatus: navigation?.boardStatus === 'archived' ? 'archived' : 'active',
-    section: navigation?.section === 'tree' ? 'tree' : 'board',
-    networkCardId: null,
-    view: readView(),
+    boardStatus: !wasNetwork && navigation?.boardStatus === 'archived' ? 'archived' : 'active',
+    canvasTarget: null,
+    revealedCardId: null,
+    outlineVisit: 0,
+    view: wasNetwork ? 'canvas' : savedView,
     noteErrors: {},
     query: '',
     composer: '',
@@ -99,20 +92,27 @@ export function createBoardController(React, tr, clientServices) {
     return state
   }
 
+  const replica = createBoardReplica({ readBoard, state: getSnapshot, snapshot: acceptBoard,
+    publish: patch => set(patch, true), errorMessage: error => error ? messageOf(error) : tr('errBoardFormat') })
+  const { load } = replica
+  const { findCard, getNodesFor, getThreadsFor, getBoardTree } = createBoardModel(getSnapshot)
+
   function subscribe(listener) {
     listeners.add(listener)
     return () => listeners.delete(listener)
   }
 
   let composerAttempt, disposed = false
-  function set(patch) {
+  function set(patch, fromReplica = false) {
     if (disposed) return
     // Clearing the text explicitly abandons the original post, even if the user
     // types identical text next. Board refreshes never replace the composer text.
     if (patch.composer === '' && state.composer !== '') composerAttempt = undefined
-    // An ETag describes the Host snapshot, not a locally amended set of rows.
-    if (boardETag && boardTables.some(key => Object.hasOwn(patch, key) && patch[key] !== state[key])) boardETag = undefined
-    state = { ...state, ...patch }
+    if (!fromReplica && boardTables.some(key => Object.hasOwn(patch, key) && patch[key] !== state[key])) replica.invalidate()
+    // A reveal is a temporary exception to this particular canvas filter.
+    const scopeChanged = state.revealedCardId && ['query', 'groupFilter', 'view', 'boardStatus']
+      .some(key => Object.hasOwn(patch, key) && patch[key] !== state[key])
+    state = { ...state, ...(scopeChanged ? { revealedCardId: null, canvasTarget: null } : {}), ...patch }
     for (const listener of [...listeners]) listener()
   }
 
@@ -206,29 +206,31 @@ export function createBoardController(React, tr, clientServices) {
   }
 
   function isCurrentDetail(version, cardId) {
-    return version === navigationVersion && state.section === 'board' && state.openCardId === cardId
+    return version === navigationVersion && state.openCardId === cardId
   }
 
   function navigate(patch) {
     navigationVersion++
     set({ drawerError: null, ...patch })
-    const { section, boardStatus } = state
+    const { view, boardStatus } = state
     try {
-      window.sessionStorage.setItem(navigationKey, JSON.stringify({ section, boardStatus }))
+      window.sessionStorage.setItem(navigationKey, JSON.stringify({ view, boardStatus }))
     } catch { /* Navigation remains available in memory. */ }
   }
 
-  function openNetwork(cardId = null) {
-    navigate({ section: 'tree', networkCardId: cardId,
-      openCardId: state.view === 'split' ? state.openCardId : null, drawerEdit: null, outlineTarget: null })
+  function openCanvas(cardId = null, nodeId = cardId) {
+    const previous = state.canvasReturn
+    let target = cardId ? { cardId, nodeId } : null
+    if (previous && previous.cardId === cardId && previous.nodeId === nodeId) {
+      // The canvas stays mounted beneath its drawer. A plain card opens in place without a camera snapshot.
+      target = previous.canvasView ? previous : null
+    }
+    navigate({ ...closedDetail, view: 'canvas', boardStatus: 'active', revealedCardId: cardId,
+      canvasTarget: target })
   }
 
   function changeBoardStatus(boardStatus) {
-    navigate({ section: 'board', boardStatus, query: '', ...closedDetail })
-  }
-
-  function showBoard() {
-    navigate({ section: 'board' })
+    navigate({ boardStatus, query: '', canvasTarget: null, ...closedDetail })
   }
 
   let toastTimer = null
@@ -250,6 +252,13 @@ export function createBoardController(React, tr, clientServices) {
     })
   }
 
+  function canInsertAfter(write) {
+    if (!write || replica.sameGeneration(write)) return true
+    // The record was absent from a full read after this create/bind started.
+    // Let a fresh Host read determine which lifecycle survived.
+    void load({ background: true, force: true })
+    return false
+  }
   function upsert(card, allowInsert = false) {
     const existing = findCard(card.id)
     if ((!existing && !allowInsert) || existing?.rev > card.rev) return
@@ -312,16 +321,17 @@ export function createBoardController(React, tr, clientServices) {
       ? state.archiveOperations : next
   }
 
-  let readOrder = 0, lastAcceptedRead = 0, archiveFacts = {}
-  function acceptBoard(data, initial, etag, order) {
+  let archiveFacts = {}
+  function acceptBoard(data, initial, readOrder) {
     if (!Array.isArray(data?.cards) || ['threads', 'groups', 'positions', 'edges', 'deletions', 'archiveOperations'].some(
       field => data[field] !== undefined && !Array.isArray(data[field]))) {
       throw new Error(tr('errBoardFormat'))
     }
-    if (order < lastAcceptedRead) return
-    lastAcceptedRead = order
     archiveFacts = { archiveOperations: data.archiveOperations, nativeArchiveStatus: data.nativeArchiveStatus }
-    const cards = sortCards(reconcileRead(data.cards, initial.cards, state.cards))
+    const mergedCards = reconcileRead(data.cards, initial.cards, state.cards)
+    const sorted = mergedCards === state.cards ? mergedCards : sortCards(mergedCards)
+    const cards = sorted === state.cards || (sorted.length === state.cards.length && sorted.every((card, i) => card === state.cards[i]))
+      ? state.cards : sorted
     const canCacheSnapshot = boardTables.every(key => initial[key] === state[key])
     const lostOpenCard = state.openCardId && !cards.some(card => card.id === state.openCardId)
     if (lostOpenCard) navigationVersion++
@@ -338,36 +348,20 @@ export function createBoardController(React, tr, clientServices) {
       archiveOperations: hostArchives(data),
       kinds: Array.isArray(data?.kinds) && data.kinds.length > 0 ? data.kinds : KIND_ORDER.slice(),
       ...groupState(reconcileRead(data.groups ?? DEFAULT_GROUPS, initial.groups, state.groups)),
-    })
-    boardETag = canCacheSnapshot ? etag : undefined
+    }, true)
     for (const [id, target] of archiveTargets) {
       const outcome = archiveOutcomeFor(target, archiveRow(target), data)
       if (outcome === 'confirmed' || outcome === 'missing') rememberArchive(id, target)
       else if (outcome !== 'unknown' && outcome !== state.archiveChecks[id]?.outcome) rememberArchive(id, target, outcome)
     }
+    for (const [id, intent] of pendingPlacements) {
+      if (readOrder <= intent.after) continue
+      pendingPlacements.delete(id)
+      queueMicrotask(() => placeCreatedCard(id, intent.placement))
+    }
+    return canCacheSnapshot
   }
 
-  let latestRead = 0
-  async function load({ background = false, signal } = {}) {
-    if (background && state.phase === 'loading') return
-    const request = ++latestRead
-    const order = ++readOrder
-    const initial = state
-    if (!background) set({ phase: 'loading', error: null })
-    try {
-      const result = await readBoard(boardETag, signal)
-      if (request !== latestRead || order < lastAcceptedRead || signal?.aborted) return
-      if (result.unchanged) {
-        if (state.phase !== 'ready') set({ phase: 'ready', error: null })
-        return
-      }
-      acceptBoard(result.data, initial, result.etag, order)
-    } catch (error) {
-      if (request === latestRead && order >= lastAcceptedRead && !signal?.aborted && (!background || !state.cards.length)) {
-        set({ phase: 'error', error: messageOf(error) })
-      }
-    }
-  }
 
   function send(verb, payload, ifRev) {
     const body = { verb, payload, ifRev }
@@ -416,9 +410,7 @@ export function createBoardController(React, tr, clientServices) {
     const removed = end => end.cardId === cardId && (data.deletedCard || ids.has(end.nodeId))
     // Invalidate older reads before pruning confirmed removals. The fresh board also
     // provides promoted roots, updated parent links and rewritten graph endpoints.
-    latestRead++
-    lastAcceptedRead = ++readOrder
-    boardETag = undefined
+    replica.supersede()
     set({
       cards: data.deletedCard ? state.cards.filter(card => card.id !== cardId) : state.cards,
       threads: state.threads.filter(row => row.cardId !== cardId || (!data.deletedCard && !ids.has(row.id))),
@@ -432,53 +424,56 @@ export function createBoardController(React, tr, clientServices) {
     return data
   }
 
-  function mergePosition(position) {
-    const prior = state.positions.find(record => record.id === position.id)
-    if (!prior || prior.rev < position.rev) {
-      set({ positions: [...state.positions.filter(record => record.id !== position.id), position] })
-    }
-  }
-
   function moveCard(id, x, y, ifRev) {
     return cardWrite([id], 'moveCard', () => placeCard(id, x, y, ifRev))
   }
+  function placeCreatedCard(id, placement) {
+    const card = findCard(id)
+    if (!disposed && card?.status === 'active' && !card.pendingAction && !state.positions.some(row => row.id === id)) {
+      void moveCard(id, placement.x, placement.y, 0)
+    }
+  }
   async function placeCard(id, x, y, ifRev) {
+    const write = replica.beginWrite()
     try {
       const result = await send('moveCard', { id, x, y }, ifRev)
       if (result?.position?.id !== id || !Number.isInteger(result.position.rev)) throw new Error(tr('errIncompleteResponse'))
-      mergePosition(result.position)
+      if (!replica.acceptRow('positions', result.position, write)) await load({ background: true, force: true })
     } catch (error) {
-      if (error.data?.position?.id === id) mergePosition(error.data.position)
-      else void load({ background: true })
+      if (error.data?.position?.id === id) replica.acceptRow('positions', error.data.position, write)
+      await load({ background: true, force: true })
       showToast(error.code === 'stale_revision' ? tr('canvasConflict') : messageOf(error), null, null)
     }
   }
 
   async function changeEdge(verb, a, b, expectedRev, directed) {
+    const write = replica.beginWrite()
     const same = (p, q) => p.cardId === q.cardId && p.nodeId === q.nodeId
     const prior = state.edges.find(edge => edge.directed === directed && (
       (same(edge.a, a) && same(edge.b, b)) || (!directed && same(edge.a, b) && same(edge.b, a))))
-    function accept(edge) {
-      if (!edge || state.edges.some(row => row.id === edge.id && row.rev >= edge.rev)) return
-      set({ edges: [...state.edges.filter(row => row.id !== edge.id), edge] })
-    }
     try {
       const result = await send(verb, { a, b, directed }, expectedRev ?? prior?.rev ?? 0)
       if (!result?.ok || typeof result.changed !== 'boolean' || !Object.hasOwn(result, 'edge') ||
         (result.changed && !Number.isSafeInteger(result.edge?.rev))) throw new Error(tr('errIncompleteResponse'))
       if (result.edge && result.edge.directed !== directed) {
-        void load({ background: true })
+        await load({ background: true, force: true })
         throw new Error(tr('netUpdateHost'))
       }
-      accept(result.edge)
+      if (result.edge && !replica.acceptRow('edges', result.edge, write)) {
+        await load({ background: true, force: true })
+        return null
+      }
       return result
     } catch (error) {
-      accept(error.data?.edge)
+      if (error.data?.edge) replica.acceptRow('edges', error.data.edge, write)
       if (error.code === 'edge_type_conflict') {
-        for (const conflict of error.data.conflicts ?? []) accept(conflict)
+        for (const conflict of error.data.conflicts ?? []) replica.acceptRow('edges', conflict, write)
         // The opposing writer may also have removed a previously visible direction.
-        void load({ background: true })
+        await load({ background: true, force: true })
         showToast(tr(directed ? 'netTypeConflictDirected' : 'netTypeConflictUndirected'))
+      } else if (error.code === 'stale_revision') {
+        await load({ background: true, force: true })
+        showToast(tr('netChangedElsewhere'))
       } else {
         showToast(messageOf(error))
       }
@@ -508,6 +503,7 @@ export function createBoardController(React, tr, clientServices) {
   }
 
   async function createNote() {
+    const write = replica.beginWrite()
     const draft = state.composer
     const kind = state.composerKind
     const version = navigationVersion
@@ -528,9 +524,14 @@ export function createBoardController(React, tr, clientServices) {
       if (!data?.ok || !data.card?.id) throw new Error(tr('errIncompleteResponse'))
       const sameAttempt = composerAttempt === attempt
       if (sameAttempt) composerAttempt = undefined
-      upsert(data.card, true)
-      if (placement && data.card.status === 'active' && !data.card.pendingAction && !state.positions.some(p => p.id === data.card.id)) {
-        void moveCard(data.card.id, placement.x, placement.y, 0)
+      if (replica.sameGeneration(write)) upsert(data.card, true)
+      if (findCard(data.card.id)) {
+        if (placement) placeCreatedCard(data.card.id, placement)
+      } else {
+        // A full read during the POST may precede the commit or follow a deletion.
+        // Keep only the placement until a read started after this receipt succeeds.
+        if (placement) pendingPlacements.set(data.card.id, { after: replica.ticket().order, placement })
+        void load({ background: true, force: true })
       }
       if (!sameAttempt || state.composer !== draft || (state.composerKind !== kind && !resetGroup(kind))) return
       set({ composer: '', error: null })
@@ -553,49 +554,17 @@ export function createBoardController(React, tr, clientServices) {
     }
   }
 
-  function findCard(cardId) {
-    return state.cards.find((card) => card.id === cardId) ?? null
-  }
-
-  let indexedThreads
-  let threadsByCard
-  let sessionsByCard
-  function indexThreads() {
-    if (indexedThreads !== state.threads) {
-      threadsByCard = new Map()
-      sessionsByCard = new Map()
-      for (const thread of state.threads) {
-        if (!threadsByCard.has(thread.cardId)) threadsByCard.set(thread.cardId, [])
-        threadsByCard.get(thread.cardId).push(thread)
-        if (thread.sessionId) {
-          if (!sessionsByCard.has(thread.cardId)) sessionsByCard.set(thread.cardId, [])
-          sessionsByCard.get(thread.cardId).push(thread)
-        }
-      }
-      indexedThreads = state.threads
-    }
-  }
-
-  const emptyThreads = Object.freeze([])
-  function getNodesFor(cardId) {
-    indexThreads()
-    return threadsByCard.get(cardId) ?? emptyThreads
-  }
-  function getThreadsFor(cardId) {
-    indexThreads()
-    return sessionsByCard.get(cardId) ?? emptyThreads
-  }
-
-  function openCard(cardId, outlineTarget = null, clearQuery = false) {
+  function openCard(cardId, outlineTarget = null, canvasView = null) {
     const card = findCard(cardId)
     if (!card) return
     navigate({
-      section: 'board', boardStatus: card.status,
-      ...(clearQuery ? { query: '' } : {}),
-      ...(outlineTarget && state.groupFilter !== ALL_GROUPS && state.groupFilter !== cardGroupId(card, state.groups)
+      boardStatus: card.status, canvasTarget: null,
+      canvasReturn: state.view === 'canvas' ? { cardId, nodeId: outlineTarget?.nodeId ?? cardId, canvasView } : null,
+      ...(outlineTarget && state.view !== 'canvas' && state.groupFilter !== ALL_GROUPS && state.groupFilter !== cardGroupId(card, state.groups)
         ? groupFilterState(ALL_GROUPS) : {}),
       openCardId: cardId,
       outlineTarget,
+      outlineVisit: outlineTarget ? state.outlineVisit + 1 : state.outlineVisit,
       detailTab: outlineTarget || (state.view === 'split' && state.detailTab === 'outline') ? 'outline' : 'overview',
       drawerEdit: null,
       discussDraft: '',
@@ -666,24 +635,26 @@ export function createBoardController(React, tr, clientServices) {
     }
   }
 
-  function setThread(thread, allowInsert = false) {
+  function setThread(thread, allowInsert = false, write) {
     const existing = state.threads.find(item => item.id === thread.id)
-    if ((!existing && !allowInsert) || !findCard(thread.cardId) || existing?.rev > thread.rev) return
+    if (!findCard(thread.cardId) || (!existing && (!allowInsert || !canInsertAfter(write))) || existing?.rev > thread.rev) return
     set({ threads: [thread, ...state.threads.filter((item) => item.id !== thread.id)] })
   }
 
   async function createIdeaNode(cardId, parentThreadId, title, nodeId) {
+    const write = replica.beginWrite()
     const data = await send('createNode', { id: cardId, parentThreadId: parentThreadId ?? cardId, title, nodeId })
-    setThread(data.thread, true)
+    setThread(data.thread, true, write)
     return data.thread
   }
 
-  function applyBinding(data) {
+  function applyBinding(data, write) {
     if (data?.card) upsert(data.card)
-    if (data?.thread) setThread(data.thread, true)
+    if (data?.thread) setThread(data.thread, true, write)
   }
 
   async function chatWithNode(cardId, nodeId, message, isCurrent = () => true) {
+    const write = replica.beginWrite()
     const version = navigationVersion
     const tabVersion = detailTabVersion
     let data
@@ -691,10 +662,10 @@ export function createBoardController(React, tr, clientServices) {
       data = await post(API.discuss, { cardId, nodeId, message })
     } catch (error) {
       // A failed first prompt can still leave a valid, resumable native session.
-      applyBinding(error.data)
+      applyBinding(error.data, write)
       throw error
     }
-    applyBinding(data)
+    applyBinding(data, write)
     if (isCurrentDetail(version, cardId) && tabVersion === detailTabVersion && isCurrent()) {
       if (!openSession(data.sessionId)) throw new Error(state.drawerError)
     } else {
@@ -761,10 +732,9 @@ export function createBoardController(React, tr, clientServices) {
     const { kind, record, action } = target
     const cardId = kind === 'card' ? record.id : record.cardId
     const version = navigationVersion
-    let initial = state, order = checking ? ++readOrder : 0
+    let read = checking ? replica.ticket() : undefined
     function beginCheck() {
-      initial = state
-      order = ++readOrder
+      read = replica.ticket()
       handle.setPhase('confirming')
     }
     const ids = kind === 'card' ? getThreadsFor(cardId).map(row => row.sessionId) : [record.sessionId].filter(Boolean)
@@ -774,8 +744,7 @@ export function createBoardController(React, tr, clientServices) {
         ...handle, onChecking: beginCheck, onWriteEnd: confirmed => stopNavigation?.(!confirmed),
       })
       if (handle.signal.aborted || result.outcome === 'cancelled') return
-      const superseded = result.snapshot && order < lastAcceptedRead
-      if (result.snapshot && !superseded) acceptBoard(result.snapshot, initial, undefined, order)
+      const superseded = result.snapshot && !replica.acceptArchive(result.snapshot, read)
       const current = archiveRow(target)
       // A newer local snapshot may already contain a later external restore,
       // deletion, or a promoted binding. Its state wins over an older receipt.
@@ -956,6 +925,7 @@ export function createBoardController(React, tr, clientServices) {
     saveAttempts()
   }
   async function submitDiscussion() {
+    const write = replica.beginWrite()
     const card = findCard(state.openCardId)
     const draft = state.discussDraft
     const message = draft.trim()
@@ -979,7 +949,7 @@ export function createBoardController(React, tr, clientServices) {
       if (forking) payload.sourceThreadId = sourceThreadId
       const data = await post(API.discuss, payload)
       if (!data?.sessionId || typeof data.sessionId !== 'string') throw new Error(tr('errIncompleteResponse'))
-      applyBinding(data)
+      applyBinding(data, write)
       forgetAttempt(operationId)
       if (isCurrentDetail(version, card.id) && state.discussDraft === draft && state.forkThreadId === sourceThreadId) {
         set({ discussDraft: '', discussMode: 'new', forkThreadId: null })
@@ -990,7 +960,7 @@ export function createBoardController(React, tr, clientServices) {
       }
       showToast(tr('discussionStarted'), tr('openDiscussion'), () => openSession(data.sessionId))
     } catch (error) {
-      applyBinding(error.data)
+      applyBinding(error.data, write)
       if (isCurrentDetail(version, card.id)) set({ drawerError: messageOf(error) })
       else showToast(messageOf(error), null, null)
       if (error?.data?.sessionId) {
@@ -1003,6 +973,7 @@ export function createBoardController(React, tr, clientServices) {
   }
 
   async function recoverDiscussion(card, recovery) {
+    const write = replica.beginWrite()
     const pending = card.pendingDiscussion
     if (!pending || findCard(card.id)?.pendingDiscussion?.operationId !== pending.operationId) return
     set({ drawerError: null })
@@ -1011,27 +982,29 @@ export function createBoardController(React, tr, clientServices) {
       if (data?.card?.id !== card.id || (recovery === 'resume' && typeof data.sessionId !== 'string')) {
         throw new Error(tr('errIncompleteResponse'))
       }
-      applyBinding(data)
+      applyBinding(data, write)
       forgetAttempt(pending.operationId)
       if (data.sessionId) showToast(tr('discussionRecovered'), tr('openDiscussion'), () => openSession(data.sessionId))
     } catch (error) {
-      applyBinding(error.data)
+      applyBinding(error.data, write)
       showToast(messageOf(error), null, null)
     }
   }
 
   function disposeOperations() {
     if (disposed) return
+    pendingPlacements.clear()
     archiveTargets.clear()
     set({ archiveChecks: Object.create(null), archiveOperations: [] })
     operations.dispose()
+    replica.dispose()
     disposed = true
     clearTimeout(toastTimer)
     stopArchiveNavigation(clientServices)
   }
   return {
-    getSnapshot, useStore, set, load, getNodesFor, getThreadsFor, findCard, readLatestTurn,
-    changeView, changeBoardStatus, showBoard, openNetwork, leavePage, openCard, closeDrawer, changeDetailTab,
+    getSnapshot, useStore, set, load, showToast, getNodesFor, getThreadsFor, getBoardTree, findCard, readLatestTurn,
+    changeView, changeBoardStatus, openCanvas, leavePage, openCard, closeDrawer, changeDetailTab,
     openSession, openProject, followSessionArchives, isSessionArchived, filterGroup,
     elements, KIND_ORDER, splitNote, focusComposer, beginDrawerEdit, changeDrawerEdit, cancelDrawerEdit,
     startFork, cancelFork, startRename, cancelRename, planNodeDeletion,

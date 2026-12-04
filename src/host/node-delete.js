@@ -134,5 +134,6 @@ export function nodeDeletion(ctx, domain, lock) {
     })
   }
   return { planNodeDeletion, deleteNode, guard, guardNode, guardOperation, isRetiredNode,
+    hasPending: () => (jobs?.size ?? pending().length) > 0,
     pending: () => pending().map(job => ({ ...job.view, pending: true })) }
 }

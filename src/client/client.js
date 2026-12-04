@@ -285,11 +285,21 @@
   var MAX_BODY = 4e3;
   var MAX_MESSAGE = 4e3;
   var MAX_THREAD_TITLE = 120;
+  var BOARD_WAIT_SECONDS = 8;
+  var BOARD_SYNC_VERSION = "1";
+  var BOARD_SYNC_HEADERS = {
+    mode: "x-cardbench-sync",
+    cursor: "x-cardbench-cursor",
+    from: "x-cardbench-from"
+  };
   var ROUTES = {
     cards: "/api/cardbench/cards",
     dispatch: "/api/cardbench/dispatch",
     discuss: "/api/cardbench/discuss",
-    latestTurn: "/api/cardbench/latest-turn"
+    latestTurn: "/api/cardbench/latest-turn",
+    releaseVersions: "/api/cardbench/release-versions",
+    releasePackage: "/api/cardbench/release-package",
+    releaseInstall: "/api/cardbench/release-install"
   };
 
   // src/client/transport.js
@@ -337,17 +347,39 @@
     async function api(path, options) {
       return decode(await request(path, options), options?.signal);
     }
-    async function readBoard(etag, signal, nativeStatusFor) {
+    async function readBoard(etag, signal, nativeStatusFor, watch = false, sync) {
       const deadline = globalThis.AbortSignal?.timeout(12e3);
       const readSignal = signal && deadline ? AbortSignal.any([signal, deadline]) : signal || deadline;
-      const path = nativeStatusFor ? ROUTES.cards + "?" + new URLSearchParams({ nativeStatusFor }) : ROUTES.cards;
-      const response = await request(path, {
-        cache: "no-store",
-        headers: etag && !nativeStatusFor ? { "if-none-match": etag } : {},
-        signal: readSignal
-      });
-      if (response.status === 304) return { unchanged: true };
-      return { data: await decode(response, readSignal), etag: response.headers?.get("etag") };
+      const query = new URLSearchParams();
+      if (nativeStatusFor) query.set("nativeStatusFor", nativeStatusFor);
+      else if (sync?.since) query.set("since", sync.since);
+      const path = ROUTES.cards + (query.size ? "?" + query : "");
+      const headers = etag && !nativeStatusFor ? { "if-none-match": etag } : {};
+      if (sync && !nativeStatusFor) headers[BOARD_SYNC_HEADERS.mode] = BOARD_SYNC_VERSION;
+      const preference = "wait=" + BOARD_WAIT_SECONDS;
+      if (watch) headers.prefer = preference;
+      const response = await request(path, { cache: "no-store", headers, signal: readSignal });
+      const live = watch && response.headers?.get("preference-applied") === preference;
+      const mode = response.headers?.get(BOARD_SYNC_HEADERS.mode);
+      if (mode && sync && response.ok) {
+        const cursor = response.headers.get(BOARD_SYNC_HEADERS.cursor);
+        const from = response.headers.get(BOARD_SYNC_HEADERS.from);
+        if (!cursor || cursor.length > 256) return { invalid: true };
+        if (mode === "idle") {
+          return response.status === 204 && cursor === sync.since && from === null ? { mode, cursor, live } : { invalid: true };
+        }
+        const snapshot = mode === "snapshot" && from === null;
+        const delta = mode === "delta" && from && from === sync.since && cursor !== from;
+        if (response.status !== 200 || !snapshot && !delta) return { invalid: true };
+        try {
+          return { mode, cursor, from, data: await decode(response, readSignal), live };
+        } catch (error) {
+          if (readSignal?.aborted) throw error;
+          return { invalid: true };
+        }
+      }
+      if (response.status === 304) return { unchanged: true, live };
+      return { data: await decode(response, readSignal), etag: response.headers?.get("etag"), live };
     }
     function messageOf(error) {
       if (error?.status === 401) return tr("errAuth");
@@ -709,21 +741,384 @@
     return { run, signal: lifetime.signal, dispose };
   }
 
-  // src/client/controller.js
-  var boardTables = ["cards", "threads", "groups", "positions", "edges", "deletions"];
-  var closedDetail = { openCardId: null, detailTab: "overview", outlineTarget: null, drawerEdit: null, drawerError: null };
-  function reconcileRead(records, initial, current) {
-    if (initial === current) return records;
-    const original = new Map(initial.map((record) => [record.id, record]));
-    const result = new Map(records.map((record) => [record.id, record]));
-    for (const record of current) {
-      const fromRead = result.get(record.id);
-      if (record !== original.get(record.id) && (!fromRead || record.rev > fromRead.rev)) {
-        result.set(record.id, record);
+  // src/shared/node-tree.js
+  function cardRoot(card, thread = null) {
+    return {
+      id: card.id,
+      cardId: card.id,
+      kind: "root",
+      title: card.title,
+      card,
+      thread,
+      parent: null,
+      children: [],
+      depth: 0
+    };
+  }
+  function buildNodeTree(card, threads) {
+    const root = cardRoot(card);
+    const nodes = /* @__PURE__ */ new Map([[root.id, root]]);
+    const bySession = /* @__PURE__ */ new Map();
+    for (const thread of threads) {
+      if (thread.cardId !== card.id) continue;
+      let node;
+      if (thread.id === root.id) {
+        node = root;
+        root.thread = thread;
+        if (thread.kind !== "root" || thread.parentThreadId !== void 0) root.parentIssue = "invalidRoot";
+      } else {
+        node = {
+          id: thread.id,
+          cardId: card.id,
+          kind: thread.kind,
+          title: thread.title,
+          card: null,
+          thread,
+          parent: null,
+          children: [],
+          depth: 0
+        };
+        nodes.set(node.id, node);
+      }
+      if (thread.sessionId) {
+        bySession.set(thread.sessionId, bySession.has(thread.sessionId) ? null : node);
       }
     }
-    return [...result.values()];
+    for (const node of nodes.values()) {
+      if (node === root) continue;
+      const { parentThreadId, parentSessionId } = node.thread;
+      const explicit = nodes.get(parentThreadId);
+      const legacy = bySession.get(parentSessionId);
+      if (parentThreadId !== void 0 && !explicit) node.parentIssue = "missing";
+      else if (!explicit && legacy === null) node.parentIssue = "ambiguousSession";
+      node.parent = explicit || legacy || root;
+    }
+    const resolved = /* @__PURE__ */ new Set([root]);
+    for (const node of nodes.values()) {
+      if (resolved.has(node)) continue;
+      const visiting = /* @__PURE__ */ new Set();
+      let cursor = node;
+      while (!resolved.has(cursor)) {
+        if (visiting.has(cursor)) {
+          let first = cursor;
+          for (let member = cursor.parent; member !== cursor; member = member.parent) {
+            if (member.id < first.id) first = member;
+          }
+          first.parent = root;
+          first.parentIssue = "cycle";
+          break;
+        }
+        visiting.add(cursor);
+        cursor = cursor.parent;
+      }
+      for (const visited of visiting) resolved.add(visited);
+    }
+    for (const node of nodes.values()) node.parent?.children.push(node);
+    for (const node of nodes.values()) {
+      node.children.sort((a, b) => (a.thread.createdAt || "").localeCompare(b.thread.createdAt || "") || a.id.localeCompare(b.id));
+    }
+    for (const node of walkSubtree(root)) if (node.parent) node.depth = node.parent.depth + 1;
+    return { root, nodes };
   }
+  function nodePath(node) {
+    const path = [];
+    for (let ancestor = node; ancestor; ancestor = ancestor.parent) path.push(ancestor);
+    return path.reverse();
+  }
+  function* walkSubtree(node, collapsed) {
+    const stack = [node];
+    while (stack.length) {
+      const current = stack.pop();
+      yield current;
+      if (!collapsed?.has(current.id)) {
+        for (let i = current.children.length - 1; i >= 0; i--) stack.push(current.children[i]);
+      }
+    }
+  }
+
+  // src/client/board-model.js
+  var empty = Object.freeze([]);
+  function createBoardModel(getSnapshot) {
+    let cards;
+    let cardsById;
+    let threads;
+    let nodesByCard = /* @__PURE__ */ new Map();
+    const outlines = /* @__PURE__ */ new WeakMap();
+    const discussions = /* @__PURE__ */ new WeakMap();
+    function findCard(id) {
+      const rows = getSnapshot().cards;
+      if (cards !== rows) {
+        cardsById = new Map(rows.map((card) => [card.id, card]));
+        cards = rows;
+      }
+      return cardsById.get(id) ?? null;
+    }
+    function getNodesFor(cardId) {
+      const rows = getSnapshot().threads;
+      if (threads !== rows) {
+        const next = /* @__PURE__ */ new Map();
+        for (const row of rows) {
+          if (!next.has(row.cardId)) next.set(row.cardId, []);
+          next.get(row.cardId).push(row);
+        }
+        for (const [id, nodes] of next) {
+          const previous = nodesByCard.get(id);
+          if (previous?.length === nodes.length && nodes.every((node, i) => node === previous[i])) {
+            next.set(id, previous);
+          }
+        }
+        nodesByCard = next;
+        threads = rows;
+      }
+      return nodesByCard.get(cardId) ?? empty;
+    }
+    function getThreadsFor(cardId) {
+      const nodes = getNodesFor(cardId);
+      if (!discussions.has(nodes)) discussions.set(nodes, nodes.filter((thread) => thread.sessionId));
+      return discussions.get(nodes);
+    }
+    function getBoardTree(card, rows = getNodesFor(card.id)) {
+      const cached = outlines.get(card);
+      if (cached?.rows === rows) return cached.tree;
+      const tree = buildNodeTree(card, rows);
+      outlines.set(card, { rows, tree });
+      return tree;
+    }
+    return { findCard, getNodesFor, getThreadsFor, getBoardTree };
+  }
+
+  // src/client/board-read.js
+  function sameJson(a, b, depth = 0, limit = 32) {
+    if (a === b) return true;
+    if (!a || !b || typeof a !== "object" || typeof b !== "object" || depth >= limit) return false;
+    if (Array.isArray(a)) {
+      return Array.isArray(b) && a.length === b.length && a.every((item, i) => sameJson(item, b[i], depth + 1, limit));
+    }
+    if (Array.isArray(b)) return false;
+    const keys = Object.keys(a);
+    return keys.length === Object.keys(b).length && keys.every((key) => Object.hasOwn(b, key) && sameJson(a[key], b[key], depth + 1, !depth && key === "blocks" ? 67 : limit));
+  }
+  var validId = (id) => typeof id === "string" && /^[a-zA-Z0-9_-]+$/.test(id);
+  var validEdgeId = (id) => typeof id === "string" && /^[a-f0-9]{64}$/.test(id);
+  var endpoint = (value) => validId(value?.cardId) && validId(value.nodeId) && Object.keys(value).length === 2;
+  var coordinate = (value) => Number.isFinite(value) && Math.abs(value) <= Number.MAX_SAFE_INTEGER;
+  function validRow(table, row) {
+    if (!Number.isSafeInteger(row?.rev) || row.rev < 1) return false;
+    if (table === "positions") return Object.keys(row).length === 5 && validId(row.id) && coordinate(row.x) && coordinate(row.y) && Number.isSafeInteger(row.z) && row.z >= 0;
+    return Object.keys(row).length === 6 && validEdgeId(row.id) && endpoint(row.a) && endpoint(row.b) && typeof row.deleted === "boolean" && typeof row.directed === "boolean" && (row.a.cardId !== row.b.cardId || row.a.nodeId !== row.b.nodeId);
+  }
+  function applyBoardOps(base, ops) {
+    if (!Array.isArray(ops) || !ops.length) return null;
+    const edits = /* @__PURE__ */ new Map();
+    for (const op of ops) {
+      if (!op || !["positions", "edges"].includes(op.table) || Object.keys(op).length !== 2) return null;
+      const { table } = op;
+      if (!edits.has(table)) edits.set(table, new Map(base[table].map((row) => [row.id, row])));
+      const rows = edits.get(table);
+      if (Object.hasOwn(op, "put") && validRow(table, op.put)) {
+        const row = op.put, previous = rows.get(row.id);
+        if (previous && row.rev <= previous.rev) {
+          if (!sameJson(row, previous)) return null;
+        } else rows.set(row.id, row);
+      } else if (table === "edges" && validEdgeId(op.remove)) rows.delete(op.remove);
+      else return null;
+    }
+    const next = { ...base };
+    for (const [table, rows] of edits) next[table] = [...rows.values()];
+    return next;
+  }
+  function reconcileRead(records, initial, current) {
+    const existing = new Map(current.map((record) => [record.id, record]));
+    const original = initial === current ? existing : new Map(initial.map((record) => [record.id, record]));
+    const result = /* @__PURE__ */ new Map();
+    for (const record of records) {
+      const prior = existing.get(record.id);
+      if (!prior && original.has(record.id)) continue;
+      const unchanged = prior && prior.rev === record.rev && sameJson(prior, record);
+      result.set(record.id, unchanged ? prior : record);
+    }
+    if (initial !== current) {
+      for (const record of current) {
+        const fromRead = result.get(record.id);
+        if (record !== original.get(record.id) && (!fromRead || record.rev > fromRead.rev)) result.set(record.id, record);
+      }
+    }
+    const rows = [...result.values()];
+    return rows.length === current.length && rows.every((row, i) => row === current[i]) ? current : rows;
+  }
+
+  // src/client/board-replica.js
+  function createBoardReplica({ readBoard, state, snapshot, publish, errorMessage }) {
+    let serial = 0, accepted = 0, lastFull = 0, generation = 0;
+    let cursor, etag, confirmed, active, foreground;
+    let disposed = false;
+    const pending = /* @__PURE__ */ new Map();
+    const lifetime = new AbortController();
+    const localWrite = /* @__PURE__ */ Symbol("board write");
+    function ticket() {
+      return { order: ++serial, initial: state() };
+    }
+    function current(read) {
+      return !disposed && read.order >= accepted;
+    }
+    function invalidate() {
+      cursor = etag = confirmed = void 0;
+      pending.clear();
+      active?.abort(localWrite);
+    }
+    function acceptFull(data, read, result = {}, started = read.order) {
+      if (!current(read)) return;
+      const clean = snapshot(data, read.initial, started);
+      accepted = read.order;
+      lastFull = read.order;
+      generation++;
+      pending.clear();
+      if (!clean) {
+        invalidate();
+        return;
+      }
+      cursor = result.cursor;
+      etag = result.etag;
+      confirmed = cursor ? { positions: state().positions, edges: state().edges } : void 0;
+      if (active?.order < read.order) active.abort();
+    }
+    function acceptArchive(data, read) {
+      if (disposed || read.order < lastFull) return false;
+      if (current(read)) acceptFull(data, read);
+      else {
+        const { positions, edges } = state();
+        acceptFull({ ...data, positions, edges }, { order: ++serial, initial: { ...read.initial, positions, edges } }, {}, read.order);
+      }
+      return true;
+    }
+    function beginWrite() {
+      return { generation, confirmed };
+    }
+    function acceptRow(table, row, write) {
+      if (!row || disposed) return false;
+      const rows = state()[table], shown = rows.find((item) => item.id === row.id);
+      if (sameJson(shown, row)) return true;
+      const before = write.confirmed?.[table].find((item) => item.id === row.id);
+      const now = confirmed?.[table].find((item) => item.id === row.id);
+      if (write.generation !== generation || before !== now) return false;
+      if (shown && shown.rev >= row.rev) return shown.rev > row.rev;
+      if (confirmed) {
+        pending.set(table + ":" + row.id, { table, row });
+        active?.abort(localWrite);
+      } else invalidate();
+      const next = shown ? rows.map((item) => item === shown ? row : item) : [...rows, row];
+      publish({ [table]: next });
+      return true;
+    }
+    function acceptDelta(result) {
+      const next = applyBoardOps(confirmed, result.data?.ops);
+      if (!next) return false;
+      for (const { table, row } of pending.values()) {
+        const actual = next[table].find((item) => item.id === row.id);
+        if (!actual || actual.rev <= row.rev && !sameJson(actual, row)) return false;
+      }
+      const patch = {};
+      for (const table of ["positions", "edges"]) {
+        if (next[table] === confirmed[table]) continue;
+        const shown = state()[table];
+        next[table] = reconcileRead(next[table], shown, shown);
+        if (next[table] !== shown) patch[table] = next[table];
+      }
+      confirmed = next;
+      cursor = result.cursor;
+      if (result.data.ops.some((op) => Object.hasOwn(op, "remove"))) generation++;
+      pending.clear();
+      if (Object.keys(patch).length) publish(patch);
+      return true;
+    }
+    async function perform({ background, signal, watch, force }) {
+      if (!background) publish({ phase: "loading", error: null });
+      const wantsSnapshot = !!force || !background;
+      while (!disposed && !signal?.aborted) {
+        const read = ticket(), request = new AbortController();
+        request.order = read.order;
+        active?.abort();
+        active = request;
+        const cancellation = AbortSignal.any([request.signal, lifetime.signal, ...signal ? [signal] : []]);
+        let strong = wantsSnapshot;
+        try {
+          for (let attempt = 0; attempt < 2; attempt++) {
+            const since = strong ? void 0 : cursor;
+            const result = await readBoard(strong ? void 0 : etag, cancellation, void 0, !!watch, { since });
+            cancellation.throwIfAborted();
+            if (!current(read)) return true;
+            if (result.mode === "snapshot" || !result.mode && !result.invalid && !result.unchanged) {
+              acceptFull(result.data, read, result);
+              return result.live;
+            }
+            if (result.mode === "delta" && confirmed && since === cursor && result.from === cursor && acceptDelta(result)) {
+              accepted = read.order;
+              return result.live;
+            }
+            if (result.mode === "idle" && since && since === cursor && !pending.size || result.unchanged && !strong && !since && etag) {
+              accepted = read.order;
+              if (state().phase !== "ready") publish({ phase: "ready", error: null });
+              return result.live;
+            }
+            cursor = etag = confirmed = void 0;
+            pending.clear();
+            strong = true;
+          }
+          throw new Error(errorMessage());
+        } catch (error) {
+          if (wantsSnapshot && active === request && request.signal.reason === localWrite) continue;
+          if (cancellation.aborted || !current(read)) return true;
+          cursor = etag = confirmed = void 0;
+          if (!background || !state().cards.length) publish({ phase: "error", error: errorMessage(error) });
+          return false;
+        } finally {
+          if (active === request) active = void 0;
+        }
+      }
+      return false;
+    }
+    async function load(options = {}) {
+      if (disposed) return false;
+      while (foreground) {
+        await foreground;
+        if (disposed || options.signal?.aborted) return false;
+        if (options.background && !options.force) return true;
+      }
+      const reading = perform(options);
+      if (options.background && !options.force) return reading;
+      foreground = reading;
+      try {
+        return await reading;
+      } finally {
+        if (foreground === reading) foreground = void 0;
+      }
+    }
+    return {
+      ticket,
+      acceptArchive,
+      beginWrite,
+      acceptRow,
+      invalidate,
+      load,
+      sameGeneration(write) {
+        return write.generation === generation;
+      },
+      supersede() {
+        lastFull = accepted = ++serial;
+        generation++;
+        invalidate();
+      },
+      dispose() {
+        disposed = true;
+        invalidate();
+        lifetime.abort();
+      }
+    };
+  }
+
+  // src/client/controller.js
+  var boardTables = ["cards", "threads", "groups", "positions", "edges", "deletions"];
+  var closedDetail = { openCardId: null, detailTab: "overview", outlineTarget: null, canvasReturn: null, drawerEdit: null, drawerError: null };
   function createBoardController(React, tr, clientServices) {
     const { api, messageOf, readBoard, readLatestTurn } = createTransport(tr);
     const archiveRequests = createArchiveRequests({ api, readBoard });
@@ -731,6 +1126,7 @@
     function readView() {
       try {
         const view = window.localStorage.getItem(viewKey);
+        if (view === "network") return "canvas";
         return view === "split" || view === "canvas" ? view : "grid";
       } catch {
         return "grid";
@@ -738,21 +1134,23 @@
     }
     function changeView(view) {
       if (view === state.view) return;
-      if (view !== "split") closeDrawer();
-      set({ view });
+      if (!["grid", "split", "canvas"].includes(view)) return;
+      navigate({ view, canvasTarget: null, ...view !== "split" ? closedDetail : { canvasReturn: null } });
       try {
         window.localStorage.setItem(viewKey, view);
       } catch {
       }
     }
     const listeners = /* @__PURE__ */ new Set();
-    let boardETag;
+    const pendingPlacements = /* @__PURE__ */ new Map();
     const navigationKey = "dsh-cardbench.navigation.v1";
     let navigation;
     try {
       navigation = JSON.parse(window.sessionStorage.getItem(navigationKey));
     } catch {
     }
+    const wasNetwork = navigation?.view === "network" || navigation?.section === "tree";
+    const savedView = ["grid", "split", "canvas"].includes(navigation?.view) ? navigation.view : readView();
     let state = {
       phase: "idle",
       cards: [],
@@ -766,10 +1164,11 @@
       kinds: KINDS.slice(),
       groups: DEFAULT_GROUPS,
       groupFilter: ALL_GROUPS,
-      boardStatus: navigation?.boardStatus === "archived" ? "archived" : "active",
-      section: navigation?.section === "tree" ? "tree" : "board",
-      networkCardId: null,
-      view: readView(),
+      boardStatus: !wasNetwork && navigation?.boardStatus === "archived" ? "archived" : "active",
+      canvasTarget: null,
+      revealedCardId: null,
+      outlineVisit: 0,
+      view: wasNetwork ? "canvas" : savedView,
       noteErrors: {},
       query: "",
       composer: "",
@@ -790,21 +1189,31 @@
     function getSnapshot() {
       return state;
     }
+    const replica = createBoardReplica({
+      readBoard,
+      state: getSnapshot,
+      snapshot: acceptBoard,
+      publish: (patch) => set(patch, true),
+      errorMessage: (error) => error ? messageOf(error) : tr("errBoardFormat")
+    });
+    const { load } = replica;
+    const { findCard, getNodesFor, getThreadsFor, getBoardTree } = createBoardModel(getSnapshot);
     function subscribe(listener) {
       listeners.add(listener);
       return () => listeners.delete(listener);
     }
     let composerAttempt, disposed = false;
-    function set(patch) {
+    function set(patch, fromReplica = false) {
       if (disposed) return;
       if (patch.composer === "" && state.composer !== "") composerAttempt = void 0;
-      if (boardETag && boardTables.some((key) => Object.hasOwn(patch, key) && patch[key] !== state[key])) boardETag = void 0;
-      state = { ...state, ...patch };
+      if (!fromReplica && boardTables.some((key) => Object.hasOwn(patch, key) && patch[key] !== state[key])) replica.invalidate();
+      const scopeChanged = state.revealedCardId && ["query", "groupFilter", "view", "boardStatus"].some((key) => Object.hasOwn(patch, key) && patch[key] !== state[key]);
+      state = { ...state, ...scopeChanged ? { revealedCardId: null, canvasTarget: null } : {}, ...patch };
       for (const listener of [...listeners]) listener();
     }
     function useStore(select = getSnapshot) {
-      const read2 = () => select(state);
-      return React.useSyncExternalStore(subscribe, read2, read2);
+      const read = () => select(state);
+      return React.useSyncExternalStore(subscribe, read, read);
     }
     const operations = createOperations((snapshot) => set({ operations: snapshot }));
     const cardKey = (id) => "card:" + id;
@@ -879,31 +1288,33 @@
       if (state.deleteTarget) set({ deleteTarget: null });
     }
     function isCurrentDetail(version, cardId) {
-      return version === navigationVersion && state.section === "board" && state.openCardId === cardId;
+      return version === navigationVersion && state.openCardId === cardId;
     }
     function navigate(patch) {
       navigationVersion++;
       set({ drawerError: null, ...patch });
-      const { section, boardStatus } = state;
+      const { view, boardStatus } = state;
       try {
-        window.sessionStorage.setItem(navigationKey, JSON.stringify({ section, boardStatus }));
+        window.sessionStorage.setItem(navigationKey, JSON.stringify({ view, boardStatus }));
       } catch {
       }
     }
-    function openNetwork(cardId = null) {
+    function openCanvas(cardId = null, nodeId = cardId) {
+      const previous = state.canvasReturn;
+      let target = cardId ? { cardId, nodeId } : null;
+      if (previous && previous.cardId === cardId && previous.nodeId === nodeId) {
+        target = previous.canvasView ? previous : null;
+      }
       navigate({
-        section: "tree",
-        networkCardId: cardId,
-        openCardId: state.view === "split" ? state.openCardId : null,
-        drawerEdit: null,
-        outlineTarget: null
+        ...closedDetail,
+        view: "canvas",
+        boardStatus: "active",
+        revealedCardId: cardId,
+        canvasTarget: target
       });
     }
     function changeBoardStatus(boardStatus) {
-      navigate({ section: "board", boardStatus, query: "", ...closedDetail });
-    }
-    function showBoard() {
-      navigate({ section: "board" });
+      navigate({ boardStatus, query: "", canvasTarget: null, ...closedDetail });
     }
     let toastTimer = null;
     function showToast(message, actionLabel, action, cardId) {
@@ -920,6 +1331,11 @@
         if (a.updatedAt === b.updatedAt) return a.id < b.id ? 1 : -1;
         return a.updatedAt < b.updatedAt ? 1 : -1;
       });
+    }
+    function canInsertAfter(write) {
+      if (!write || replica.sameGeneration(write)) return true;
+      void load({ background: true, force: true });
+      return false;
     }
     function upsert(card, allowInsert = false) {
       const existing = findCard(card.id);
@@ -973,17 +1389,17 @@
       });
       return next.length === state.archiveOperations.length && next.every((row, i) => row === state.archiveOperations[i]) ? state.archiveOperations : next;
     }
-    let readOrder = 0, lastAcceptedRead = 0, archiveFacts = {};
-    function acceptBoard(data, initial, etag, order) {
+    let archiveFacts = {};
+    function acceptBoard(data, initial, readOrder) {
       if (!Array.isArray(data?.cards) || ["threads", "groups", "positions", "edges", "deletions", "archiveOperations"].some(
         (field) => data[field] !== void 0 && !Array.isArray(data[field])
       )) {
         throw new Error(tr("errBoardFormat"));
       }
-      if (order < lastAcceptedRead) return;
-      lastAcceptedRead = order;
       archiveFacts = { archiveOperations: data.archiveOperations, nativeArchiveStatus: data.nativeArchiveStatus };
-      const cards = sortCards(reconcileRead(data.cards, initial.cards, state.cards));
+      const mergedCards = reconcileRead(data.cards, initial.cards, state.cards);
+      const sorted = mergedCards === state.cards ? mergedCards : sortCards(mergedCards);
+      const cards = sorted === state.cards || sorted.length === state.cards.length && sorted.every((card, i) => card === state.cards[i]) ? state.cards : sorted;
       const canCacheSnapshot = boardTables.every((key) => initial[key] === state[key]);
       const lostOpenCard = state.openCardId && !cards.some((card) => card.id === state.openCardId);
       if (lostOpenCard) navigationVersion++;
@@ -1000,34 +1416,18 @@
         archiveOperations: hostArchives(data),
         kinds: Array.isArray(data?.kinds) && data.kinds.length > 0 ? data.kinds : KINDS.slice(),
         ...groupState(reconcileRead(data.groups ?? DEFAULT_GROUPS, initial.groups, state.groups))
-      });
-      boardETag = canCacheSnapshot ? etag : void 0;
+      }, true);
       for (const [id, target] of archiveTargets) {
         const outcome = archiveOutcomeFor(target, archiveRow(target), data);
         if (outcome === "confirmed" || outcome === "missing") rememberArchive(id, target);
         else if (outcome !== "unknown" && outcome !== state.archiveChecks[id]?.outcome) rememberArchive(id, target, outcome);
       }
-    }
-    let latestRead = 0;
-    async function load({ background = false, signal } = {}) {
-      if (background && state.phase === "loading") return;
-      const request = ++latestRead;
-      const order = ++readOrder;
-      const initial = state;
-      if (!background) set({ phase: "loading", error: null });
-      try {
-        const result = await readBoard(boardETag, signal);
-        if (request !== latestRead || order < lastAcceptedRead || signal?.aborted) return;
-        if (result.unchanged) {
-          if (state.phase !== "ready") set({ phase: "ready", error: null });
-          return;
-        }
-        acceptBoard(result.data, initial, result.etag, order);
-      } catch (error) {
-        if (request === latestRead && order >= lastAcceptedRead && !signal?.aborted && (!background || !state.cards.length)) {
-          set({ phase: "error", error: messageOf(error) });
-        }
+      for (const [id, intent] of pendingPlacements) {
+        if (readOrder <= intent.after) continue;
+        pendingPlacements.delete(id);
+        queueMicrotask(() => placeCreatedCard(id, intent.placement));
       }
+      return canCacheSnapshot;
     }
     function send(verb, payload, ifRev) {
       const body = { verb, payload, ifRev };
@@ -1072,9 +1472,7 @@
       }
       const ids = new Set(data.deletedNodeIds);
       const removed = (end) => end.cardId === cardId && (data.deletedCard || ids.has(end.nodeId));
-      latestRead++;
-      lastAcceptedRead = ++readOrder;
-      boardETag = void 0;
+      replica.supersede();
       set({
         cards: data.deletedCard ? state.cards.filter((card) => card.id !== cardId) : state.cards,
         threads: state.threads.filter((row) => row.cardId !== cardId || !data.deletedCard && !ids.has(row.id)),
@@ -1087,48 +1485,52 @@
       await load({ background: true });
       return data;
     }
-    function mergePosition(position) {
-      const prior = state.positions.find((record) => record.id === position.id);
-      if (!prior || prior.rev < position.rev) {
-        set({ positions: [...state.positions.filter((record) => record.id !== position.id), position] });
-      }
-    }
     function moveCard(id, x, y, ifRev) {
       return cardWrite([id], "moveCard", () => placeCard(id, x, y, ifRev));
     }
+    function placeCreatedCard(id, placement) {
+      const card = findCard(id);
+      if (!disposed && card?.status === "active" && !card.pendingAction && !state.positions.some((row) => row.id === id)) {
+        void moveCard(id, placement.x, placement.y, 0);
+      }
+    }
     async function placeCard(id, x, y, ifRev) {
+      const write = replica.beginWrite();
       try {
         const result = await send("moveCard", { id, x, y }, ifRev);
         if (result?.position?.id !== id || !Number.isInteger(result.position.rev)) throw new Error(tr("errIncompleteResponse"));
-        mergePosition(result.position);
+        if (!replica.acceptRow("positions", result.position, write)) await load({ background: true, force: true });
       } catch (error) {
-        if (error.data?.position?.id === id) mergePosition(error.data.position);
-        else void load({ background: true });
+        if (error.data?.position?.id === id) replica.acceptRow("positions", error.data.position, write);
+        await load({ background: true, force: true });
         showToast(error.code === "stale_revision" ? tr("canvasConflict") : messageOf(error), null, null);
       }
     }
     async function changeEdge(verb, a, b, expectedRev, directed) {
+      const write = replica.beginWrite();
       const same2 = (p, q) => p.cardId === q.cardId && p.nodeId === q.nodeId;
       const prior = state.edges.find((edge) => edge.directed === directed && (same2(edge.a, a) && same2(edge.b, b) || !directed && same2(edge.a, b) && same2(edge.b, a)));
-      function accept(edge) {
-        if (!edge || state.edges.some((row) => row.id === edge.id && row.rev >= edge.rev)) return;
-        set({ edges: [...state.edges.filter((row) => row.id !== edge.id), edge] });
-      }
       try {
         const result = await send(verb, { a, b, directed }, expectedRev ?? prior?.rev ?? 0);
         if (!result?.ok || typeof result.changed !== "boolean" || !Object.hasOwn(result, "edge") || result.changed && !Number.isSafeInteger(result.edge?.rev)) throw new Error(tr("errIncompleteResponse"));
         if (result.edge && result.edge.directed !== directed) {
-          void load({ background: true });
+          await load({ background: true, force: true });
           throw new Error(tr("netUpdateHost"));
         }
-        accept(result.edge);
+        if (result.edge && !replica.acceptRow("edges", result.edge, write)) {
+          await load({ background: true, force: true });
+          return null;
+        }
         return result;
       } catch (error) {
-        accept(error.data?.edge);
+        if (error.data?.edge) replica.acceptRow("edges", error.data.edge, write);
         if (error.code === "edge_type_conflict") {
-          for (const conflict of error.data.conflicts ?? []) accept(conflict);
-          void load({ background: true });
+          for (const conflict of error.data.conflicts ?? []) replica.acceptRow("edges", conflict, write);
+          await load({ background: true, force: true });
           showToast(tr(directed ? "netTypeConflictDirected" : "netTypeConflictUndirected"));
+        } else if (error.code === "stale_revision") {
+          await load({ background: true, force: true });
+          showToast(tr("netChangedElsewhere"));
         } else {
           showToast(messageOf(error));
         }
@@ -1152,6 +1554,7 @@
       }
     }
     async function createNote() {
+      const write = replica.beginWrite();
       const draft = state.composer;
       const kind = state.composerKind;
       const version = navigationVersion;
@@ -1169,9 +1572,12 @@
         if (!data?.ok || !data.card?.id) throw new Error(tr("errIncompleteResponse"));
         const sameAttempt = composerAttempt === attempt;
         if (sameAttempt) composerAttempt = void 0;
-        upsert(data.card, true);
-        if (placement && data.card.status === "active" && !data.card.pendingAction && !state.positions.some((p) => p.id === data.card.id)) {
-          void moveCard(data.card.id, placement.x, placement.y, 0);
+        if (replica.sameGeneration(write)) upsert(data.card, true);
+        if (findCard(data.card.id)) {
+          if (placement) placeCreatedCard(data.card.id, placement);
+        } else {
+          if (placement) pendingPlacements.set(data.card.id, { after: replica.ticket().order, placement });
+          void load({ background: true, force: true });
         }
         if (!sameAttempt || state.composer !== draft || state.composerKind !== kind && !resetGroup(kind)) return;
         set({ composer: "", error: null });
@@ -1190,46 +1596,17 @@
         set({ error: error.code === "card_create_retired" ? tr("composerAlreadyDeleted") : messageOf(error) });
       }
     }
-    function findCard(cardId) {
-      return state.cards.find((card) => card.id === cardId) ?? null;
-    }
-    let indexedThreads;
-    let threadsByCard;
-    let sessionsByCard;
-    function indexThreads() {
-      if (indexedThreads !== state.threads) {
-        threadsByCard = /* @__PURE__ */ new Map();
-        sessionsByCard = /* @__PURE__ */ new Map();
-        for (const thread of state.threads) {
-          if (!threadsByCard.has(thread.cardId)) threadsByCard.set(thread.cardId, []);
-          threadsByCard.get(thread.cardId).push(thread);
-          if (thread.sessionId) {
-            if (!sessionsByCard.has(thread.cardId)) sessionsByCard.set(thread.cardId, []);
-            sessionsByCard.get(thread.cardId).push(thread);
-          }
-        }
-        indexedThreads = state.threads;
-      }
-    }
-    const emptyThreads = Object.freeze([]);
-    function getNodesFor(cardId) {
-      indexThreads();
-      return threadsByCard.get(cardId) ?? emptyThreads;
-    }
-    function getThreadsFor(cardId) {
-      indexThreads();
-      return sessionsByCard.get(cardId) ?? emptyThreads;
-    }
-    function openCard(cardId, outlineTarget = null, clearQuery = false) {
+    function openCard(cardId, outlineTarget = null, canvasView = null) {
       const card = findCard(cardId);
       if (!card) return;
       navigate({
-        section: "board",
         boardStatus: card.status,
-        ...clearQuery ? { query: "" } : {},
-        ...outlineTarget && state.groupFilter !== ALL_GROUPS && state.groupFilter !== cardGroupId(card, state.groups) ? groupFilterState(ALL_GROUPS) : {},
+        canvasTarget: null,
+        canvasReturn: state.view === "canvas" ? { cardId, nodeId: outlineTarget?.nodeId ?? cardId, canvasView } : null,
+        ...outlineTarget && state.view !== "canvas" && state.groupFilter !== ALL_GROUPS && state.groupFilter !== cardGroupId(card, state.groups) ? groupFilterState(ALL_GROUPS) : {},
         openCardId: cardId,
         outlineTarget,
+        outlineVisit: outlineTarget ? state.outlineVisit + 1 : state.outlineVisit,
         detailTab: outlineTarget || state.view === "split" && state.detailTab === "outline" ? "outline" : "overview",
         drawerEdit: null,
         discussDraft: "",
@@ -1292,31 +1669,33 @@
         set({ drawerError: messageOf(error) });
       }
     }
-    function setThread(thread, allowInsert = false) {
+    function setThread(thread, allowInsert = false, write) {
       const existing = state.threads.find((item) => item.id === thread.id);
-      if (!existing && !allowInsert || !findCard(thread.cardId) || existing?.rev > thread.rev) return;
+      if (!findCard(thread.cardId) || !existing && (!allowInsert || !canInsertAfter(write)) || existing?.rev > thread.rev) return;
       set({ threads: [thread, ...state.threads.filter((item) => item.id !== thread.id)] });
     }
     async function createIdeaNode(cardId, parentThreadId, title, nodeId) {
+      const write = replica.beginWrite();
       const data = await send("createNode", { id: cardId, parentThreadId: parentThreadId ?? cardId, title, nodeId });
-      setThread(data.thread, true);
+      setThread(data.thread, true, write);
       return data.thread;
     }
-    function applyBinding(data) {
+    function applyBinding(data, write) {
       if (data?.card) upsert(data.card);
-      if (data?.thread) setThread(data.thread, true);
+      if (data?.thread) setThread(data.thread, true, write);
     }
     async function chatWithNode(cardId, nodeId, message, isCurrent = () => true) {
+      const write = replica.beginWrite();
       const version = navigationVersion;
       const tabVersion = detailTabVersion;
       let data;
       try {
         data = await post(ROUTES.discuss, { cardId, nodeId, message });
       } catch (error) {
-        applyBinding(error.data);
+        applyBinding(error.data, write);
         throw error;
       }
-      applyBinding(data);
+      applyBinding(data, write);
       if (isCurrentDetail(version, cardId) && tabVersion === detailTabVersion && isCurrent()) {
         if (!openSession(data.sessionId)) throw new Error(state.drawerError);
       } else {
@@ -1377,10 +1756,9 @@
       const { kind, record, action } = target;
       const cardId = kind === "card" ? record.id : record.cardId;
       const version = navigationVersion;
-      let initial = state, order = checking ? ++readOrder : 0;
+      let read = checking ? replica.ticket() : void 0;
       function beginCheck() {
-        initial = state;
-        order = ++readOrder;
+        read = replica.ticket();
         handle.setPhase("confirming");
       }
       const ids = kind === "card" ? getThreadsFor(cardId).map((row) => row.sessionId) : [record.sessionId].filter(Boolean);
@@ -1392,8 +1770,7 @@
           onWriteEnd: (confirmed) => stopNavigation?.(!confirmed)
         });
         if (handle.signal.aborted || result.outcome === "cancelled") return;
-        const superseded = result.snapshot && order < lastAcceptedRead;
-        if (result.snapshot && !superseded) acceptBoard(result.snapshot, initial, void 0, order);
+        const superseded = result.snapshot && !replica.acceptArchive(result.snapshot, read);
         const current = archiveRow(target);
         if (!current || current.cardId !== record.cardId || kind !== "card" && current.sessionId !== record.sessionId) {
           rememberArchive(cardId, target);
@@ -1558,6 +1935,7 @@
       saveAttempts();
     }
     async function submitDiscussion() {
+      const write = replica.beginWrite();
       const card = findCard(state.openCardId);
       const draft = state.discussDraft;
       const message = draft.trim();
@@ -1581,7 +1959,7 @@
         if (forking) payload.sourceThreadId = sourceThreadId;
         const data = await post(ROUTES.discuss, payload);
         if (!data?.sessionId || typeof data.sessionId !== "string") throw new Error(tr("errIncompleteResponse"));
-        applyBinding(data);
+        applyBinding(data, write);
         forgetAttempt(operationId);
         if (isCurrentDetail(version, card.id) && state.discussDraft === draft && state.forkThreadId === sourceThreadId) {
           set({ discussDraft: "", discussMode: "new", forkThreadId: null });
@@ -1592,7 +1970,7 @@
         }
         showToast(tr("discussionStarted"), tr("openDiscussion"), () => openSession(data.sessionId));
       } catch (error) {
-        applyBinding(error.data);
+        applyBinding(error.data, write);
         if (isCurrentDetail(version, card.id)) set({ drawerError: messageOf(error) });
         else showToast(messageOf(error), null, null);
         if (error?.data?.sessionId) {
@@ -1604,6 +1982,7 @@
       }
     }
     async function recoverDiscussion(card, recovery) {
+      const write = replica.beginWrite();
       const pending = card.pendingDiscussion;
       if (!pending || findCard(card.id)?.pendingDiscussion?.operationId !== pending.operationId) return;
       set({ drawerError: null });
@@ -1612,19 +1991,21 @@
         if (data?.card?.id !== card.id || recovery === "resume" && typeof data.sessionId !== "string") {
           throw new Error(tr("errIncompleteResponse"));
         }
-        applyBinding(data);
+        applyBinding(data, write);
         forgetAttempt(pending.operationId);
         if (data.sessionId) showToast(tr("discussionRecovered"), tr("openDiscussion"), () => openSession(data.sessionId));
       } catch (error) {
-        applyBinding(error.data);
+        applyBinding(error.data, write);
         showToast(messageOf(error), null, null);
       }
     }
     function disposeOperations() {
       if (disposed) return;
+      pendingPlacements.clear();
       archiveTargets.clear();
       set({ archiveChecks: /* @__PURE__ */ Object.create(null), archiveOperations: [] });
       operations.dispose();
+      replica.dispose();
       disposed = true;
       clearTimeout(toastTimer);
       stopArchiveNavigation(clientServices);
@@ -1634,14 +2015,15 @@
       useStore,
       set,
       load,
+      showToast,
       getNodesFor,
       getThreadsFor,
+      getBoardTree,
       findCard,
       readLatestTurn,
       changeView,
       changeBoardStatus,
-      showBoard,
-      openNetwork,
+      openCanvas,
       leavePage,
       openCard,
       closeDrawer,
@@ -1790,7 +2172,7 @@
       }
     };
   }
-  function createContentView(React, { read: read2 = readNoteBlocks, registry = new BlockRenderers() } = {}) {
+  function createContentView(React, { read = readNoteBlocks, registry = new BlockRenderers() } = {}) {
     const h = React.createElement;
     if (!registry.get("text")) {
       registry.register("text", ({ block, preview }) => h("p", { className: preview ? "cb-note-body" : "cb-drawer-text" }, block.text));
@@ -1834,7 +2216,7 @@
       );
     }
     return function CardBody({ body = "", blocks = [], preview = false }) {
-      const note = read2(body);
+      const note = read(body);
       const visible = preview ? note.slice(0, 1) : note;
       const stored = preview ? blocks.slice(0, note.length ? 0 : 1) : blocks;
       return h(
@@ -1846,99 +2228,12 @@
     };
   }
 
-  // src/shared/node-tree.js
-  function cardRoot(card, thread = null) {
-    return {
-      id: card.id,
-      cardId: card.id,
-      kind: "root",
-      title: card.title,
-      card,
-      thread,
-      parent: null,
-      children: [],
-      depth: 0
-    };
+  // src/client/board-tree.js
+  function isArchivedNode(node) {
+    return Boolean(node.thread?.archivedAt) && !pendingThreadAction(node.thread);
   }
-  function buildNodeTree(card, threads) {
-    const root = cardRoot(card);
-    const nodes = /* @__PURE__ */ new Map([[root.id, root]]);
-    const bySession = /* @__PURE__ */ new Map();
-    for (const thread of threads) {
-      if (thread.cardId !== card.id) continue;
-      let node;
-      if (thread.id === root.id) {
-        node = root;
-        root.thread = thread;
-        if (thread.kind !== "root" || thread.parentThreadId !== void 0) root.parentIssue = "invalidRoot";
-      } else {
-        node = {
-          id: thread.id,
-          cardId: card.id,
-          kind: thread.kind,
-          title: thread.title,
-          card: null,
-          thread,
-          parent: null,
-          children: [],
-          depth: 0
-        };
-        nodes.set(node.id, node);
-      }
-      if (thread.sessionId) {
-        bySession.set(thread.sessionId, bySession.has(thread.sessionId) ? null : node);
-      }
-    }
-    for (const node of nodes.values()) {
-      if (node === root) continue;
-      const { parentThreadId, parentSessionId } = node.thread;
-      const explicit = nodes.get(parentThreadId);
-      const legacy = bySession.get(parentSessionId);
-      if (parentThreadId !== void 0 && !explicit) node.parentIssue = "missing";
-      else if (!explicit && legacy === null) node.parentIssue = "ambiguousSession";
-      node.parent = explicit || legacy || root;
-    }
-    const resolved = /* @__PURE__ */ new Set([root]);
-    for (const node of nodes.values()) {
-      if (resolved.has(node)) continue;
-      const visiting = /* @__PURE__ */ new Set();
-      let cursor = node;
-      while (!resolved.has(cursor)) {
-        if (visiting.has(cursor)) {
-          let first = cursor;
-          for (let member = cursor.parent; member !== cursor; member = member.parent) {
-            if (member.id < first.id) first = member;
-          }
-          first.parent = root;
-          first.parentIssue = "cycle";
-          break;
-        }
-        visiting.add(cursor);
-        cursor = cursor.parent;
-      }
-      for (const visited of visiting) resolved.add(visited);
-    }
-    for (const node of nodes.values()) node.parent?.children.push(node);
-    for (const node of nodes.values()) {
-      node.children.sort((a, b) => (a.thread.createdAt || "").localeCompare(b.thread.createdAt || "") || a.id.localeCompare(b.id));
-    }
-    for (const node of walkSubtree(root)) if (node.parent) node.depth = node.parent.depth + 1;
-    return { root, nodes };
-  }
-  function nodePath(node) {
-    const path = [];
-    for (let ancestor = node; ancestor; ancestor = ancestor.parent) path.push(ancestor);
-    return path.reverse();
-  }
-  function* walkSubtree(node, collapsed) {
-    const stack = [node];
-    while (stack.length) {
-      const current = stack.pop();
-      yield current;
-      if (!collapsed?.has(current.id)) {
-        for (let i = current.children.length - 1; i >= 0; i--) stack.push(current.children[i]);
-      }
-    }
+  function activeChildren(node) {
+    return node.children.filter((child) => !isArchivedNode(child));
   }
 
   // src/client/views/operation-status.js
@@ -2095,21 +2390,55 @@
       const message = error;
       return message ? h("p", { className: "cb-note-error", role: "alert" }, message) : null;
     }
-    function NoteCard({ card, threads, busy, canMove, error, timeLabel, localeKey, groupId, groupName, compact = false, canvas = false, current = false }) {
-      const node = cardRoot(card, threads.find((thread) => thread.id === card.id));
+    function OutlineButton({ card }) {
+      const count = activeChildren(controller.getBoardTree(card).root).length;
+      if (!count) return null;
+      return h(
+        "button",
+        {
+          type: "button",
+          className: "cb-child-count",
+          "data-child-outline": card.id,
+          title: tr("treeOutline"),
+          onClick: () => openCard(card.id, { cardId: card.id, nodeId: card.id })
+        },
+        tr("childCount").replace("{n}", String(count))
+      );
+    }
+    function NoteCard({
+      card,
+      threads,
+      busy,
+      canMove,
+      error,
+      timeLabel,
+      localeKey,
+      groupId,
+      groupName,
+      compact = false,
+      canvas = false,
+      current = false,
+      titleButton,
+      headerAction,
+      footerAction
+    }) {
       const activeThreads = threads.filter((thread) => thread.sessionId && !thread.archivedAt).length;
+      const activate = titleButton?.onClick ?? (() => {
+        if (!current) openCard(card.id);
+      });
+      const outline = !canvas && card.status === "active" && threads.length > 0 && h(OutlineButton, { card });
       return h(
         "article",
         {
-          "data-cb-card": node.id,
+          "data-cb-card": card.id,
           className: compact ? "cb-note cb-note-compact" : "cb-note",
           "data-current": current || void 0,
           style: { "--cb-kind": kindColor(groupId) },
-          "aria-label": node.title,
+          "aria-label": card.title,
           onClick: (event) => {
             const control = event.target.closest('button, a, input, select, textarea, label, summary, [contenteditable], [role="button"], [role="link"], [tabindex]');
             if (event.defaultPrevented || control && event.currentTarget.contains(control)) return;
-            if (!current) openCard(node.id);
+            activate();
           }
         },
         h(
@@ -2122,23 +2451,25 @@
               type: "button",
               className: "cb-note-open",
               "aria-current": current ? "true" : void 0,
-              onClick: () => {
-                if (!current) openCard(node.id);
-              }
-            }, node.title)
+              onClick: activate,
+              ...titleButton
+            }, card.title)
           ),
+          headerAction,
           (!canvas || canMove) && h(DragHandle, {
             canvas,
             label: tr(canvas ? "canvasMove" : "moveCard").replace("{title}", () => card.title)
           })
         ),
         !compact && (card.body || card.blocks?.length) ? h(NotePreview, { body: card.body, blocks: card.blocks, preview: true, localeKey }) : null,
+        compact && outline,
         !compact && h(NoteStatusError, { card, error }),
         h(CardOperationStatus, { card, compact: true }),
         h(
           "div",
           { className: "cb-note-foot" },
           h("span", { className: "cb-kind" }, groupName),
+          footerAction || !compact && outline,
           h("time", { dateTime: card.updatedAt }, timeLabel),
           activeThreads > 0 ? h("span", { className: "cb-thread-count" }, tr("threadCount").replace("{n}", String(activeThreads))) : null,
           !compact && card.status === "archived" && card.pendingAction !== "archive" && h(RestoreNoteButton, { card, className: "cb-icon-btn cb-note-restore", busy })
@@ -2221,9 +2552,13 @@
     archive: "M3.5 4.5h17v4h-17z M5 8.5v10a1.5 1.5 0 0 0 1.5 1.5h11a1.5 1.5 0 0 0 1.5-1.5v-10 M10 12.5h4",
     back: "m10 5-7 7 7 7 M3 12h17",
     refresh: "M20 9a8 8 0 1 0 .2 5 M20 4.5V9h-4.5",
+    versions: "M12 3v11m-4-4 4 4 4-4 M4 15v4a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-4",
     search: "M15.5 15.5 21 21 M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 0 1 15 0z",
     pencil: "m4 16-1 5 5-1L20 8l-4-4z M13.5 6.5l4 4",
     chevronDown: "m6 9 6 6 6-6",
+    chevronRight: "m9 6 6 6-6 6",
+    open: "M13 5h6v6 M19 5l-9 9 M9 5H6a1 1 0 0 0-1 1v12a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-3",
+    settings: "M3 7h6m4 0h8M3 17h10m4 0h4 M9 4v6h4V4z M13 14v6h4v-6z",
     grid: "M4 4h6.5v6.5H4z M13.5 4H20v6.5h-6.5z M4 13.5h6.5V20H4z M13.5 13.5H20V20h-6.5z",
     split: "M3 4.5h18v15H3z M14.5 4.5v15 M14.5 12H21",
     canvas: "M3 4h9v7H3z M14 8h7v7h-7z M6 15h6v5H6z",
@@ -2709,14 +3044,17 @@
         }, tr(tab === "outline" ? "treeOutline" : "cardOverview")))
       );
     }
-    function Drawer({ card, inline = false, onOpenNetwork, initialTarget, onTargetRead }) {
+    function Drawer({ card, inline = false, onOpenCanvas, initialTarget, onTargetRead }) {
       const s = useStore();
       const sheet = React.useRef(null);
       const closeButton = React.useRef(null);
       const cardId = card?.id;
       const outline = s.detailTab === "outline";
+      const [selectedNode, setSelectedNode] = React.useState(initialTarget?.nodeId ?? cardId);
+      const destination = outline ? selectedNode : cardId;
+      const returning = s.canvasReturn?.cardId === cardId && s.canvasReturn.nodeId === destination;
       const [hasOpenedOutline, setHasOpenedOutline] = React.useState(outline);
-      const fromGraph = React.useRef(Boolean(initialTarget));
+      const fromNode = React.useRef(Boolean(initialTarget));
       function changeTab(tab) {
         if (tab === "outline") setHasOpenedOutline(true);
         controller.changeDetailTab(tab);
@@ -2726,11 +3064,14 @@
         if (inline || !panel) return;
         const doc = panel.ownerDocument;
         const board = controller.elements.board;
-        const opener = board?.querySelector('[data-cb-card="' + CSS.escape(cardId) + '"] .cb-note-open');
-        if (!fromGraph.current) closeButton.current.focus({ preventScroll: true });
+        const tile = board?.querySelector('[data-cb-card="' + CSS.escape(cardId) + '"]');
+        const origin = initialTarget?.nodeId;
+        const nodeOpener = origin && (board?.querySelector('[data-canvas-open="' + CSS.escape(cardId + "/" + origin) + '"]') || origin === cardId && tile?.querySelector("[data-child-outline]"));
+        const opener = nodeOpener || tile?.querySelector(".cb-note-open");
+        if (!fromNode.current) closeButton.current.focus({ preventScroll: true });
         return () => {
           const next = getSnapshot();
-          if (next.section !== "board" || next.view === "split" || next.openCardId !== null || !board?.isConnected) return;
+          if (next.canvasTarget || next.view === "split" || next.openCardId !== null || !board?.isConnected) return;
           if (doc.activeElement !== doc.body && !panel.contains(doc.activeElement)) return;
           const nextFocus = opener?.isConnected ? opener : board.querySelector(".cb-note-open") || board.closest(".cb-root")?.querySelector(".cb-search");
           nextFocus?.focus({ preventScroll: true });
@@ -2809,7 +3150,11 @@
               "div",
               { className: "cb-note-tools" },
               h(DetailTabs, { card, outline, onChange: changeTab }),
-              card.status === "active" && h("button", { type: "button", className: "cb-btn", onClick: () => onOpenNetwork(card.id) }, tr("openNetwork")),
+              card.status === "active" && h("button", {
+                type: "button",
+                className: "cb-btn",
+                onClick: () => onOpenCanvas(card.id, destination)
+              }, tr(returning ? "backToCanvas" : "openCanvas")),
               h(CardActions, { key: card.id, card, busy, showStatusAction: !retryInStatus, hasSessions: threads.some((thread) => thread.sessionId) })
             ),
             h(NoteStatusError, { card, error: s.noteErrors[card.id] }),
@@ -2825,7 +3170,7 @@
                 id: "cb-panel-outline-" + card.id,
                 "aria-labelledby": "cb-tab-outline-" + card.id
               },
-              (outline || hasOpenedOutline) && h(IdeaTree, { card, threads: nodes, active: outline, initialTarget, onTargetRead })
+              (outline || hasOpenedOutline) && h(IdeaTree, { key: s.outlineVisit, card, threads: nodes, active: outline, initialTarget, onTargetRead, onSelectNode: setSelectedNode })
             ),
             h(
               "div",
@@ -3190,24 +3535,36 @@
   var groups_default = '.cb-group-picker { min-width: 0; max-width: min(100%, 17rem); }\n.cb-group-trigger { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n.cb-group-pop {\n  position: fixed; inset: auto; z-index: 40; margin: 0; box-sizing: border-box;\n  width: 260px; padding: 10px; overflow: auto; overscroll-behavior: contain;\n  border: 1px solid var(--dsw-alias-border-l2); border-radius: 12px;\n  color: var(--dsw-alias-label-primary); background: var(--cb-surface);\n  box-shadow: 0 6px 22px color-mix(in srgb,var(--dsw-alias-label-primary) 15%,transparent);\n  font: inherit;\n}\n.cb-group-pop strong { display: block; margin: 2px 6px 6px; }\n.cb-group-option { display: flex; align-items: center; gap: 6px; width: 100%; text-align: start;\n  min-height: 34px; padding: 4px 8px; border: 0; border-radius: 6px; background: none; color: inherit; font: inherit; overflow-wrap: anywhere; }\n.cb-group-option:hover, .cb-group-option[aria-selected="true"] { background: var(--cb-tonal); }\n.cb-group-name { flex: 1; }\n.cb-group-footer { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; padding-top: 8px; margin-top: 6px; border-top: 1px solid var(--dsw-alias-border-l1); }\n.cb-group-field { display: grid; gap: 4px; }\n.cb-group-field input { width: 100%; box-sizing: border-box; font: inherit; }\n.cb-group-pop p { margin: 8px 2px; overflow-wrap: anywhere; }\n.cb-group-pop [role="alert"] { color: var(--dsw-alias-state-error-primary, var(--dsw-alias-label-primary)); }\n@media (pointer: coarse) { .cb-group-option, .cb-group-footer button { min-height: 44px; } }\n';
 
   // src/client/board-refresh.js
-  function watchBoard(load, { page = document, host = window, interval = 15e3 } = {}) {
+  function watchBoard(load, {
+    page = document,
+    host = window,
+    interval = 15e3,
+    verifyInterval = 3e5,
+    now = Date.now,
+    random = Math.random
+  } = {}) {
     let timer;
     let request;
     let active = true;
-    function schedule() {
+    const nextCheck = () => now() + verifyInterval * (0.8 + random() * 0.2);
+    let verifyAt = nextCheck();
+    function schedule(live) {
       clearTimeout(timer);
-      if (active && page.visibilityState !== "hidden") timer = setTimeout(refresh, interval);
+      if (active && page.visibilityState !== "hidden") timer = setTimeout(refresh, live ? 0 : interval);
     }
     async function refresh() {
       if (!active || request || page.visibilityState === "hidden") return;
       const current = new AbortController();
       request = current;
+      let live = false;
+      const force = now() >= verifyAt;
+      if (force) verifyAt = nextCheck();
       try {
-        await load({ background: true, signal: current.signal });
+        live = await load({ background: true, signal: current.signal, watch: true, force });
       } finally {
         if (request === current) {
           request = null;
-          schedule();
+          schedule(live);
         }
       }
     }
@@ -3216,10 +3573,17 @@
         clearTimeout(timer);
         request?.abort();
         request = null;
-      } else void refresh();
+      } else reconnect();
+    }
+    function reconnect() {
+      verifyAt = 0;
+      request?.abort();
+      request = null;
+      void refresh();
     }
     page.addEventListener("visibilitychange", visibilityChanged);
     host.addEventListener("focus", refresh);
+    host.addEventListener("online", reconnect);
     void refresh();
     return () => {
       active = false;
@@ -3227,6 +3591,7 @@
       request?.abort();
       page.removeEventListener("visibilitychange", visibilityChanged);
       host.removeEventListener("focus", refresh);
+      host.removeEventListener("online", reconnect);
     };
   }
 
@@ -3244,7 +3609,7 @@
     function move(e) {
       if (e.pointerId !== pointer) return;
       update(e);
-      if (moved && !frame) frame = win.requestAnimationFrame(() => {
+      if (moved && paint && !frame) frame = win.requestAnimationFrame(() => {
         frame = 0;
         paint(x - startX, y - startY);
       });
@@ -3292,7 +3657,89 @@
     win.addEventListener("pointercancel", interrupted);
     win.addEventListener("keydown", escape, true);
     win.addEventListener("blur", stop);
-    return stop;
+    return { target, cancel: stop };
+  }
+  function createLinkPreview(pathRef, hits) {
+    let origin, target, pointer, frame;
+    function highlight(port) {
+      if (target === port) return;
+      target?.removeAttribute("data-link-target");
+      target = port;
+      target?.setAttribute("data-link-target", "");
+    }
+    function paint() {
+      frame = void 0;
+      const path = pathRef.current;
+      if (!origin?.isConnected || !path || !pointer) return;
+      const svg = path.ownerSVGElement.getBoundingClientRect();
+      const box = origin.getBoundingClientRect();
+      const x = box.x + box.width / 2 - svg.x, y = box.y + box.height / 2 - svg.y;
+      path.setAttribute("d", `M ${x} ${y} L ${pointer.x - svg.x} ${pointer.y - svg.y}`);
+      const ports = hits.at(pointer.x, pointer.y, pointer.type, origin.dataset.port ?? origin.dataset.linkSource);
+      highlight(ports.length === 1 ? ports[0] : null);
+    }
+    function repaint(anchor = origin) {
+      origin = anchor;
+      if (origin && pointer && frame === void 0) frame = requestAnimationFrame(paint);
+    }
+    function point(port, x, y, type) {
+      origin = port;
+      pointer = { x, y, type };
+      repaint();
+    }
+    function clear() {
+      if (frame !== void 0) cancelAnimationFrame(frame);
+      frame = void 0;
+      origin = pointer = null;
+      highlight(null);
+      pathRef.current?.removeAttribute("d");
+    }
+    return { point, clear, repaint };
+  }
+
+  // src/client/canvas-port-hit.js
+  function createPortHitTest(surface) {
+    let buckets;
+    const band = 64;
+    function measure(stage, bounds) {
+      buckets = /* @__PURE__ */ new Map();
+      for (const port of stage.querySelectorAll("[data-port]")) {
+        const box = port.getBoundingClientRect();
+        if (!box.width || !box.height) continue;
+        const x = box.x + box.width / 2 - bounds.x, y = box.y + box.height / 2 - bounds.y;
+        const item = { port, x, y, w: box.width, h: box.height };
+        const radius = Math.max(44, box.height) / 2;
+        for (let k = Math.floor((y - radius) / band); k <= Math.floor((y + radius) / band); k++) {
+          if (!buckets.has(k)) buckets.set(k, []);
+          buckets.get(k).push(item);
+        }
+      }
+    }
+    function at(clientX, clientY, pointerType, source) {
+      const stage = surface.current;
+      if (!stage) return [];
+      const doc = stage.ownerDocument;
+      const face = doc.elementFromPoint(clientX, clientY);
+      if (!stage.contains(face) || face.closest(".cb-canvas-proxies, .cb-canvas-prompt, dialog, nav")) return [];
+      if (face.closest("button, input, a, select") && !face.closest("[data-port]")) return [];
+      const bounds = stage.getBoundingClientRect();
+      if (!buckets) measure(stage, bounds);
+      const x = clientX - bounds.x, y = clientY - bounds.y;
+      const minimum = pointerType === "touch" || doc.defaultView.matchMedia("(pointer: coarse)").matches ? 44 : 24;
+      const slot = face.closest("[data-canvas-id]");
+      const matches = [];
+      for (const item of buckets.get(Math.floor(y / band)) || []) {
+        const p = item.port;
+        if (p.dataset.port === source || p.getAttribute("aria-disabled") === "true" || Math.abs(x - item.x) > Math.max(minimum, item.w) / 2 || Math.abs(y - item.y) > Math.max(minimum, item.h) / 2 || slot && !slot.contains(p)) continue;
+        const cx = Math.max(bounds.left + 1, Math.min(bounds.right - 1, bounds.left + item.x));
+        const cy = Math.max(bounds.top + 1, Math.min(bounds.bottom - 1, bounds.top + item.y));
+        if (doc.elementFromPoint(cx, cy)?.closest("[data-port]") === p) matches.push(p);
+      }
+      return matches;
+    }
+    return { at, invalidate() {
+      buckets = void 0;
+    } };
   }
 
   // src/client/canvas-camera.js
@@ -3303,6 +3750,24 @@
   function worldPoint(camera, point) {
     return { x: (point.x - camera.x) / camera.scale, y: (point.y - camera.y) / camera.scale };
   }
+  function rootRenderBounds(camera, width, height) {
+    const padding = 96, tile = 128;
+    const step = camera.scale * tile;
+    return {
+      left: Math.floor((-camera.x - padding) / step) * tile,
+      top: Math.floor((-camera.y - padding) / step) * tile,
+      right: Math.ceil((width - camera.x + padding) / step) * tile,
+      bottom: Math.ceil((height - camera.y + padding) / step) * tile
+    };
+  }
+  function rootsInBounds(cards, places, bounds, pinned) {
+    const mounted = cards.filter((card) => {
+      if (pinned.has(card.id)) return true;
+      const p = places.get(card.id);
+      return p.x < bounds.right && p.x + p.width > bounds.left && p.y < bounds.bottom && p.y + p.height > bounds.top;
+    });
+    return mounted.length >= cards.length * 0.8 ? cards : mounted;
+  }
   function zoomAt(camera, point, factor, minScale) {
     const scale = Math.max(Math.min(camera.scale, minScale), Math.min(3, camera.scale * factor));
     if (scale === camera.scale) return camera;
@@ -3311,7 +3776,7 @@
   }
   function paintCamera(world, label, camera) {
     world.style.transform = "translate(" + camera.x + "px," + camera.y + "px) scale(" + camera.scale + ")";
-    label.textContent = Math.round(camera.scale * 100) + "%";
+    if (label) label.textContent = Math.round(camera.scale * 100) + "%";
   }
   function ownsScroll(target, viewport) {
     if (target.closest('input, textarea, select, [contenteditable="true"], [data-native-wheel]')) return true;
@@ -3321,14 +3786,14 @@
     }
     return false;
   }
-  function watchCanvasWheel(viewport, zoom, busy, save2) {
+  function watchCanvasWheel(viewport, zoom, busy, save) {
     const win = viewport.ownerDocument.defaultView;
     let timer;
     function flush() {
       if (timer === void 0) return;
       win.clearTimeout(timer);
       timer = void 0;
-      save2();
+      save();
     }
     function wheel(event) {
       const mode = event.deltaMode, dy = event.deltaY;
@@ -3338,300 +3803,99 @@
       const unit = mode === 1 ? 16 : mode === 2 ? viewport.clientHeight : 1;
       const pixels = Math.max(-240, Math.min(240, dy * unit));
       zoom(Math.exp(-pixels * 2e-3), viewportPoint(viewport, event));
-      if (save2) {
+      if (save) {
         win.clearTimeout(timer);
         timer = win.setTimeout(flush, 140);
       }
     }
     viewport.addEventListener("wheel", wheel, { passive: false });
-    if (save2) win.addEventListener("pagehide", flush);
+    if (save) win.addEventListener("pagehide", flush);
     return () => {
       viewport.removeEventListener("wheel", wheel);
-      if (save2) win.removeEventListener("pagehide", flush);
+      if (save) win.removeEventListener("pagehide", flush);
       flush();
     };
   }
 
-  // src/client/views/free-canvas.js
-  var cardWidth = 244;
-  var cardHeight = 166;
-  var gap = 22;
-  var arrows = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
-  var byCreation = (a, b) => (a.order || 0) - (b.order || 0) || (a.createdAt || "").localeCompare(b.createdAt || "") || a.id.localeCompare(b.id);
-  function layout(cards, positions) {
-    const placed = new Map(positions.map((p) => [p.id, p]));
-    return new Map(cards.slice().sort(byCreation).map((card, i) => [card.id, placed.get(card.id) || {
-      id: card.id,
-      x: gap + i % 3 * (cardWidth + gap),
-      y: gap + Math.floor(i / 3) * (cardHeight + gap),
-      rev: 0,
-      z: 0
-    }]));
-  }
-  function cameraKey(scope) {
-    return "dsh-cardbench.canvas.camera.v1." + scope;
-  }
-  function readCamera(scope) {
-    try {
-      const camera = JSON.parse(window.sessionStorage.getItem(cameraKey(scope)));
-      if (Number.isFinite(camera?.x) && Number.isFinite(camera.y) && camera.scale > 0 && camera.scale <= 3) return camera;
-    } catch {
+  // src/client/network-model.js
+  var endpointKey = ({ cardId, nodeId }) => cardId + "/" + nodeId;
+  function markSameNames(siblings, labels2) {
+    if (siblings.length < 2) return;
+    const byTitle = /* @__PURE__ */ new Map();
+    for (const node of siblings) {
+      if (!byTitle.has(node.title)) byTitle.set(node.title, []);
+      byTitle.get(node.title).push(node);
     }
-    return { x: 0, y: 0, scale: 1 };
+    for (const [title, peers] of byTitle) {
+      if (peers.length < 2) continue;
+      const longest = peers.reduce((max, peer) => Math.max(max, peer.id.length), 0);
+      let width = 4;
+      while (width < longest && new Set(peers.map((peer) => peer.id.slice(-width))).size < peers.length) width++;
+      for (const peer of peers) {
+        let label = "[#" + peer.id.slice(-width) + "] " + title;
+        while (byTitle.has(label)) label = "#" + label;
+        labels2.set(peer, label);
+      }
+    }
   }
-  function createFreeCanvas({ React, tr, controller }) {
-    const h = React.createElement;
-    return function FreeCanvas({ cards, visible, renderNote, scope }) {
-      const positions = controller.useStore((state) => state.positions);
-      const places = React.useMemo(() => layout(cards, positions), [cards, positions]);
-      const surface = React.useRef(null);
-      const world = React.useRef(null);
-      const zoomLabel = React.useRef(null);
-      const camera = React.useRef(null);
-      if (!camera.current) camera.current = readCamera(scope);
-      const gesture = React.useRef(null);
-      const keyboardGrip = React.useRef(null);
-      const skipClick = React.useRef(false);
-      const [placing, setPlacing] = React.useState(null);
-      const [pending, setPending] = React.useState(() => /* @__PURE__ */ new Map());
-      const visibleKey = React.useMemo(() => visible.map((card) => card.id).sort().join("|"), [visible]);
-      function saveCamera() {
-        try {
-          window.sessionStorage.setItem(cameraKey(scope), JSON.stringify(camera.current));
-        } catch {
-        }
-      }
-      function displayCamera(next, save2 = false) {
-        camera.current = next;
-        paintCamera(world.current, zoomLabel.current, next);
-        if (save2) saveCamera();
-      }
-      function fit() {
-        const w = surface.current.clientWidth, height = surface.current.clientHeight;
-        let left = Infinity, right = -Infinity, top = Infinity, bottom = -Infinity;
-        for (const card of visible) {
-          const { x, y } = places.get(card.id);
-          left = Math.min(left, x);
-          right = Math.max(right, x + cardWidth);
-          top = Math.min(top, y);
-          bottom = Math.max(bottom, y + cardHeight);
-        }
-        const scale = Math.max(1e-5, Math.min(1, (w - 32) / (right - left), (height - 68) / (bottom - top)));
-        displayCamera({
-          x: (w - (right - left) * scale) / 2 - left * scale,
-          y: (height - 36 - (bottom - top) * scale) / 2 - top * scale,
-          scale
-        }, true);
-      }
-      function zoom(factor, point) {
-        const center = point || { x: surface.current.clientWidth / 2, y: surface.current.clientHeight / 2 };
-        displayCamera(zoomAt(camera.current, center, factor, 0.025), !point);
-      }
-      React.useLayoutEffect(() => {
-        displayCamera(camera.current);
-        const stopWheel = watchCanvasWheel(surface.current, zoom, () => Boolean(gesture.current), saveCamera);
-        return () => {
-          gesture.current?.();
-          stopWheel();
+  function buildNetwork(cards, edges, folded, getTree) {
+    const nodes = /* @__PURE__ */ new Map();
+    const cardsInOrder = cards.filter((card) => card.status === "active").sort((a, b) => (a.createdAt || "").localeCompare(b.createdAt || "") || a.id.localeCompare(b.id));
+    const labels2 = /* @__PURE__ */ new Map();
+    markSameNames(cardsInOrder, labels2);
+    const boxes = cardsInOrder.map((card) => {
+      const { root } = getTree(card);
+      const rows = [];
+      const stack = [{ node: root, parent: null, visibleAncestor: null, foldedInto: null }];
+      while (stack.length) {
+        const { node, parent, visibleAncestor, foldedInto } = stack.pop();
+        const pending = pendingThreadAction(node.thread);
+        const archived = isArchivedNode(node);
+        const endpoint2 = { cardId: card.id, nodeId: node.id };
+        const key = endpointKey(endpoint2);
+        const title = labels2.get(node === root ? card : node) ?? node.title;
+        const row = {
+          key,
+          endpoint: endpoint2,
+          node,
+          parent,
+          visibleAncestor,
+          title,
+          depth: node.depth,
+          archived,
+          writable: card.status === "active" && !card.pendingAction && !archived && !pending,
+          representative: foldedInto || key,
+          hasChildren: false
         };
-      }, [scope]);
-      React.useLayoutEffect(() => {
-        setPlacing(null);
-        const { x, y, scale } = camera.current;
-        const { clientWidth: w, clientHeight: height } = surface.current;
-        if (w && height && !visible.some((card) => {
-          const p = places.get(card.id);
-          return p.x * scale + x < w && (p.x + cardWidth) * scale + x > 0 && p.y * scale + y < height && (p.y + cardHeight) * scale + y > 0;
-        })) fit();
-        return () => gesture.current?.();
-      }, [visibleKey]);
-      React.useEffect(() => {
-        if (scope !== "active") return;
-        function placement() {
-          const { x, y, scale } = camera.current;
-          const stage = surface.current;
-          const left = Math.round((stage.clientWidth / 2 - x) / scale - cardWidth / 2);
-          const top = Math.round((stage.clientHeight / 2 - y) / scale - cardHeight / 2);
-          const all = [...places.values()];
-          for (let i = 0; ; i++) {
-            const px = left + i % 3 * (cardWidth + gap), py = top + Math.floor(i / 3) * (cardHeight + gap);
-            if (!all.some((p) => Math.abs(p.x - px) < cardWidth + 6 && Math.abs(p.y - py) < cardHeight + 6)) return { x: px, y: py };
-          }
+        const included = node === root || !archived;
+        if (included) {
+          nodes.set(key, row);
+          if (visibleAncestor) visibleAncestor.hasChildren = true;
+          if (!foldedInto) rows.push(row);
         }
-        controller.elements.canvasPlacement = placement;
-        return () => {
-          if (controller.elements.canvasPlacement === placement) controller.elements.canvasPlacement = null;
-        };
-      }, [places, scope]);
-      async function move(p, x, y) {
-        x = Math.round(x);
-        y = Math.round(y);
-        if (pending.has(p.id) || x === p.x && y === p.y) return;
-        setPending((current) => new Map(current).set(p.id, { x, y, rev: p.rev }));
-        try {
-          await controller.moveCard(p.id, x, y, p.rev);
-        } finally {
-          setPending((current) => {
-            const next = new Map(current);
-            next.delete(p.id);
-            return next;
-          });
+        const nextFold = foldedInto ?? (included && folded.has(key) ? key : null);
+        markSameNames(node.children, labels2);
+        for (let i = node.children.length - 1; i >= 0; i--) {
+          stack.push({ node: node.children[i], parent: row, visibleAncestor: included ? row : visibleAncestor, foldedInto: nextFold });
         }
       }
-      function onPointerDown(e) {
-        keyboardGrip.current = null;
-        skipClick.current = false;
-        if (placing || !e.isPrimary || e.button !== 0) return;
-        const grip = e.target.closest(".cb-drag-handle");
-        if (!grip && !e.target.classList.contains("cb-canvas-ground")) return;
-        const slot = grip?.closest("[data-canvas-id]");
-        const p = slot && places.get(slot.dataset.canvasId);
-        if (p && pending.has(p.id)) return;
-        gesture.current?.();
-        const from = camera.current;
-        const startX = e.clientX, startY = e.clientY;
-        function preview(dx, dy) {
-          if (slot) {
-            slot.dataset.held = "";
-            slot.style.transform = "translate(" + (p.x + dx / from.scale - slot.offsetLeft) + "px," + (p.y + dy / from.scale - slot.offsetTop) + "px)";
-          } else displayCamera({ ...from, x: from.x + dx, y: from.y + dy });
-        }
-        function clear() {
-          gesture.current = null;
-          if (slot) {
-            delete slot.dataset.held;
-            slot.style.removeProperty("transform");
-          }
-        }
-        gesture.current = trackCanvasGesture(e, grip || e.target, {
-          paint: preview,
-          finish(dx, dy, moved) {
-            clear();
-            skipClick.current = Boolean(p) || moved;
-            if (!moved) {
-              if (p) setPlacing(p);
-              return;
-            }
-            if (p) {
-              const bounds = surface.current.getBoundingClientRect();
-              const x = startX + dx, y = startY + dy;
-              if (x >= bounds.left && x <= bounds.right && y >= bounds.top && y <= bounds.bottom) {
-                void move(p, p.x + dx / from.scale, p.y + dy / from.scale);
-              }
-            } else displayCamera({ ...from, x: from.x + dx, y: from.y + dy }, true);
-          },
-          cancel() {
-            clear();
-            if (!slot && world.current) displayCamera(from);
-          }
-        });
-      }
-      function onClick(e) {
-        if (skipClick.current && e.detail) {
-          e.stopPropagation();
-          return;
-        }
-        if (e.target.closest(".cb-canvas-tools, .cb-canvas-prompt")) return;
-        if (placing) {
-          e.stopPropagation();
-          if (e.target.closest(".cb-drag-handle")?.closest("[data-canvas-id]")?.dataset.canvasId !== placing.id) {
-            const target = e.target.getBoundingClientRect();
-            const pointer = e.detail ? e : { clientX: target.left + target.width / 2, clientY: target.top + target.height / 2 };
-            const point = worldPoint(camera.current, viewportPoint(surface.current, pointer));
-            void move(placing, point.x - cardWidth / 2, point.y - 24);
-          }
-          setPlacing(null);
-        } else if (e.target.closest(".cb-drag-handle")) {
-          const id = e.target.closest("[data-canvas-id]").dataset.canvasId;
-          if (!pending.has(id)) setPlacing(places.get(id));
-        }
-      }
-      function reveal(control) {
-        const card = control.closest("[data-canvas-id]");
-        if (!card || gesture.current) return;
-        const clip = surface.current.getBoundingClientRect();
-        const cardBox = card.getBoundingClientRect();
-        const box = cardBox.width <= clip.width - 8 && cardBox.height <= clip.height - 8 ? cardBox : control.getBoundingClientRect();
-        const dx = Math.max(0, clip.left + 4 - box.left) - Math.max(0, box.right - clip.right + 4);
-        const dy = Math.max(0, clip.top + 4 - box.top) - Math.max(0, box.bottom - clip.bottom + 4);
-        if (dx || dy) {
-          const from = camera.current;
-          displayCamera({ ...from, x: from.x + dx, y: from.y + dy }, true);
-        }
-      }
-      React.useLayoutEffect(() => {
-        const grip = keyboardGrip.current;
-        if (!grip) return;
-        if (grip.isConnected && grip === grip.ownerDocument.activeElement) reveal(grip);
-        if (!pending.has(grip.closest("[data-canvas-id]")?.dataset.canvasId)) keyboardGrip.current = null;
-      }, [pending, places]);
-      function onKey(e) {
-        if (e.key === "Escape" && placing) {
-          e.preventDefault();
-          e.stopPropagation();
-          setPlacing(null);
-          return;
-        }
-        const delta = arrows[e.key];
-        const grip = e.target.closest(".cb-drag-handle");
-        if (!delta || !grip && e.target !== surface.current) return;
-        e.preventDefault();
-        const step = e.shiftKey ? 32 : 8;
-        if (grip) {
-          const p = places.get(grip.closest("[data-canvas-id]").dataset.canvasId);
-          keyboardGrip.current = grip;
-          setPlacing(null);
-          void move(p, p.x + delta[0] * step, p.y + delta[1] * step);
-        } else {
-          const from = camera.current;
-          displayCamera({ ...from, x: from.x - delta[0] * step * 3, y: from.y - delta[1] * step * 3 }, true);
-        }
-      }
-      const drawOrder = visible.slice().sort((a, b) => (places.get(a.id).z || 0) - (places.get(b.id).z || 0));
-      return h(
-        "div",
-        {
-          className: "cb-free-canvas",
-          ref: surface,
-          tabIndex: 0,
-          role: "region",
-          "aria-label": tr("canvasView"),
-          onPointerDown,
-          onKeyDown: onKey,
-          onFocusCapture: (e) => {
-            if (e.target.matches(":focus-visible")) reveal(e.target);
-          },
-          onClickCapture: onClick,
-          "data-placing": placing ? "" : void 0
-        },
-        h("div", { className: "cb-canvas-ground", "aria-hidden": true }),
-        h("div", { className: "cb-canvas-world", ref: world }, drawOrder.map((card) => {
-          const saved = places.get(card.id), preview = pending.get(card.id);
-          const p = preview?.rev === saved.rev ? preview : saved;
-          return h("div", {
-            key: card.id,
-            className: "cb-canvas-slot",
-            "data-canvas-id": card.id,
-            style: { left: p.x, top: p.y, width: cardWidth, height: cardHeight }
-          }, renderNote(card));
-        })),
-        placing && h(
-          "div",
-          { className: "cb-canvas-prompt", role: "status", "data-native-wheel": "" },
-          tr("canvasPlace"),
-          " ",
-          h("button", { type: "button", className: "cb-link", onClick: () => setPlacing(null) }, tr("cancel"))
-        ),
-        h(
-          "div",
-          { className: "cb-canvas-tools", "data-native-wheel": "" },
-          h("button", { type: "button", className: "cb-btn", onClick: fit }, tr("canvasFit")),
-          h("button", { type: "button", className: "cb-btn", "aria-label": tr("canvasZoomOut"), onClick: () => zoom(1 / 1.25) }, "−"),
-          h("span", { ref: zoomLabel }),
-          h("button", { type: "button", className: "cb-btn", "aria-label": tr("canvasZoomIn"), onClick: () => zoom(1.25) }, "+")
-        )
-      );
-    };
+      return { card, rows };
+    });
+    const links = [];
+    for (const edge of edges || []) {
+      if (edge.deleted) continue;
+      const a = nodes.get(endpointKey(edge.a)), b = nodes.get(endpointKey(edge.b));
+      if (!a || !b || a.archived || b.archived) continue;
+      const left = nodes.get(a.representative), right = nodes.get(b.representative);
+      const directed = edge.directed === true;
+      links.push({ edge, a, b, start: left, end: right, directed });
+    }
+    return { nodes, boxes, links };
+  }
+  function nodePath2(row) {
+    const path = [];
+    for (let ancestor = row; ancestor; ancestor = ancestor.parent) path.push(ancestor.title);
+    return path.reverse().join(" › ");
   }
 
   // src/client/network-routing.js
@@ -3810,878 +4074,1407 @@
     return { left, right, top, bottom };
   }
 
-  // src/client/network-model.js
-  var endpointKey = ({ cardId, nodeId }) => cardId + "/" + nodeId;
+  // src/client/canvas-frames.js
+  var frameWidth = 244;
+  var noteHeight = 166;
   var rowHeight = 44;
-  var headerHeight = 48;
-  function markSameNames(siblings, labels2) {
-    if (siblings.length < 2) return;
-    const byTitle = /* @__PURE__ */ new Map();
-    for (const node of siblings) {
-      if (!byTitle.has(node.title)) byTitle.set(node.title, []);
-      byTitle.get(node.title).push(node);
-    }
-    for (const [title, peers] of byTitle) {
-      if (peers.length < 2) continue;
-      const longest = peers.reduce((max, peer) => Math.max(max, peer.id.length), 0);
-      let width = 4;
-      while (width < longest && new Set(peers.map((peer) => peer.id.slice(-width))).size < peers.length) width++;
-      for (const peer of peers) {
-        let label = "[#" + peer.id.slice(-width) + "] " + title;
-        while (byTitle.has(label)) label = "#" + label;
-        labels2.set(peer, label);
+  var indent = 8;
+  function buildCanvasFrames(cards, edges, getTree, overrides, branch) {
+    const folded = /* @__PURE__ */ new Set();
+    for (const card of cards) {
+      if (card.status !== "active") continue;
+      const { nodes } = getTree(card);
+      const origin = branch?.cardId === card.id ? nodes.get(branch.nodeId) : null;
+      for (const node of nodes.values()) {
+        if (!node.children.length) continue;
+        const key = endpointKey({ cardId: card.id, nodeId: node.id });
+        if (overrides.get(key) ?? (!origin || node.depth > origin.depth)) folded.add(key);
       }
+      for (let node = origin?.parent; node; node = node.parent) folded.delete(endpointKey({ cardId: card.id, nodeId: node.id }));
     }
-  }
-  function buildNetwork(cards, threads, edges, folded) {
-    const byCard = /* @__PURE__ */ new Map();
-    for (const thread of threads) {
-      if (!byCard.has(thread.cardId)) byCard.set(thread.cardId, []);
-      byCard.get(thread.cardId).push(thread);
-    }
-    const nodes = /* @__PURE__ */ new Map();
-    const cardsInOrder = cards.filter((card) => card.status === "active" || card.pendingAction).sort((a, b) => (a.createdAt || "").localeCompare(b.createdAt || "") || a.id.localeCompare(b.id));
-    const labels2 = /* @__PURE__ */ new Map();
-    markSameNames(cardsInOrder, labels2);
-    const boxes = cardsInOrder.map((card) => {
-      const { root } = buildNodeTree(card, byCard.get(card.id) || []);
-      const rows = [];
-      const stack = [{ node: root, parent: null, visibleParent: null }];
-      while (stack.length) {
-        const { node, parent, visibleParent } = stack.pop();
-        const pending = pendingThreadAction(node.thread);
-        const archived = Boolean(node.thread?.archivedAt) && !pending;
-        const endpoint = { cardId: card.id, nodeId: node.id };
-        const key = endpointKey(endpoint);
-        const title = labels2.get(node === root ? card : node) ?? node.title;
-        const row = {
-          key,
-          endpoint,
-          node,
-          parent,
-          title,
-          depth: node.depth,
-          index: rows.length,
-          archived,
-          writable: card.status === "active" && !card.pendingAction && !archived && !pending,
-          representative: visibleParent || key,
-          hiddenIn: 0,
-          hiddenOut: 0,
-          hiddenUndirected: 0,
-          hiddenInside: 0,
-          connections: [],
-          hasChildren: false
+    const graph = buildNetwork(cards, edges, folded, getTree);
+    const frames = /* @__PURE__ */ new Map(), byKey = /* @__PURE__ */ new Map();
+    for (const { card, rows } of graph.boxes) {
+      for (const row of rows) {
+        const parent = byKey.get(row.visibleAncestor?.key);
+        const isOrigin = branch?.cardId === card.id && branch.nodeId === row.endpoint.nodeId;
+        if (branch && !parent && !isOrigin) continue;
+        const boardRoot = !branch && !parent;
+        const depth = parent ? parent.depth + 1 : 0;
+        const frame = {
+          row,
+          depth,
+          children: [],
+          top: 0,
+          inset: 0,
+          absTop: 0,
+          absInset: 0,
+          head: boardRoot ? noteHeight : rowHeight,
+          boardRoot
         };
-        let nextVisibleParent = visibleParent;
-        if (node === root || !archived) {
-          nodes.set(key, row);
-          if (parent?.endpoint) {
-            let ancestor = parent;
-            while (ancestor && !nodes.has(ancestor.key)) ancestor = ancestor.parent;
-            if (ancestor) ancestor.hasChildren = true;
-          }
-          if (!visibleParent) rows.push(row);
-          if (folded.has(key)) nextVisibleParent ||= key;
-        }
-        markSameNames(node.children, labels2);
-        for (let i = node.children.length - 1; i >= 0; i--) {
-          stack.push({ node: node.children[i], parent: row, visibleParent: nextVisibleParent });
-        }
+        if (parent) parent.children.push(frame);
+        else frames.set(card.id, frame);
+        byKey.set(row.key, frame);
       }
-      return { card, rows };
-    });
-    const links = [];
-    const pairs = /* @__PURE__ */ new Map();
-    const wires = /* @__PURE__ */ new Map();
-    const pairKey = (a, b) => a.key < b.key ? a.key + "|" + b.key : b.key + "|" + a.key;
-    for (const edge of edges || []) {
-      if (edge.deleted) continue;
-      const a = nodes.get(endpointKey(edge.a)), b = nodes.get(endpointKey(edge.b));
-      if (!a || !b || a.archived || b.archived) continue;
-      const left = nodes.get(a.representative), right = nodes.get(b.representative);
-      const directed = edge.directed === true;
-      const link = { edge, a, b, start: left, end: right, directed };
-      links.push(link);
-      const pairId = pairKey(a, b);
-      if (!pairs.has(pairId)) pairs.set(pairId, { key: pairId, a, b, links: [] });
-      pairs.get(pairId).links.push(link);
-      left.connections.push(link);
-      if (left !== right) right.connections.push(link);
-      if (left === right) {
-        left.hiddenInside++;
-        continue;
+    }
+    const ordered = [...byKey.values()];
+    for (let i = ordered.length - 1; i >= 0; --i) {
+      const frame = ordered[i];
+      let height = frame.head;
+      for (const child of frame.children) {
+        child.top = height;
+        child.inset = child.depth <= 3 ? indent : 0;
+        height += child.height;
       }
-      if (left !== a) left[directed ? "hiddenOut" : "hiddenUndirected"]++;
-      if (right !== b) right[directed ? "hiddenIn" : "hiddenUndirected"]++;
-      const key = pairKey(left, right);
-      let wire = wires.get(key);
-      if (!wire) {
-        wire = { key, start: left, end: right, arrowStart: false, arrowEnd: false, proxy: false, links: [] };
-        wires.set(key, wire);
+      frame.height = height;
+    }
+    for (const frame of ordered) {
+      for (const child of frame.children) {
+        child.absTop = frame.absTop + child.top;
+        child.absInset = frame.absInset + child.inset;
       }
+    }
+    return { graph, frames, byKey, folded };
+  }
+  function canvasConnections(model, visibleIds, selectedKey = null, showAll = true) {
+    const wires = /* @__PURE__ */ new Map(), hidden = /* @__PURE__ */ new Map();
+    const displayed = (row) => visibleIds.has(row.endpoint.cardId) && model.byKey.has(row.key);
+    const relevant = (link) => showAll || [link.a, link.b, link.start, link.end].some((row) => row.key === selectedKey);
+    for (const link of model.graph.links) {
+      if (!relevant(link)) continue;
+      const recorded = /* @__PURE__ */ new Set();
+      for (const [actual, shown, other] of [[link.a, link.start, link.end], [link.b, link.end, link.start]]) {
+        if (!displayed(shown) || recorded.has(shown.key) || actual === shown && displayed(other)) continue;
+        if (!hidden.has(shown.key)) hidden.set(shown.key, []);
+        hidden.get(shown.key).push(link);
+        recorded.add(shown.key);
+      }
+      const { start, end } = link;
+      if (start === end || !displayed(start) || !displayed(end)) continue;
+      const key = start.key < end.key ? start.key + "|" + end.key : end.key + "|" + start.key;
+      if (!wires.has(key)) wires.set(key, { key, start, end, arrowStart: false, arrowEnd: false, proxy: false, links: [] });
+      const wire = wires.get(key);
       wire.links.push(link);
-      if (directed) wire[right === wire.end ? "arrowEnd" : "arrowStart"] = true;
-      if (left !== a || right !== b) wire.proxy = true;
+      if (link.directed) wire[end === wire.end ? "arrowEnd" : "arrowStart"] = true;
+      if (start !== link.a || end !== link.b) wire.proxy = true;
     }
-    return { nodes, boxes, links, pairs, wires };
+    return { wires: [...wires.values()], hidden };
   }
-  function nodePath2(row) {
-    const path = [];
-    for (let ancestor = row; ancestor; ancestor = ancestor.parent) path.push(ancestor.title);
-    return path.reverse().join(" › ");
-  }
-  function layoutNetwork(boxes, width, positions) {
-    const narrow = width < 600;
-    const gutter = narrow ? 56 : 44;
-    const boxWidth = Math.min(238, Math.max(120, narrow ? width - gutter - 26 : width * 0.36));
-    const range = Math.max(0, width - 2 * gutter - boxWidth);
-    const bottoms = [22, narrow ? 22 : 56];
-    const result = /* @__PURE__ */ new Map();
-    for (const [i, { card, rows }] of boxes.entries()) {
-      const col = narrow ? 0 : i % 2;
-      const initial = { x: gutter + (col ? range : 0), y: bottoms[col] };
-      const saved = positions.get((narrow ? "n/" : "w/") + card.id);
-      const x = saved ? Math.min(gutter + range, Math.max(gutter, saved.x)) : initial.x;
-      const y = saved ? Math.max(16, saved.y) : initial.y;
-      const height = headerHeight + (rows.length - 1) * rowHeight;
-      result.set(card.id, { x, y, width: boxWidth, height, left: narrow || col === 1 });
-      bottoms[col] = Math.max(bottoms[col], y + height + 48);
-    }
-    return { boxes: result, narrow, gutter, maxX: gutter + range };
-  }
-  function portPoint(row, layout2) {
-    const box = layout2.boxes.get(row.endpoint.cardId);
-    return {
-      x: box.x + (box.left ? 0 : box.width),
-      y: box.y + (row.index ? headerHeight + (row.index - 0.5) * rowHeight : headerHeight / 2),
-      side: box.left ? -1 : 1
-    };
-  }
-
-  // src/client/network-gestures.js
-  function watchNetworkPointers(map, handlers, camera) {
-    let drag, frame = 0, latest, skipContext = false, suppressClick = false;
-    const abort = new AbortController();
-    const listen = (target, type, fn, capture = false) => target.addEventListener(type, fn, { signal: abort.signal, capture });
-    const local = (event) => viewportPoint(map, event);
-    const stopWheel = watchCanvasWheel(map, (factor, point) => handlers.current.zoom(factor, point), () => Boolean(drag));
-    function position(done, point, commit) {
-      const dx = point.x - done.start.x, dy = point.y - done.start.y;
-      if (done.type === "pan") {
-        handlers.current.displayCamera({ ...done.origin, x: done.origin.x + dx, y: done.origin.y + dy });
-      } else {
-        handlers.current.move(done.id, dx / camera.current.scale, dy / camera.current.scale, done.origin, commit);
-      }
-    }
-    function release() {
-      cancelAnimationFrame(frame);
-      frame = 0;
-      const held = drag;
-      drag = null;
-      if (held?.type === "pan") delete map.dataset.panning;
-      if (held?.handle.hasPointerCapture(held.pointer)) held.handle.releasePointerCapture(held.pointer);
-    }
-    function paint() {
-      frame = 0;
-      if (drag && drag.type !== "wire") {
-        if (drag.moved) position(drag, latest, false);
-      } else if (drag?.moved || handlers.current.pending()) {
-        handlers.current.preview(drag?.moved ? drag.id : void 0, worldPoint(camera.current, latest));
-      }
-    }
-    function cancel() {
-      if (drag?.type === "pan") handlers.current.displayCamera(drag.origin);
-      if (drag) suppressClick = true;
-      release();
-      handlers.current.cancel();
-    }
-    listen(map, "pointerdown", (event) => {
-      if (drag || !event.isPrimary || event.button !== 0) return;
-      suppressClick = false;
-      const background = event.target === map || event.target.classList.contains("cb-network-world");
-      const pan = background && event.pointerType === "mouse" && !handlers.current.pending();
-      const handle = pan ? map : event.target.closest("[data-port], [data-grip]");
-      if (!handle || handle.disabled || handle.getAttribute("aria-disabled") === "true") return;
-      const id = pan ? null : handle.dataset.grip || handlers.current.pending() || handle.dataset.port;
-      drag = {
-        handle,
-        id,
-        pointer: event.pointerId,
-        start: local(event),
-        moved: false,
-        type: pan ? "pan" : handle.dataset.grip ? "move" : "wire",
-        origin: pan ? camera.current : handlers.current.origin(id)
+  function canvasWirePath(wire, frames, places, index) {
+    const a = places.get(wire.start.endpoint.cardId), b = places.get(wire.end.endpoint.cardId);
+    function anchor(row, place) {
+      const frame = frames.get(row.key);
+      return {
+        x: place.x + place.width - frame.absInset,
+        y: place.y + frame.absTop + frame.head / 2
       };
-      if (pan) {
-        event.preventDefault();
-        map.dataset.panning = "";
-      }
-      handle.setPointerCapture(event.pointerId);
-    });
-    listen(map, "pointermove", (event) => {
-      if (drag && drag.pointer !== event.pointerId) return;
-      latest = local(event);
-      if (drag && !drag.moved) drag.moved = Math.hypot(latest.x - drag.start.x, latest.y - drag.start.y) >= 5;
-      if (!drag?.moved && !handlers.current.pending() || frame) return;
-      frame = requestAnimationFrame(paint);
-    });
-    listen(map, "pointerup", (event) => {
-      if (!drag || drag.pointer !== event.pointerId) return;
-      const done = drag;
-      release();
-      if (!done.moved) return;
-      suppressClick = true;
-      const point = local(event);
-      if (done.type !== "wire") {
-        position(done, point, true);
-        return;
-      }
-      const target = map.ownerDocument.elementFromPoint(event.clientX, event.clientY)?.closest("[data-network-row]");
-      if (target && map.contains(target)) handlers.current.connect(done.id, target.dataset.networkRow);
-      else handlers.current.cancel();
-    });
-    listen(map, "pointercancel", cancel);
-    listen(map.ownerDocument.defaultView, "blur", () => {
-      if (drag) cancel();
-    });
-    listen(map, "lostpointercapture", (event) => {
-      if (drag?.pointer === event.pointerId) cancel();
-    });
-    listen(map, "mousedown", (event) => {
-      if (event.button !== 2) return;
-      skipContext = Boolean(drag?.type === "wire" || handlers.current.pending());
-      if (skipContext) {
-        event.preventDefault();
-        cancel();
-      }
-    }, true);
-    listen(map, "click", (event) => {
-      if (suppressClick && event.detail) {
-        suppressClick = false;
-        event.preventDefault();
-        event.stopImmediatePropagation();
-      }
-    }, true);
-    listen(map, "contextmenu", (event) => {
-      event.preventDefault();
-      if (skipContext) {
-        skipContext = false;
-        return;
-      }
-      if (drag?.type === "wire" || handlers.current.pending()) {
-        cancel();
-        return;
-      }
-      if (!drag) handlers.current.context(event);
-    });
-    listen(map.ownerDocument, "keydown", (event) => {
-      if (event.key === "Escape" && !event.isComposing && (drag || handlers.current.pending())) {
-        event.preventDefault();
-        cancel();
-      }
-    });
-    return () => {
-      abort.abort();
-      stopWheel();
-      release();
-    };
+    }
+    const start = anchor(wire.start, a), end = anchor(wire.end, b);
+    const p = { x: a.x + a.width, y: start.y, side: 1 };
+    const q = { x: b.x + b.width, y: end.y, side: 1 };
+    const route = wireRoute(p, q, { boxes: places }, index, false, false);
+    if (route) {
+      const path = start.x === p.x ? route.d : `M ${start.x} ${start.y} L ${route.d.slice(2)}`;
+      return end.x === q.x ? path : `${path} L ${end.x} ${end.y}`;
+    }
+    const arm = Math.max(30, Math.abs(end.x - start.x) / 2);
+    return `M ${start.x} ${start.y} C ${start.x + arm} ${start.y}, ${end.x + arm} ${end.y}, ${end.x} ${end.y}`;
   }
 
-  // src/client/network.css
-  var network_default = ".cb-network { position: relative; min-width: 0; }\n.cb-network-tools, .cb-network-actions, .cb-network-link {\n  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;\n}\n.cb-network-tools { justify-content: space-between; margin-bottom: 8px; }\n.cb-network-tools p { flex: 1 1 180px; margin: 0; color: var(--dsw-alias-label-secondary); font-size: 13px; }\n.cb-network-zoom { display: flex; align-items: center; gap: 2px; }\n.cb-network-zoom .cb-btn { min-width: 32px; padding: 4px 8px; font-variant-numeric: tabular-nums; }\n.cb-network-map {\n  position: relative; isolation: isolate; overflow: clip; border: 1px solid var(--dsw-alias-border-l1);\n  border-radius: 14px; background: radial-gradient(var(--dsw-alias-border-l1) 1px, transparent 1px) 0 0/16px 16px, var(--cb-canvas);\n}\n.cb-network-map, .cb-network-world { cursor: grab; }\n.cb-network-map[data-panning], .cb-network-map[data-panning] .cb-network-world { cursor: grabbing; }\n.cb-network-world { position: absolute; inset: 0; transform-origin: 0 0; }\n.cb-network-wires { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }\n.cb-wire { fill: none; stroke: var(--cb-accent); stroke-width: 2px; stroke-linejoin: round; }\n.cb-wire-arrow { fill: var(--cb-accent); }\n.cb-net-mode { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; }\n.cb-net-mode select { min-height: 32px; padding: 2px 5px; color: var(--cb-ink); background: var(--cb-surface); border: 1px solid var(--dsw-alias-border-l2); border-radius: 6px; font: inherit; }\n.cb-wire[data-emphasis] { stroke-width: 3.5px; }\n.cb-wire[data-muted] { opacity: .46; }\n.cb-wire[data-proxy], .cb-wire-preview { stroke-dasharray: 5 4; }\n.cb-wire-hit { fill: none; stroke: transparent; stroke-width: 14px; pointer-events: stroke; cursor: pointer; }\n.cb-network-card {\n  position: absolute; box-sizing: border-box; border-radius: 10px; cursor: auto;\n  background: var(--cb-surface); box-shadow: 0 0 0 1px var(--dsw-alias-border-l2), 0 2px 6px var(--dsw-alias-border-l1);\n}\n.cb-network-card:focus-within { z-index: 1; }\n.cb-net-row {\n  box-sizing: border-box; position: relative; display: flex; align-items: center; gap: 3px;\n  height: 44px; padding: 0 15px 0 calc(13px + var(--cb-depth) * 8px); border-top: 1px solid var(--dsw-alias-border-l1);\n}\n.cb-net-row:first-child { height: 48px; border: 0; border-radius: 10px 10px 0 0; background: var(--cb-tonal); box-shadow: inset 0 3px var(--cb-net-kind); }\n.cb-net-row:only-child { border-radius: 10px; }\n.cb-net-row[data-selected] { box-shadow: inset 0 -2px var(--cb-accent); }\n.cb-net-row button { background: transparent; border: 0; color: inherit; font: inherit; padding: 0; cursor: pointer; }\n.cb-net-fold, .cb-net-branch { flex: 0 0 20px; color: var(--dsw-alias-label-secondary); text-align: center; }\n.cb-net-fold, .cb-net-title { min-height: 32px; }\n.cb-net-title { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; text-align: start; }\n.cb-net-row .cb-net-title[data-grip] { font-weight: 600; cursor: grab; touch-action: none; }\n.cb-net-group { max-width: 34%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--dsw-alias-label-secondary); }\n.cb-net-meta { display: grid; flex: 0 1 auto; max-width: 48%; gap: 2px; text-align: end; line-height: 1.15; }\n.cb-net-meta .cb-net-group { max-width: 100%; }\n.cb-net-count { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 1px 5px; color: var(--cb-on-tonal); }\n.cb-net-count span { white-space: nowrap; }\n.cb-net-row .cb-net-port {\n  position: absolute; right: -13px; top: 50%; transform: translateY(-50%); width: 26px; height: 40px;\n  display: grid; place-items: center; cursor: crosshair; touch-action: none;\n}\n.cb-network-card[data-left] .cb-net-port { left: -13px; right: auto; }\n.cb-net-port::after { content: ''; width: 10px; height: 10px; border: 2px solid var(--cb-accent); border-radius: 50%; background: var(--cb-surface); }\n.cb-net-port[data-wired]::after { background: var(--cb-accent); box-shadow: inset 0 0 0 2px var(--cb-surface); }\n.cb-net-port[data-existing]::after { outline: 2px dashed var(--cb-accent); outline-offset: 2px; }\n.cb-net-port[aria-pressed=true]::after, .cb-net-port:hover::after { outline: 2px solid var(--cb-accent); outline-offset: 2px; }\n.cb-network-actions { padding: 10px 0; }\n.cb-network-actions p { margin: 0 auto 0 0; overflow-wrap: anywhere; color: var(--dsw-alias-label-secondary); }\n.cb-network-links { margin-bottom: 10px; max-height: 260px; overflow: auto; }\n.cb-network-link { padding: 5px 0; border-bottom: 1px solid var(--dsw-alias-border-l1); }\n.cb-network-link .cb-link { margin: 0; text-align: start; overflow-wrap: anywhere; }\n.cb-network-link .cb-btn { margin-inline-start: auto; }\n.cb-network-menu {\n  position: absolute; z-index: 10; box-sizing: border-box; width: min(320px, calc(100% - 8px));\n  display: grid; overflow: auto; gap: 4px; padding: 10px; border: 1px solid var(--dsw-alias-border-l2); border-radius: 10px;\n  background: var(--cb-surface); box-shadow: 0 5px 16px var(--dsw-alias-border-l1);\n}\n.cb-network-menu .cb-btn { white-space: normal; text-align: start; overflow-wrap: anywhere; }\n@media (pointer: coarse) {\n  .cb-network-zoom .cb-btn { min-width: 44px; min-height: 44px; }\n  .cb-net-row .cb-net-port { width: 38px; height: 44px; right: -19px; }\n  .cb-network-card[data-left] .cb-net-port { left: -19px; right: auto; }\n  .cb-net-fold, .cb-net-title, .cb-network-menu .cb-btn { min-height: 44px; }\n}\n";
-
-  // src/client/views/network.js
-  var positionKey = "dsh-cardbench.network.positions.v1";
-  var foldKey = "dsh-cardbench.network.folded.v1";
-  function read(key) {
-    try {
-      const value = JSON.parse(window.localStorage.getItem(key));
-      if (Array.isArray(value)) return value;
-    } catch {
-    }
-    return [];
-  }
-  function readPositions() {
-    return new Map(read(positionKey).filter((entry) => Array.isArray(entry) && typeof entry[0] === "string" && Number.isFinite(entry[1]?.x) && Number.isFinite(entry[1]?.y)));
-  }
-  function save(key, values) {
-    try {
-      window.localStorage.setItem(key, JSON.stringify([...values]));
-    } catch {
-    }
-  }
-  var edgeName = (link) => nodePath2(link.a) + (link.directed ? " → " : " — ") + nodePath2(link.b);
-  var routeWire = (wire, scene, index) => wireRoute(
-    portPoint(wire.start, scene),
-    portPoint(wire.end, scene),
-    scene,
-    index,
-    wire.arrowStart,
-    wire.arrowEnd
-  );
-  function createNetworkView({ React, controller, tr, format }) {
+  // src/client/views/canvas-frames.js
+  function createFrameViews({ React, tr }) {
     const h = React.createElement;
-    const { useState, useMemo, useRef, useLayoutEffect, useEffect } = React;
-    const CardOperationStatus = createCardOperationStatus({ React, controller, tr });
-    const action = (text, fn, props) => h("button", { type: "button", className: "cb-btn", onClick: fn, ...props }, text);
-    const describe = (a, b, label) => tr(label).replace(/\{(from|to)\}/g, (_, role) => nodePath2(role === "from" ? a : b));
-    const direction = (a, b, directed = true) => describe(a, b, directed ? "netDirection" : "netUndirectedPair");
-    return function Network({ initialCardId, focusRoot, onOpen }) {
-      const cards = controller.useStore((s) => s.cards);
-      const threads = controller.useStore((s) => s.threads);
-      const edges = controller.useStore((s) => s.edges);
-      const supportsEdgeTypes = controller.useStore((s) => s.supportsEdgeTypes);
-      const groups = controller.useStore((s) => s.groups);
-      const operations = controller.useStore((s) => s.operations);
-      const archiveOperations = controller.useStore((s) => s.archiveOperations);
-      const deletions = controller.useStore((s) => s.deletions);
-      const [folded, setFolded] = useState(() => new Set(read(foldKey)));
-      const [positions, setPositions] = useState(readPositions);
-      const [motion, setMotion] = useState(null);
-      const [width, setWidth] = useState(800);
-      const [picked, setPicked] = useState(() => initialCardId ? endpointKey({ cardId: initialCardId, nodeId: initialCardId }) : null);
-      const [pending, setPending] = useState(null);
-      const [directed, setDirected] = useState(true);
-      const [cursor, setCursor] = useState(null);
-      const [selectedEdge, setSelectedEdge] = useState(null);
-      const [choices, setChoices] = useState(null);
-      const [showList, setShowList] = useState(false);
-      const [notice, setNotice] = useState("");
-      const [undo, setUndo] = useState(null);
-      const [restoreControl, setRestoreControl] = useState(null);
-      const markerId = "cb-net-arrow-" + React.useId();
-      const markerEnd = "url(#" + markerId + ")";
-      const map = useRef(null), menu = useRef(null), handlers = useRef(null);
-      const world = useRef(null), zoomLabel = useRef(null), camera = useRef({ x: 0, y: 0, scale: 1 });
-      const movingGrip = useRef(null);
-      const linksButton = useRef(null), undoButton = useRef(null), lastKeyboardAction = useRef(null);
-      const live = useRef(false), focusAfter = useRef(focusRoot ? { key: picked, block: "center" } : null);
-      const graph = useMemo(() => buildNetwork(cards, threads, edges, folded), [cards, threads, edges, folded]);
-      const layout2 = useMemo(() => layoutNetwork(graph.boxes, width, positions), [graph.boxes, width, positions]);
-      const scene = useMemo(() => {
-        if (!motion || !layout2.boxes.has(motion.id)) return layout2;
-        const boxes = new Map(layout2.boxes);
-        boxes.set(motion.id, { ...boxes.get(motion.id), ...motion.point });
-        return { ...layout2, boxes };
-      }, [layout2, motion]);
-      const stationary = useMemo(() => Array.from(graph.wires.values(), (wire, index) => ({ wire, route: routeWire(wire, layout2, index) })), [graph.wires, layout2]);
-      const routes = useMemo(() => {
-        if (!motion) return stationary;
-        const moved = scene.boxes.get(motion.id);
-        if (!moved) return stationary;
-        return stationary.map((item, index) => {
-          const { wire, route } = item, bounds = route?.bounds;
-          if (wire.start.endpoint.cardId !== motion.id && wire.end.endpoint.cardId !== motion.id && bounds && (bounds.right < moved.x || bounds.left > moved.x + moved.width || bounds.bottom < moved.y || bounds.top > moved.y + moved.height)) return item;
-          return { wire, route: routeWire(wire, scene, index) };
+    const Icon = createBoardIcon(React);
+    const button = (label, text, props) => h("button", { type: "button", title: label, "aria-label": label, ...props }, text);
+    function ArrowMarker({ id }) {
+      return h(
+        "marker",
+        {
+          id,
+          viewBox: "0 0 14 12",
+          refX: 14,
+          refY: 6,
+          markerWidth: 14,
+          markerHeight: 12,
+          markerUnits: "userSpaceOnUse",
+          orient: "auto-start-reverse"
+        },
+        h("polygon", { points: "0,0 14,6 0,12", fill: "var(--cb-accent)" })
+      );
+    }
+    function Frame({ frame, model, connections, controls, renderNote }) {
+      const { row, children, boardRoot } = frame;
+      const { key, endpoint: endpoint2 } = row;
+      const expanded = !model.folded.has(key);
+      const selected = controls.selected === key;
+      const hiddenLinks = connections.hidden.get(key);
+      const editing = controls.editing;
+      const select = {
+        "aria-label": tr("canvasSelectNode").replace("{title}", () => row.title),
+        "aria-pressed": selected,
+        "data-canvas-select": key,
+        onClick: () => controls.select(row)
+      };
+      const open = selected && button(tr("netOpen") + " · " + row.title, h(Icon, { name: "open", size: 16 }), {
+        className: "cb-frame-open",
+        "data-canvas-open": key,
+        onClick: () => controls.open(endpoint2)
+      });
+      const fold = row.hasChildren && button(
+        tr(expanded ? "treeCollapse" : "treeExpand").replace("{title}", () => row.title),
+        h(
+          React.Fragment,
+          null,
+          h(Icon, { name: expanded ? "chevronDown" : "chevronRight", size: 15 }),
+          boardRoot && tr("treeNodes")
+        ),
+        {
+          className: "cb-frame-fold",
+          "aria-expanded": expanded,
+          "data-canvas-fold": key,
+          onClick: () => controls.fold(row)
+        }
+      );
+      const proxy = hiddenLinks && button(tr("canvasHiddenLinks").replace("{n}", String(hiddenLinks.length)), "↗ " + hiddenLinks.length, {
+        className: "cb-frame-proxy",
+        "data-canvas-proxy": key,
+        "aria-haspopup": "dialog",
+        onClick: (e) => controls.proxy(hiddenLinks, e.currentTarget)
+      });
+      return h(
+        "div",
+        {
+          className: "cb-frame" + (boardRoot ? " cb-frame-card" : ""),
+          "data-canvas-node": key,
+          "data-selected": selected || void 0,
+          style: { height: frame.height, top: frame.top, insetInline: frame.inset }
+        },
+        boardRoot ? h("div", { className: "cb-frame-note", style: { height: frame.head } }, renderNote({
+          titleButton: select,
+          headerAction: open,
+          footerAction: h(React.Fragment, null, fold, proxy)
+        })) : h(
+          "div",
+          { className: "cb-frame-head" },
+          fold,
+          h("button", { type: "button", className: "cb-frame-title", title: row.title, ...select }, row.title),
+          proxy,
+          open
+        ),
+        button(
+          tr(editing.source && editing.directed ? "netEndPort" : editing.directed ? "netStartPort" : "netChooseEndpoint") + " · " + row.title,
+          "",
+          {
+            className: "cb-frame-port",
+            style: { top: (frame.head - 44) / 2 },
+            "data-port": key,
+            "aria-pressed": editing.source === key,
+            "aria-disabled": editing.unavailable(row) || void 0,
+            onClick: () => editing.start(row)
+          }
+        ),
+        children.map((child) => h(Frame, { key: child.row.key, frame: child, model, connections, controls }))
+      );
+    }
+    function WireLayer({ wires, model, places, dragPaint, choose, selected }) {
+      const marker = "cb-frame-arrow-" + React.useId();
+      const svg = React.useRef(null), hitLayer = React.useRef(null);
+      const paths2 = React.useMemo(() => wires.map((wire, index) => ({
+        wire,
+        d: canvasWirePath(wire, model.byKey, places, index),
+        title: wire.links.map((link) => nodePath2(link.a) + (link.directed ? " → " : " — ") + nodePath2(link.b)).join("\n")
+      })), [wires, model, places]);
+      React.useLayoutEffect(() => {
+        const byCard = /* @__PURE__ */ new Map();
+        const elements = svg.current.querySelectorAll("[data-canvas-wire]");
+        const hits = hitLayer.current.querySelectorAll("[data-wire]");
+        paths2.forEach(({ wire, d }, index) => {
+          const entry = { element: elements[index], hit: hits[index], wire, d, index };
+          for (const id of /* @__PURE__ */ new Set([wire.start.endpoint.cardId, wire.end.endpoint.cardId])) {
+            if (!byCard.has(id)) byCard.set(id, []);
+            byCard.get(id).push(entry);
+          }
         });
-      }, [stationary, scene, motion]);
-      const selected = graph.nodes.get(picked);
-      const source = graph.nodes.get(pending);
-      const unavailable = (row) => !supportsEdgeTypes || !row?.writable || !controller.mayWriteCard(row.endpoint.cardId, "addEdge");
-      const linkBusy = (link) => unavailable(link.a) || unavailable(link.b);
-      const activeLink = graph.links.find((link) => link.edge.id === selectedEdge);
-      const undoCurrent = undo && edges.find((edge) => edge.id === undo.id);
-      const canUndo = undoCurrent?.deleted && undoCurrent.rev === undo?.rev && !graph.links.some((link) => link.directed !== (undo.directed === true) && (link.a.key === endpointKey(undo.a) && link.b.key === endpointKey(undo.b) || link.a.key === endpointKey(undo.b) && link.b.key === endpointKey(undo.a)));
-      const height = [...scene.boxes.values()].reduce((max, box) => Math.max(max, box.y + box.height + 30), 265);
-      useLayoutEffect(() => {
+        dragPaint.current = (id, preview) => {
+          const connected = byCard.get(id);
+          if (!connected) return;
+          const next = preview && new Map(places).set(id, { ...places.get(id), ...preview });
+          for (const { element, hit, wire, d, index } of connected) {
+            const path = next ? canvasWirePath(wire, model.byKey, next, index) : d;
+            element.setAttribute("d", path);
+            hit.setAttribute("d", path);
+          }
+        };
+        return () => {
+          dragPaint.current = null;
+        };
+      }, [paths2]);
+      return h(
+        React.Fragment,
+        null,
+        h(
+          "svg",
+          { className: "cb-frame-wires cb-frame-hits", ref: hitLayer, "aria-hidden": true },
+          paths2.map(({ wire, d, title }) => h("path", {
+            key: wire.key,
+            d,
+            className: "cb-frame-wire-hit",
+            "data-wire": wire.key,
+            onClick: () => choose(wire.links)
+          }, h("title", null, title)))
+        ),
+        h(
+          "svg",
+          { className: "cb-frame-wires", ref: svg, "aria-hidden": true },
+          h("defs", null, h(ArrowMarker, { id: marker })),
+          paths2.map(({ wire, d, title }) => h("path", {
+            key: wire.key,
+            d,
+            "data-canvas-wire": wire.key,
+            "data-emphasis": wire.links.some((link) => [link.a, link.b, link.start, link.end].some((row) => row.key === selected)) || void 0,
+            "data-from": wire.start.key,
+            "data-to": wire.end.key,
+            "data-link-count": wire.links.length,
+            "data-proxy": wire.proxy || void 0,
+            markerStart: wire.arrowStart ? "url(#" + marker + ")" : void 0,
+            markerEnd: wire.arrowEnd ? "url(#" + marker + ")" : void 0
+          }, h("title", null, title)))
+        )
+      );
+    }
+    return { Frame, WireLayer, ArrowMarker };
+  }
+
+  // src/client/views/canvas-relations.js
+  function createCanvasRelations({ React, tr, controller }) {
+    const h = React.createElement;
+    const button = (text, click, props) => h("button", { type: "button", className: "cb-btn", onClick: click, ...props }, text);
+    function useRelations(graph, edges, visibleIds) {
+      const supports = controller.useStore((s) => s.supportsEdgeTypes);
+      controller.useStore((s) => s.operations);
+      controller.useStore((s) => s.archiveOperations);
+      controller.useStore((s) => s.deletions);
+      const [picked, select] = React.useState(null);
+      const [all, setAll] = React.useState(true);
+      const [directed, setDirected] = React.useState(true);
+      const [source, setSource] = React.useState(null);
+      const [choices, setChoices] = React.useState(null);
+      const [list, setList] = React.useState(null);
+      const [notice, setNotice] = React.useState("");
+      const [undo, setUndo] = React.useState(null);
+      const live = React.useRef(false);
+      React.useEffect(() => {
         live.current = true;
-        const canvas = map.current;
-        const measure = () => setWidth(Math.round(canvas.clientWidth));
-        measure();
-        const observer = new ResizeObserver(measure);
-        observer.observe(canvas);
-        const stop = watchNetworkPointers(canvas, handlers, camera);
         return () => {
           live.current = false;
-          observer.disconnect();
-          stop();
         };
       }, []);
-      useLayoutEffect(() => {
-        const request = focusAfter.current;
-        if (!request || !width || width !== map.current.clientWidth) return;
-        focusAfter.current = null;
-        const target = map.current.querySelector('[data-select="' + CSS.escape(request.key) + '"]');
-        if (target) reveal(target);
-        target?.focus({ preventScroll: true });
-        target?.scrollIntoView({ block: request.block, inline: "nearest" });
-      }, [picked, folded, width]);
-      useLayoutEffect(() => {
-        const control = movingGrip.current;
-        movingGrip.current = null;
-        if (control?.isConnected && control.ownerDocument.activeElement === control) {
-          reveal(control);
-          control.scrollIntoView({ block: "nearest", inline: "nearest" });
-        }
-      }, [positions]);
-      useEffect(() => {
-        if (!choices) return;
-        const dialog = menu.current;
-        if (!dialog) return;
-        dialog.querySelector(".cb-network-keep")?.focus({ preventScroll: true });
-        const outside = (e) => {
-          if (!dialog.contains(e.target)) setChoices(null);
-        };
-        const key = (e) => {
-          if (e.key !== "Escape") return;
-          e.preventDefault();
+      const unavailable = (row) => !supports || !row?.writable || !controller.mayWriteCard(row.endpoint.cardId, "addEdge");
+      const pending = graph?.nodes.get(source);
+      const undoA = undo && graph?.nodes.get(endpointKey(undo.a)), undoB = undo && graph?.nodes.get(endpointKey(undo.b));
+      const canUndo = undo && !unavailable(undoA) && !unavailable(undoB) && edges.some((edge) => edge.id === undo.id && edge.deleted && edge.rev === undo.rev) && !graph.links.some((link) => link.directed !== (undo.directed === true) && (link.a === undoA && link.b === undoB || link.a === undoB && link.b === undoA));
+      const undoNotice = canUndo && tr("netRemoved") + " · " + undoA.title + (undo.directed ? " → " : " — ") + undoB.title;
+      const blocked2 = Boolean(source && (!supports || !pending?.writable));
+      React.useEffect(() => {
+        if (blocked2) {
+          setSource(null);
           setChoices(null);
-          if (choices.origin?.isConnected) choices.origin.focus({ preventScroll: true });
-        };
-        document.addEventListener("pointerdown", outside, true);
-        document.addEventListener("keydown", key);
-        return () => {
-          document.removeEventListener("pointerdown", outside, true);
-          document.removeEventListener("keydown", key);
-        };
-      }, [choices]);
-      useEffect(() => {
-        if (pending && unavailable(source)) {
-          setPending(null);
-          setCursor(null);
           setNotice(tr("networkWriteBlocked"));
         }
-      }, [pending, source, operations, archiveOperations, deletions, supportsEdgeTypes]);
-      useEffect(() => {
-        if (undo && undoCurrent && !canUndo && !controller.isCardBusy(undo.a.cardId) && !controller.isCardBusy(undo.b.cardId)) {
-          setUndo(null);
-          setNotice(tr("netUndoExpired"));
-        }
-      }, [operations, undo, undoCurrent, canUndo]);
-      useLayoutEffect(() => {
-        const request = restoreControl;
-        if (!request) return;
-        const doc = map.current.ownerDocument;
-        if (doc.activeElement !== doc.body && doc.activeElement !== request.origin) return;
-        const next = request.undo && undoButton.current || request.origin.isConnected && request.origin || linksButton.current;
-        next?.focus();
-      }, [restoreControl]);
-      function cancel() {
-        setPending(null);
-        setCursor(null);
-        setMotion(null);
-        setNotice("");
-        setChoices(null);
-      }
-      async function write(verb, a, b, expectedRev, event, isDirected) {
+      }, [blocked2]);
+      async function write(verb, a, b, revision, type) {
+        setSource(null);
         if (unavailable(a) || unavailable(b)) {
           setNotice(tr("networkWriteBlocked"));
           return;
         }
-        const keyboardOrigin = event?.detail === 0 ? event.currentTarget : null;
-        lastKeyboardAction.current = keyboardOrigin;
-        let focusUndo = false;
-        cancel();
-        setSelectedEdge(null);
         try {
-          const receipt = await controller.changeEdge(verb, a.endpoint, b.endpoint, expectedRev, isDirected);
+          const receipt = await controller.changeEdge(verb, a.endpoint, b.endpoint, revision, type);
           if (!live.current || !receipt) return;
-          if (!receipt.changed) {
-            setNotice(tr(verb === "removeEdge" ? "netAlreadyRemoved" : "netExists"));
-            return;
-          }
-          setNotice(tr(verb === "removeEdge" ? "netRemoved" : "netAdded") + " · " + direction(a, b, isDirected));
-          setUndo(verb === "removeEdge" ? receipt.edge : null);
-          focusUndo = verb === "removeEdge";
+          const removed = verb === "removeEdge";
+          const result = tr(removed ? receipt.changed ? "netRemoved" : "netAlreadyRemoved" : receipt.changed ? "netAdded" : "netExists");
+          const message = result + " · " + a.title + (type ? " → " : " — ") + b.title;
+          setNotice("");
+          if (!removed || !receipt.changed) controller.showToast(message);
+          if (receipt.changed) setUndo(removed ? receipt.edge : null);
         } catch (error) {
           if (live.current) setNotice(error?.message || tr("errGeneric"));
-        } finally {
-          if (live.current && keyboardOrigin && keyboardOrigin === lastKeyboardAction.current) {
-            setRestoreControl({ origin: keyboardOrigin, undo: focusUndo });
-          }
         }
       }
       function connect(from, to) {
-        const a = graph.nodes.get(from), b = graph.nodes.get(to);
-        cancel();
-        if (unavailable(a) || unavailable(b)) {
+        const a = graph?.nodes.get(from), b = graph?.nodes.get(to);
+        setSource(null);
+        select(from);
+        if (unavailable(a) || unavailable(b) || !visibleIds.has(b.endpoint.cardId)) {
           setNotice(tr("networkWriteBlocked"));
           return;
         }
-        if (from === to) {
-          setNotice(tr("netChooseDifferent"));
+        if (a === b) {
+          setNotice("");
           return;
         }
-        const pair = graph.links.filter((link) => link.a === a && link.b === b || link.a === b && link.b === a);
-        if (pair.some((link) => link.directed !== directed)) {
-          setNotice(tr(directed ? "netTypeConflictDirected" : "netTypeConflictUndirected"));
-          return;
-        }
-        const existing = pair.find((link) => !directed || link.a === a);
-        if (existing) {
-          setSelectedEdge(existing.edge.id);
-          setNotice(tr("netExists"));
-          return;
-        }
-        void write("addEdge", a, b, void 0, void 0, directed);
+        void write("addEdge", a, b, void 0, directed);
       }
-      function start(key) {
-        if (unavailable(graph.nodes.get(key))) {
-          setNotice(tr("networkWriteBlocked"));
-          return;
-        }
+      function start(row) {
         if (source) {
-          connect(source.key, key);
+          connect(source, row.key);
           return;
         }
-        setPending(key);
-        setCursor(null);
-        setChoices(null);
+        if (unavailable(row)) {
+          setNotice(tr("networkWriteBlocked"));
+          return;
+        }
+        select(row.key);
+        setSource(row.key);
         setNotice("");
-        setSelectedEdge(null);
+        setList(null);
       }
-      function focus(row) {
-        cancel();
-        const next = new Set(folded);
-        for (let parent = row.parent; parent; parent = parent.parent) next.delete(parent.key);
-        focusAfter.current = { key: row.key, block: "nearest" };
-        setPicked(row.key);
-        setSelectedEdge(null);
-        setFolded(next);
-        save(foldKey, next);
+      function finishPorts(from, ports) {
+        const keys = ports.map((p) => p.dataset.port);
+        if (keys.length > 1) {
+          setChoices({ from, keys });
+          return;
+        }
+        if (keys.length === 1) {
+          choosePort(from, keys[0]);
+          return;
+        }
+        setSource(null);
+        setNotice(tr("netMissedPort"));
       }
-      function toggle(row) {
-        cancel();
-        const next = new Set(folded);
-        if (next.has(row.key)) next.delete(row.key);
-        else next.add(row.key);
-        setFolded(next);
-        save(foldKey, next);
+      function choosePort(from, key) {
+        setChoices(null);
+        const row = graph?.nodes.get(key);
+        if (unavailable(row) || !visibleIds.has(row.endpoint.cardId)) {
+          setSource(null);
+          setNotice(tr("networkWriteBlocked"));
+          return;
+        }
+        if (from) connect(from, key);
+        else start(row);
       }
-      function displayCamera(next) {
+      function pick(key) {
+        select(key);
+        setSource(null);
+        setNotice("");
+      }
+      function show(links) {
+        setSource(null);
+        setNotice("");
+        setList(links ? links.map((link) => link.edge.id) : "all");
+      }
+      function restore(view) {
+        setAll(view.all !== false);
+        setDirected(view.directed !== false);
+        setList(view.list ?? null);
+        setSource(null);
+        setNotice("");
+      }
+      return {
+        picked,
+        pick,
+        select,
+        all,
+        setAll,
+        directed,
+        setDirected,
+        source,
+        pending,
+        start,
+        connect,
+        supports,
+        unavailable,
+        choices,
+        choosePort,
+        finishPorts,
+        cancel: () => {
+          setSource(null);
+          setChoices(null);
+          setNotice("");
+        },
+        list,
+        show,
+        close: () => setList(null),
+        notice: notice || undoNotice,
+        canUndo,
+        remove: (link) => write("removeEdge", link.a, link.b, link.edge.rev, link.directed),
+        undo: () => write("addEdge", undoA, undoB, undo.rev, undo.directed === true),
+        restore
+      };
+    }
+    function RelationList({ graph, editing, locate, dismiss }) {
+      const ref = React.useRef(null);
+      React.useLayoutEffect(() => {
+        ref.current.querySelector("button")?.focus({ preventScroll: true });
+      }, []);
+      const ids = editing.list === "all" ? null : new Set(editing.list);
+      const links = ids ? graph.links.filter((link) => ids.has(link.edge.id)) : graph.links;
+      return h(
+        "section",
+        {
+          className: "cb-canvas-proxies",
+          ref,
+          role: "dialog",
+          "aria-label": tr("netLinks"),
+          "data-native-wheel": "",
+          onKeyDown(e) {
+            if (e.key === "Escape") {
+              e.preventDefault();
+              e.stopPropagation();
+              dismiss();
+            }
+          }
+        },
+        h(
+          "header",
+          null,
+          h("strong", null, tr("netLinks") + " · " + links.length),
+          button("×", dismiss, { className: "cb-icon-btn", "aria-label": tr("close") })
+        ),
+        !links.length && h("p", null, tr("netEmpty")),
+        links.map((link) => {
+          const { edge, a, b, directed } = link;
+          const from = nodePath2(a), to = nodePath2(b);
+          const description = from + (directed ? " → " : " — ") + to;
+          return h(
+            "div",
+            { key: edge.id, className: "cb-canvas-pair", "data-edge": edge.id, role: "group", "aria-label": description },
+            button(from, () => locate(a), { "data-canvas-locate": a.key }),
+            h("span", { "aria-hidden": true }, directed ? "→" : "—"),
+            button(to, () => locate(b), { "data-canvas-locate": b.key }),
+            button(tr("netRemove"), () => editing.remove(link), {
+              "data-canvas-remove": edge.id,
+              "aria-label": tr("netRemove") + " · " + description,
+              disabled: editing.unavailable(a) || editing.unavailable(b)
+            })
+          );
+        })
+      );
+    }
+    function PortChoices({ graph, editing }) {
+      const dialog = React.useRef(null);
+      React.useLayoutEffect(() => {
+        const el = dialog.current;
+        el.showModal();
+        return () => el.close();
+      }, []);
+      return h(
+        "dialog",
+        {
+          ref: dialog,
+          className: "cb-port-choices",
+          "aria-label": tr("netChoosePort"),
+          onCancel: (e) => {
+            e.preventDefault();
+            editing.cancel();
+          }
+        },
+        h("strong", null, tr("netChoosePort")),
+        editing.choices.keys.map((key) => {
+          const row = graph.nodes.get(key);
+          return row && button(
+            nodePath2(row),
+            () => editing.choosePort(editing.choices.from, key),
+            { key, "data-port-choice": key, title: key, disabled: editing.unavailable(row) }
+          );
+        }),
+        button(tr("cancel"), editing.cancel)
+      );
+    }
+    return { useRelations, RelationList, PortChoices };
+  }
+
+  // src/client/views/canvas-finder.js
+  var batch = 30;
+  function createCanvasFinder({ React, tr }) {
+    const h = React.createElement;
+    return function CanvasFinder({ nodes, onFinish }) {
+      const dialog = React.useRef(null), input = React.useRef(null), list = React.useRef(null);
+      const nextFocus = React.useRef(null);
+      const [query, setQuery] = React.useState("");
+      const [limit, setLimit] = React.useState(batch);
+      const found = React.useMemo(() => {
+        const term = query.trim().toLowerCase(), matches = [];
+        for (const row of nodes.values()) {
+          if (term && !row.title.toLowerCase().includes(term)) continue;
+          matches.push(row);
+          if (matches.length > limit) break;
+        }
+        return matches;
+      }, [nodes, query, limit]);
+      React.useLayoutEffect(() => {
+        dialog.current.showModal();
+        input.current.focus();
+      }, []);
+      React.useLayoutEffect(() => {
+        if (nextFocus.current === null) return;
+        list.current.children[nextFocus.current]?.focus();
+        nextFocus.current = null;
+      }, [found]);
+      function finish(row) {
+        dialog.current.close();
+        onFinish(row);
+      }
+      return h(
+        "dialog",
+        {
+          className: "cb-canvas-finder",
+          ref: dialog,
+          "aria-label": tr("canvasFind"),
+          onCancel: (e) => {
+            e.preventDefault();
+            finish(null);
+          }
+        },
+        h(
+          "header",
+          null,
+          h("strong", null, tr("canvasFind")),
+          h("button", { type: "button", className: "cb-icon-btn", "aria-label": tr("close"), onClick: () => finish(null) }, "×")
+        ),
+        h(
+          "label",
+          null,
+          tr("canvasFindByName"),
+          h("input", {
+            type: "search",
+            ref: input,
+            value: query,
+            onChange: (e) => {
+              setQuery(e.target.value);
+              setLimit(batch);
+            },
+            onKeyDown: (e) => {
+              if (e.nativeEvent.isComposing || !found.length) return;
+              if (e.key === "Enter") {
+                e.preventDefault();
+                finish(found[0]);
+              }
+              if (e.key === "ArrowDown") {
+                e.preventDefault();
+                list.current.firstElementChild.focus();
+              }
+            }
+          })
+        ),
+        !found.length && h("p", { role: "status" }, tr("noMatch")),
+        h(
+          "div",
+          { className: "cb-canvas-find-results", ref: list },
+          found.slice(0, limit).map((row) => h("button", {
+            type: "button",
+            key: row.key,
+            "data-canvas-find-node": row.key,
+            onClick: () => finish(row)
+          }, nodePath2(row)))
+        ),
+        found.length > limit && h("button", {
+          type: "button",
+          className: "cb-link",
+          onClick: () => {
+            nextFocus.current = limit;
+            setLimit(limit + batch);
+          }
+        }, tr("canvasMoreNodes"))
+      );
+    };
+  }
+
+  // src/client/views/free-canvas.js
+  var gap = 22;
+  var arrows = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
+  var byCreation = (a, b) => (a.order || 0) - (b.order || 0) || (a.createdAt || "").localeCompare(b.createdAt || "") || a.id.localeCompare(b.id);
+  function layout(cards, positions, frames, scope) {
+    const ordered = cards.filter((card) => card.status === scope).sort(byCreation);
+    const ids = new Set(ordered.map((card) => card.id));
+    const heightOf = (id) => frames?.get(id)?.height ?? noteHeight;
+    const places = /* @__PURE__ */ new Map();
+    const columns = Array.from({ length: 3 }, (_, i) => ({
+      x: gap + i * (frameWidth + gap),
+      nextY: gap,
+      obstacles: [],
+      index: 0
+    }));
+    for (const p of positions.filter((p2) => ids.has(p2.id)).sort((a, b) => a.y - b.y)) {
+      const box = { ...p, height: heightOf(p.id), width: frameWidth };
+      places.set(p.id, box);
+      for (const column of columns) {
+        if (Math.abs(p.x - column.x) < frameWidth + gap) column.obstacles.push(box);
+      }
+    }
+    ordered.forEach((card, i) => {
+      if (places.has(card.id)) return;
+      const column = columns[i % columns.length];
+      const height = heightOf(card.id);
+      let y = column.nextY;
+      while (column.index < column.obstacles.length) {
+        const obstacle = column.obstacles[column.index];
+        if (y + height + gap <= obstacle.y) break;
+        y = Math.max(y, obstacle.y + obstacle.height + gap);
+        column.index++;
+      }
+      places.set(card.id, { id: card.id, x: column.x, y, width: frameWidth, height, rev: 0, z: 0 });
+      column.nextY = y + height + gap;
+    });
+    return places;
+  }
+  function cameraKey(scope) {
+    return "dsh-cardbench.canvas.camera.v1." + scope;
+  }
+  function readCamera(scope) {
+    try {
+      const camera = JSON.parse(window.sessionStorage.getItem(cameraKey(scope)));
+      if (Number.isFinite(camera?.x) && Number.isFinite(camera.y) && camera.scale > 0 && camera.scale <= 3) return camera;
+    } catch {
+    }
+    return { x: 0, y: 0, scale: 1 };
+  }
+  function createFreeCanvas({ React, tr, controller }) {
+    const h = React.createElement;
+    const { Frame, WireLayer, ArrowMarker } = createFrameViews({ React, tr });
+    const { useRelations, RelationList, PortChoices } = createCanvasRelations({ React, tr, controller });
+    const CanvasFinder = createCanvasFinder({ React, tr });
+    return function FreeCanvas({ cards, visible, renderNote, scope, target, onOpenNode, onRevealCard, toolsId }) {
+      const positions = controller.useStore((state) => state.positions);
+      const threads = controller.useStore((state) => state.threads);
+      const edges = controller.useStore((state) => state.edges);
+      const [folds, setFolds] = React.useState(() => /* @__PURE__ */ new Map());
+      const [branch, setBranch] = React.useState(null);
+      const [branchFolds, setBranchFolds] = React.useState(() => /* @__PURE__ */ new Map());
+      const listOrigin = React.useRef(null), handledTarget = React.useRef(null);
+      const previewLine = React.useRef(null), sourceLabel = React.useRef(null), branchBox = React.useRef(null);
+      const surface = React.useRef(null);
+      const hits = React.useMemo(() => createPortHitTest(surface), []);
+      const preview = React.useMemo(() => createLinkPreview(previewLine, hits), [hits]);
+      const previewMarker = "cb-link-arrow-" + React.useId();
+      const [branchWidth, setBranchWidth] = React.useState(frameWidth);
+      const dragPaint = React.useRef(null), focusRequest = React.useRef(null);
+      const frames = React.useMemo(() => scope === "active" ? buildCanvasFrames(cards, edges, controller.getBoardTree, folds) : null, [scope, cards, threads, edges, folds]);
+      const visibleIds = React.useMemo(() => new Set(visible.map((card) => card.id)), [visible]);
+      const editing = useRelations(frames?.graph, edges, visibleIds);
+      const liveEditing = React.useRef(editing);
+      React.useLayoutEffect(() => {
+        liveEditing.current = editing;
+      });
+      const branchCard = branch && visibleIds.has(branch.cardId) && controller.findCard(branch.cardId);
+      const branchModel = React.useMemo(
+        () => branchCard ? buildCanvasFrames(cards, edges, controller.getBoardTree, branchFolds, branch) : null,
+        [branchCard, cards, threads, edges, branch, branchFolds]
+      );
+      const branchFrame = branchModel?.frames.get(branch?.cardId);
+      const displayModel = branchFrame ? branchModel : frames;
+      const picked = displayModel?.graph.nodes.get(editing.picked);
+      const selected = picked && visibleIds.has(picked.endpoint.cardId) && displayModel.byKey.get(picked.representative)?.row;
+      const selectedKey = selected?.key;
+      const connections = React.useMemo(
+        () => frames && canvasConnections(frames, visibleIds, selectedKey, editing.all),
+        [frames, visibleIds, selectedKey, editing.all]
+      );
+      const branchConnections = React.useMemo(
+        () => branchModel && canvasConnections(branchModel, visibleIds, selectedKey, editing.all),
+        [branchModel, visibleIds, selectedKey, editing.all]
+      );
+      const branchPlaces = React.useMemo(() => branchFrame && /* @__PURE__ */ new Map([[
+        branch.cardId,
+        { x: 0, y: 0, width: branchWidth, height: branchFrame.height }
+      ]]), [branchFrame, branchWidth]);
+      React.useLayoutEffect(() => {
+        if (!branchBox.current) return;
+        const box = branchBox.current;
+        const measure = () => setBranchWidth(box.clientWidth);
+        measure();
+        const observer = new ResizeObserver(measure);
+        observer.observe(box);
+        return () => observer.disconnect();
+      }, [Boolean(branchFrame)]);
+      const places = React.useMemo(() => layout(cards, positions, frames?.frames, scope), [cards, positions, frames, scope]);
+      const focusedControl = React.useRef(null);
+      const toolbar = React.useRef(null);
+      const world = React.useRef(null);
+      const zoomLabel = React.useRef(null);
+      const camera = React.useRef(null);
+      if (!camera.current) camera.current = readCamera(scope);
+      const windowed = scope === "active" && visible.length > 20;
+      const latestBounds = React.useRef(null);
+      if (windowed && !latestBounds.current) latestBounds.current = rootRenderBounds(camera.current, window.innerWidth, window.innerHeight);
+      const scene = React.useRef(null);
+      const [, setRenderBounds] = React.useState(null);
+      const [finding, setFinding] = React.useState(false);
+      const gesture = React.useRef(null);
+      const keyboardGrip = React.useRef(null);
+      const skipClick = React.useRef(false);
+      const [placing, setPlacing] = React.useState(null);
+      const [pending, setPending] = React.useState(() => /* @__PURE__ */ new Map());
+      const displayPlaces = React.useMemo(() => {
+        if (!pending.size) return places;
+        const next = new Map(places);
+        for (const [id, preview2] of pending) {
+          const saved = places.get(id);
+          if (saved?.rev === preview2.rev) next.set(id, { ...saved, ...preview2 });
+        }
+        return next;
+      }, [pending, places]);
+      const ordered = React.useMemo(
+        () => visible.slice().sort((a, b) => (places.get(a.id).z || 0) - (places.get(b.id).z || 0)),
+        [visible, places]
+      );
+      let drawOrder = ordered, pinned = null;
+      if (windowed && !branchFrame) {
+        const stage = surface.current;
+        pinned = new Set(pending.keys());
+        pinned.add(picked?.endpoint.cardId);
+        pinned.add(frames.graph.nodes.get(editing.source)?.endpoint.cardId);
+        pinned.add(placing?.id);
+        if (stage?.contains(stage.ownerDocument.activeElement)) {
+          pinned.add(stage.ownerDocument.activeElement.closest("[data-canvas-id]")?.dataset.canvasId);
+        }
+        pinned.add(stage?.querySelector("[data-canvas-id][data-held]")?.dataset.canvasId);
+        drawOrder = rootsInBounds(ordered, displayPlaces, latestBounds.current, pinned);
+      }
+      React.useLayoutEffect(() => {
+        scene.current = pinned && { ordered, places: displayPlaces, pinned, mounted: drawOrder };
+      });
+      const wirePlaces = React.useMemo(() => connections?.wires.length ? new Map(visible.map((card) => [card.id, displayPlaces.get(card.id)])) : null, [connections, visible, displayPlaces]);
+      const visibleKey = React.useMemo(() => visible.map((card) => card.id).sort().join("|"), [visible]);
+      function saveCamera() {
+        try {
+          window.sessionStorage.setItem(cameraKey(scope), JSON.stringify(camera.current));
+        } catch {
+        }
+      }
+      function syncBounds(next) {
+        if (!windowed) return;
+        const stage = surface.current;
+        if (!stage) return;
+        const rect = rootRenderBounds(next, stage.clientWidth, stage.clientHeight);
+        const previous = latestBounds.current;
+        if (previous && rect.left === previous.left && rect.top === previous.top && rect.right === previous.right && rect.bottom === previous.bottom) return;
+        latestBounds.current = rect;
+        const current = scene.current;
+        if (!current) return;
+        const nextCards = rootsInBounds(current.ordered, current.places, rect, current.pinned);
+        if (nextCards.length === current.mounted.length && nextCards.every((card, i) => card === current.mounted[i])) return;
+        setRenderBounds(rect);
+      }
+      function displayCamera(next, save = false) {
+        hits.invalidate();
         camera.current = next;
         paintCamera(world.current, zoomLabel.current, next);
+        syncBounds(next);
+        preview.repaint();
+        if (save) saveCamera();
+      }
+      function fit() {
+        if (!visible.length) return;
+        const w = surface.current.clientWidth, height = surface.current.clientHeight;
+        let left = Infinity, right = -Infinity, top = Infinity, bottom = -Infinity;
+        for (const card of visible) {
+          const { x, y, height: height2 } = displayPlaces.get(card.id);
+          left = Math.min(left, x);
+          right = Math.max(right, x + frameWidth);
+          top = Math.min(top, y);
+          bottom = Math.max(bottom, y + height2);
+        }
+        const available = Math.max(16, height - 12);
+        const scale = Math.max(1e-5, Math.min(1, (w - 32) / (right - left), (available - 16) / (bottom - top)));
+        displayCamera({
+          x: (w - (right - left) * scale) / 2 - left * scale,
+          y: (available - (bottom - top) * scale) / 2 - top * scale,
+          scale
+        }, true);
       }
       function zoom(factor, point) {
-        if (!point) {
-          const canvas = map.current, box = canvas.getBoundingClientRect(), clip = canvas.closest(".cb-scroll").getBoundingClientRect();
-          point = {
-            x: canvas.clientWidth / 2,
-            y: (Math.max(box.top, clip.top) + Math.min(box.bottom, clip.bottom)) / 2 - box.top - canvas.clientTop
-          };
-        }
-        displayCamera(zoomAt(camera.current, point, factor, 0.25));
+        const center = point || { x: surface.current.clientWidth / 2, y: surface.current.clientHeight / 2 };
+        displayCamera(zoomAt(camera.current, center, factor, 0.025), !point);
       }
-      function reveal(control) {
-        const bounds = map.current.getBoundingClientRect(), box = control.getBoundingClientRect();
-        const dx = box.left < bounds.left ? bounds.left - box.left + 4 : Math.min(0, bounds.right - box.right - 4);
-        const dy = box.top < bounds.top ? bounds.top - box.top + 4 : Math.min(0, bounds.bottom - box.bottom - 4);
-        if (dx || dy) displayCamera({ ...camera.current, x: camera.current.x + dx, y: camera.current.y + dy });
-      }
-      function move(id, dx, dy, origin, commit) {
-        if (!origin) return;
-        const point = {
-          x: Math.max(layout2.gutter, Math.min(layout2.maxX, Math.round(origin.x + dx))),
-          y: Math.max(12, Math.round(origin.y + dy))
+      React.useLayoutEffect(() => {
+        displayCamera(camera.current);
+        const stopWheel = watchCanvasWheel(surface.current, zoom, () => Boolean(gesture.current), saveCamera);
+        const observer = new ResizeObserver(() => {
+          hits.invalidate();
+          syncBounds(camera.current);
+          preview.repaint();
+        });
+        observer.observe(surface.current);
+        return () => {
+          observer.disconnect();
+          stopWheel();
         };
-        if (!commit) {
-          setMotion({ id, point });
+      }, [scope, windowed]);
+      React.useLayoutEffect(() => {
+        if (placing && !visibleIds.has(placing.id)) setPlacing(null);
+        const { x, y, scale } = camera.current;
+        const { clientWidth: w, clientHeight: height } = surface.current;
+        if (!gesture.current && w && height && !visible.some((card) => {
+          const p = places.get(card.id);
+          return p.x * scale + x < w && (p.x + frameWidth) * scale + x > 0 && p.y * scale + y < height && (p.y + p.height) * scale + y > 0;
+        })) fit();
+      }, [visibleKey]);
+      React.useEffect(() => {
+        if (scope !== "active") return;
+        function placement() {
+          const { x, y, scale } = camera.current;
+          const stage = surface.current;
+          const left = Math.round((stage.clientWidth / 2 - x) / scale - frameWidth / 2);
+          const top = Math.round((stage.clientHeight / 2 - y) / scale - noteHeight / 2);
+          const all = [...places.values()];
+          for (let i = 0; ; i++) {
+            const px = left + i % 3 * (frameWidth + gap), py = top + Math.floor(i / 3) * (noteHeight + gap);
+            if (!all.some((p) => Math.abs(p.x - px) < frameWidth + 6 && p.y < py + noteHeight + 6 && py < p.y + p.height + 6)) return { x: px, y: py };
+          }
+        }
+        controller.elements.canvasPlacement = placement;
+        return () => {
+          if (controller.elements.canvasPlacement === placement) controller.elements.canvasPlacement = null;
+        };
+      }, [places, scope]);
+      async function move(p, x, y) {
+        x = Math.round(x);
+        y = Math.round(y);
+        if (pending.has(p.id) || x === p.x && y === p.y) return;
+        setPending((current) => new Map(current).set(p.id, { x, y, rev: p.rev }));
+        try {
+          await controller.moveCard(p.id, x, y, p.rev);
+        } finally {
+          setPending((current) => {
+            const next = new Map(current);
+            next.delete(p.id);
+            return next;
+          });
+        }
+      }
+      function sourceAnchor() {
+        if (!editing.pending) return null;
+        return surface.current?.querySelector('[data-port="' + CSS.escape(editing.source) + '"]') ?? sourceLabel.current;
+      }
+      function onPointerMove(e) {
+        if (!e.isPrimary || !editing.source || e.pointerType === "touch" && !e.buttons) return;
+        const port = sourceAnchor();
+        if (port && !editing.choices) preview.point(port, e.clientX, e.clientY, e.pointerType);
+      }
+      React.useLayoutEffect(() => {
+        hits.invalidate();
+        if (gesture.current && !gesture.current.target.isConnected) gesture.current.cancel();
+        const anchor = sourceAnchor();
+        if (!anchor || editing.choices) {
+          preview.clear();
           return;
         }
-        const key = (layout2.narrow ? "n/" : "w/") + id;
-        setMotion(null);
-        setPositions((previous) => new Map(previous).set(key, point));
-        save(positionKey, readPositions().set(key, point));
-      }
-      function remove(link, event) {
-        return write("removeEdge", link.a, link.b, void 0, event, link.directed);
-      }
-      function chooseConnection(matches, e) {
-        const section = map.current.parentElement.getBoundingClientRect();
-        const viewport = map.current.closest(".cb-scroll").getBoundingClientRect();
-        const maxHeight = Math.max(96, Math.min(236, viewport.height - 12));
-        const anchor = e.target.getBoundingClientRect();
-        setChoices({
-          ids: matches.map((link) => link.edge.id),
-          origin: e.target.closest("button"),
-          maxHeight,
-          x: Math.max(4, Math.min((e.clientX || anchor.left) - section.left, section.width - 324)),
-          y: Math.max(viewport.top - section.top + 4, Math.min((e.clientY || anchor.bottom) - section.top, viewport.bottom - section.top - maxHeight - 4))
+        preview.repaint(anchor);
+      });
+      React.useLayoutEffect(() => () => {
+        gesture.current?.cancel();
+        preview.clear();
+      }, [preview, scope]);
+      function onPointerDown(e) {
+        keyboardGrip.current = null;
+        skipClick.current = false;
+        if (placing || !e.isPrimary || e.button !== 0) return;
+        if (editing.choices || e.target.closest(".cb-canvas-proxies, dialog")) return;
+        const ports = frames ? hits.at(e.clientX, e.clientY, e.pointerType, editing.source) : [];
+        const nativePort = e.target.closest("[data-port]");
+        if (ports.length || nativePort) {
+          const port = ports[0] || nativePort;
+          if (!ports.length && !editing.source) return;
+          const row = frames.graph.nodes.get(port.dataset.port);
+          const source = editing.source || (ports.length === 1 ? row.key : null);
+          const startX2 = e.clientX, startY2 = e.clientY;
+          gesture.current?.cancel();
+          if (!editing.source && source) editing.start(row);
+          const origin = editing.source ? sourceAnchor() : port;
+          if (source && origin) preview.point(origin, startX2, startY2, e.pointerType);
+          gesture.current = trackCanvasGesture(e, port, {
+            finish(dx, dy, moved) {
+              gesture.current = null;
+              skipClick.current = true;
+              const current = liveEditing.current;
+              if (current.source !== source) return;
+              if (!source) current.finishPorts(null, ports);
+              else if (!moved && editing.source && !ports.length && nativePort?.dataset.port === source) current.cancel();
+              else if (moved || editing.source) current.finishPorts(source, hits.at(startX2 + dx, startY2 + dy, e.pointerType, source));
+              if (e.pointerType === "touch") preview.clear();
+            },
+            cancel() {
+              gesture.current = null;
+              skipClick.current = true;
+              preview.clear();
+              editing.cancel();
+            }
+          });
+          return;
+        }
+        if (branchFrame) return;
+        const grip = e.target.closest(".cb-drag-handle");
+        if (!grip && !e.target.classList.contains("cb-canvas-ground")) return;
+        const slot = grip?.closest("[data-canvas-id]");
+        const p = slot && places.get(slot.dataset.canvasId);
+        if (p && pending.has(p.id)) return;
+        gesture.current?.cancel();
+        const from = camera.current;
+        const startX = e.clientX, startY = e.clientY;
+        function paintMove(dx, dy) {
+          if (slot) {
+            slot.dataset.held = "";
+            slot.style.transform = "translate(" + (p.x + dx / from.scale - slot.offsetLeft) + "px," + (p.y + dy / from.scale - slot.offsetTop) + "px)";
+            dragPaint.current?.(p.id, { x: p.x + dx / from.scale, y: p.y + dy / from.scale });
+          } else displayCamera({ ...from, x: from.x + dx, y: from.y + dy });
+        }
+        function clear() {
+          gesture.current = null;
+          if (slot) {
+            delete slot.dataset.held;
+            slot.style.removeProperty("transform");
+            dragPaint.current?.(p.id);
+          }
+        }
+        gesture.current = trackCanvasGesture(e, grip || e.target, {
+          paint: paintMove,
+          finish(dx, dy, moved) {
+            clear();
+            skipClick.current = Boolean(p) || moved;
+            if (!moved) {
+              if (p) setPlacing(p);
+              else if (editing.source) editing.finishPorts(editing.source, []);
+              return;
+            }
+            if (p) {
+              const bounds = surface.current.getBoundingClientRect();
+              const x = startX + dx, y = startY + dy;
+              if (x >= bounds.left && x <= bounds.right && y >= bounds.top && y <= bounds.bottom) {
+                void move(p, p.x + dx / from.scale, p.y + dy / from.scale);
+              }
+            } else displayCamera({ ...from, x: from.x + dx, y: from.y + dy }, true);
+          },
+          cancel() {
+            clear();
+            if (!slot && world.current) displayCamera(from);
+          }
         });
       }
-      function context(e) {
-        const key = e.target.closest("[data-network-row]")?.dataset.networkRow;
-        const row = graph.nodes.get(key);
-        let matches = row?.connections || [];
-        if (!row && e.target.closest("[data-wire]")) {
-          const ids = new Set(document.elementsFromPoint(e.clientX, e.clientY).map((el) => el.dataset?.wire));
-          matches = [...ids].flatMap((id) => graph.wires.get(id)?.links || []);
+      function onClick(e) {
+        if (skipClick.current && e.detail) {
+          e.stopPropagation();
+          return;
         }
-        if (matches.length === 1) void remove(matches[0]);
-        else if (matches.length > 1) chooseConnection(matches, e);
-      }
-      handlers.current = {
-        displayCamera,
-        zoom,
-        pending: () => source?.key,
-        origin: (id) => layout2.boxes.get(id),
-        cancel,
-        connect,
-        move,
-        context,
-        preview(key, point) {
-          if (key && unavailable(graph.nodes.get(key))) return;
-          if (key) {
-            setPending(key);
-            setNotice("");
-            setSelectedEdge(null);
+        if (e.target.closest(".cb-canvas-tools, .cb-canvas-prompt, .cb-canvas-proxies, dialog")) return;
+        if (!placing && editing.source && !e.target.closest("button, a, input, select") && e.target.closest(".cb-frame, .cb-branch-frame, .cb-canvas-branch")) {
+          e.stopPropagation();
+          editing.finishPorts(editing.source, []);
+          return;
+        }
+        if (placing) {
+          e.stopPropagation();
+          if (e.target.closest(".cb-drag-handle")?.closest("[data-canvas-id]")?.dataset.canvasId !== placing.id) {
+            const target2 = e.target.getBoundingClientRect();
+            const pointer = e.detail ? e : { clientX: target2.left + target2.width / 2, clientY: target2.top + target2.height / 2 };
+            const point = worldPoint(camera.current, viewportPoint(surface.current, pointer));
+            void move(placing, point.x - frameWidth / 2, point.y - 24);
           }
-          setCursor(point);
+          setPlacing(null);
+        } else if (e.target.closest(".cb-drag-handle")) {
+          const id = e.target.closest("[data-canvas-id]").dataset.canvasId;
+          if (!pending.has(id)) setPlacing(places.get(id));
+        }
+      }
+      function reveal(control) {
+        const card = control.closest("[data-canvas-id]");
+        if (!card || gesture.current) return;
+        const clip = surface.current.getBoundingClientRect();
+        const cardBox = card.getBoundingClientRect();
+        const bottom = clip.bottom;
+        const box = cardBox.width <= clip.width - 8 && cardBox.height <= bottom - clip.top - 8 ? cardBox : control.getBoundingClientRect();
+        const dx = Math.max(0, clip.left + 4 - box.left) - Math.max(0, box.right - clip.right + 4);
+        const dy = Math.max(0, clip.top + 4 - box.top) - Math.max(0, box.bottom - bottom + 4);
+        if (dx || dy) {
+          const from = camera.current;
+          displayCamera({ ...from, x: from.x + dx, y: from.y + dy }, true);
+        }
+      }
+      React.useLayoutEffect(() => {
+        const grip = keyboardGrip.current;
+        if (!grip) return;
+        if (grip.isConnected && grip === grip.ownerDocument.activeElement) reveal(grip);
+        if (!pending.has(grip.closest("[data-canvas-id]")?.dataset.canvasId)) keyboardGrip.current = null;
+      }, [pending, places]);
+      const branchOrigin = React.useRef(null);
+      function requestControl(attribute, key) {
+        focusRequest.current = "[" + attribute + '="' + CSS.escape(key) + '"]';
+      }
+      function focusBranch(row, origin = ["data-canvas-select", row.key]) {
+        if (!branchFrame) branchOrigin.current = origin;
+        setBranchFolds(/* @__PURE__ */ new Map([[row.key, false]]));
+        editing.close();
+        setPlacing(null);
+        setBranch(row.endpoint);
+        requestControl("data-canvas-select", row.key);
+      }
+      function returnToCanvas() {
+        if (branchOrigin.current) requestControl(...branchOrigin.current);
+        setBranch(null);
+      }
+      const requestedReveal = React.useRef(null), preserveCamera = React.useRef(false);
+      function locate(row) {
+        if (!row) return;
+        if (!visibleIds.has(row.endpoint.cardId)) {
+          requestedReveal.current = row.key;
+          onRevealCard?.(row.endpoint.cardId);
+          return;
+        }
+        editing.select(row.key);
+        editing.close();
+        if (row.depth > 5) {
+          let parent = row.parent;
+          while (parent && !frames.graph.nodes.has(parent.key)) parent = parent.parent;
+          focusBranch(parent ?? row, ["data-canvas-tools-toggle", ""]);
+          requestControl("data-canvas-select", row.key);
+          return;
+        }
+        setBranch(null);
+        setFolds((previous) => {
+          const next = new Map(previous);
+          for (let parent = row.parent; parent; parent = parent.parent) next.set(parent.key, false);
+          return next;
+        });
+        requestControl("data-canvas-select", row.key);
+      }
+      function dismissList() {
+        editing.close();
+        const origin = listOrigin.current;
+        if (origin?.isConnected) origin.focus({ preventScroll: true });
+        else surface.current?.closest(".cb-root")?.querySelector("[data-canvas-tools-toggle]")?.focus({ preventScroll: true });
+      }
+      function showList(links, origin) {
+        listOrigin.current = toolbar.current?.contains(origin) ? surface.current.closest(".cb-root")?.querySelector("[data-canvas-tools-toggle]") : origin || surface.current.ownerDocument.activeElement;
+        editing.show(links);
+      }
+      function openOutline(endpoint2, addChild = false) {
+        onOpenNode?.(endpoint2, addChild, {
+          camera: { ...camera.current },
+          folds: [...folds],
+          branch,
+          branchFolds: [...branchFolds],
+          all: editing.all,
+          directed: editing.directed,
+          list: editing.list,
+          branchOrigin: branchOrigin.current,
+          branchScroll: branchBox.current?.parentElement.scrollTop ?? 0
+        });
+      }
+      React.useLayoutEffect(() => {
+        const row = frames?.graph.nodes.get(requestedReveal.current);
+        if (row && visibleIds.has(row.endpoint.cardId)) {
+          requestedReveal.current = null;
+          locate(row);
+        }
+        if (!target || handledTarget.current === target || !frames) return;
+        const endpoint2 = frames.graph.nodes.get(endpointKey(target)) ?? frames.frames.get(target.cardId)?.row;
+        if (!endpoint2) return;
+        if (!visibleIds.has(target.cardId)) {
+          onRevealCard?.(target.cardId);
+          return;
+        }
+        handledTarget.current = target;
+        const view = target.canvasView;
+        if (!view) {
+          locate(endpoint2);
+          return;
+        }
+        editing.pick(endpoint2.key);
+        editing.restore(view);
+        setFolds(new Map(view.folds));
+        setBranchFolds(new Map(view.branchFolds));
+        setBranch(view.branch ?? null);
+        branchOrigin.current = view.branchOrigin;
+        if (view.camera) displayCamera(view.camera, true);
+        preserveCamera.current = true;
+        requestControl("data-canvas-select", endpoint2.key);
+      }, [target, frames, visibleIds]);
+      React.useLayoutEffect(() => {
+        const previous = focusedControl.current;
+        if (previous && !previous.isConnected) {
+          focusedControl.current = null;
+          const stage = surface.current;
+          if (!focusRequest.current && stage.ownerDocument.activeElement === stage.ownerDocument.body) {
+            stage.focus({ preventScroll: true });
+          }
+        }
+        if (!focusRequest.current) return;
+        const control = surface.current.closest(".cb-root")?.querySelector(focusRequest.current);
+        if (!control) return;
+        focusRequest.current = null;
+        control.focus({ preventScroll: true });
+        if (!preserveCamera.current) {
+          if (branchFrame) control.scrollIntoView({ block: "nearest", inline: "nearest" });
+          else reveal(control);
+        } else if (branchBox.current) branchBox.current.parentElement.scrollTop = target?.canvasView?.branchScroll ?? 0;
+        preserveCamera.current = false;
+      });
+      React.useEffect(() => {
+        if (branch && !branchFrame) setBranch(null);
+      }, [branch, branchFrame]);
+      const controls = {
+        editing,
+        selected: selectedKey,
+        select: (row) => editing.pick(row.key),
+        open: openOutline,
+        proxy: showList,
+        fold(row) {
+          const current = branchFrame ? branchModel : frames;
+          const update = branchFrame ? setBranchFolds : setFolds;
+          update((previous) => new Map(previous).set(row.key, !current.folded.has(row.key)));
+          editing.close();
         }
       };
-      function pathFor({ wire, route }) {
-        const { start: a, end: b, links } = wire;
-        if (!route) return null;
-        const { d } = route;
-        const emphasized = activeLink ? links.includes(activeLink) : a.key === picked || b.key === picked;
-        const muted = !emphasized && Boolean(activeLink || picked) || void 0;
-        return h(
-          "g",
-          { key: wire.key, "data-from": a.key, "data-to": b.key, "data-link-count": links.length },
-          h("path", {
-            d,
-            className: "cb-wire",
-            "data-emphasis": emphasized || void 0,
-            "data-muted": muted,
-            "data-proxy": wire.proxy || void 0,
-            markerStart: wire.arrowStart ? markerEnd : void 0,
-            markerEnd: wire.arrowEnd ? markerEnd : void 0
-          }),
-          h("path", { d, className: "cb-wire-hit", "data-wire": wire.key, "data-edge": links[0].edge.id, onClick: (e) => {
-            if (handlers.current.pending()) {
-              cancel();
-              return;
-            }
-            if (links.length > 1) {
-              chooseConnection(links, e);
-              return;
-            }
-            setSelectedEdge(links[0].edge.id);
-            setPicked(null);
-            setNotice("");
-          } })
-        );
+      function onKey(e) {
+        if (e.key === "Escape" && (editing.source || editing.choices)) {
+          e.preventDefault();
+          e.stopPropagation();
+          editing.cancel();
+          return;
+        }
+        if (e.key === "Escape" && placing) {
+          e.preventDefault();
+          e.stopPropagation();
+          setPlacing(null);
+          return;
+        }
+        if (branchFrame) {
+          if (e.key === "Escape") {
+            e.preventDefault();
+            e.stopPropagation();
+            const parent = branchFrame.row.visibleAncestor;
+            if (parent) focusBranch(parent);
+            else returnToCanvas();
+          }
+          return;
+        }
+        const delta = arrows[e.key];
+        const grip = e.target.closest(".cb-drag-handle");
+        if (!delta || !grip && e.target !== surface.current) return;
+        e.preventDefault();
+        const step = e.shiftKey ? 32 : 8;
+        if (grip) {
+          const p = places.get(grip.closest("[data-canvas-id]").dataset.canvasId);
+          keyboardGrip.current = grip;
+          setPlacing(null);
+          void move(p, p.x + delta[0] * step, p.y + delta[1] * step);
+        } else {
+          const from = camera.current;
+          displayCamera({ ...from, x: from.x - delta[0] * step * 3, y: from.y - delta[1] * step * 3 }, true);
+        }
       }
-      function renderCard({ card, rows }) {
-        const box = scene.boxes.get(card.id);
-        const groupId = cardGroupId(card, groups);
-        const group = format.groupLabel(groupId, groups);
-        return h(
-          "article",
+      const trail = [];
+      for (let row = branchFrame?.row; row; row = row.parent) trail.push(row);
+      trail.reverse();
+      const crumbs = trail.length > 4 ? [trail[0], null, ...trail.slice(-2)] : trail;
+      return h(
+        "div",
+        { className: "cb-canvas-shell" },
+        h(
+          "div",
           {
-            key: card.id,
-            className: "cb-network-card",
-            "aria-label": rows[0].title,
-            "data-card-id": card.id,
-            "data-left": box.left || void 0,
-            style: {
-              left: box.x,
-              top: box.y,
-              width: box.width,
-              "--cb-net-kind": format.kindColor(groupId)
-            }
+            className: "cb-free-canvas",
+            ref: surface,
+            tabIndex: 0,
+            role: "region",
+            "aria-label": tr("canvasView"),
+            onPointerDown,
+            onPointerMove,
+            onPointerLeave: () => preview.clear(),
+            onScrollCapture: () => {
+              hits.invalidate();
+              preview.repaint();
+            },
+            onKeyDown: onKey,
+            onFocusCapture: (e) => {
+              focusedControl.current = e.target;
+              if (!e.target.matches(":focus-visible")) return;
+              if (!preserveCamera.current) reveal(e.target);
+              const origin = sourceAnchor();
+              if (origin && e.target.matches("[data-port]")) {
+                const box = e.target.getBoundingClientRect();
+                preview.point(origin, box.x + box.width / 2, box.y + box.height / 2);
+              } else preview.clear();
+            },
+            onContextMenu: (e) => {
+              if (editing.source || gesture.current) {
+                e.preventDefault();
+                gesture.current?.cancel();
+                editing.cancel();
+                return;
+              }
+              const wire = e.target.closest("[data-wire]"), port = e.target.closest("[data-port]");
+              if (!wire && !port) return;
+              e.preventDefault();
+              const graph = (branchModel || frames).graph;
+              const links = wire ? (branchConnections || connections).wires.find((item) => item.key === wire.dataset.wire)?.links : graph.links.filter((link) => [link.a, link.b, link.start, link.end].some((row) => row.key === port.dataset.port));
+              if (links?.length) showList(links, port);
+            },
+            onClickCapture: onClick,
+            "data-placing": placing ? "" : void 0
           },
-          rows.map((row) => {
-            const root = row.index === 0;
-            const linkedTarget = source && row.connections.some((link) => link.directed === directed && (link.a === source && link.b === row || !directed && link.b === source && link.a === row));
-            const hidden = row.hiddenIn || row.hiddenOut || row.hiddenInside || row.hiddenUndirected;
-            const counts = hidden ? [
-              [row.hiddenIn, "netHiddenIn"],
-              [row.hiddenOut, "netHiddenOut"],
-              [row.hiddenInside, "netHiddenInside"],
-              [row.hiddenUndirected, "netHiddenUndirected"]
-            ].filter(([n]) => n).map(([n, label]) => tr(label).replace("{n}", String(n))) : [];
-            const readOnly = unavailable(row);
-            const groupTag = root && h(
-              "small",
-              { className: "cb-net-group", title: readOnly ? tr("networkWriteBlocked") : group },
-              readOnly ? tr("networkReadOnly") : group
-            );
-            const toggleText = tr(folded.has(row.key) ? "treeExpand" : "treeCollapse").replace("{title}", () => row.title);
-            const choose = () => source ? connect(source.key, row.key) : focus(row);
+          h("div", { className: "cb-canvas-ground", "aria-hidden": true }),
+          h("div", { className: "cb-canvas-world", ref: world }, !branchFrame && drawOrder.map((card) => {
+            const p = displayPlaces.get(card.id);
+            const frame = frames?.frames.get(card.id);
             return h(
               "div",
               {
-                key: row.key,
-                className: "cb-net-row",
-                "data-network-row": row.key,
-                "data-selected": row.key === picked || void 0,
-                style: { "--cb-depth": Math.min(5, row.depth) }
+                key: card.id,
+                className: "cb-canvas-slot",
+                "data-canvas-id": card.id,
+                style: { left: p.x, top: p.y, width: frameWidth, height: p.height }
               },
-              row.hasChildren ? action(folded.has(row.key) ? "▸" : "▾", () => toggle(row), {
-                className: "cb-net-fold",
-                "data-fold": row.key,
-                "aria-expanded": !folded.has(row.key),
-                "aria-label": toggleText,
-                title: toggleText,
-                "aria-description": hidden ? counts.join(" · ") : void 0
-              }) : h("span", { className: "cb-net-branch", "aria-hidden": true }, root ? "" : "└"),
-              action(row.title, choose, {
-                className: "cb-net-title",
-                "data-select": row.key,
-                "data-grip": root ? card.id : void 0,
-                title: root ? tr("netMoveTitle") : nodePath2(row),
-                onKeyDown: root ? (e) => {
-                  const delta = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key];
-                  if (delta) {
-                    e.preventDefault();
-                    movingGrip.current = e.currentTarget;
-                    const step = e.shiftKey ? 32 : 8;
-                    move(card.id, step * delta[0], step * delta[1], box, true);
-                  }
-                } : void 0
-              }),
-              hidden ? h(
-                "span",
-                { className: "cb-net-meta" },
-                groupTag,
-                h("small", { className: "cb-net-count", title: counts.join(" · ") }, counts.map((label) => h("span", { key: label }, label)))
-              ) : groupTag,
-              action(null, () => start(row.key), {
-                className: "cb-net-port",
-                "data-port": row.key,
-                disabled: !row.writable,
-                "aria-disabled": readOnly || void 0,
-                title: readOnly ? tr("networkWriteBlocked") : void 0,
-                "aria-label": tr(!directed ? !source ? "netChooseEndpoint" : source === row ? "netEndpoint" : "netOtherEndpoint" : !source ? "netStartPort" : source === row ? "netSourcePort" : "netEndPort") + " · " + nodePath2(row) + (linkedTarget ? " · " + tr("netExists") : ""),
-                "aria-pressed": row.key === pending,
-                "data-existing": linkedTarget || void 0,
-                "data-wired": row.connections.length > 0 || void 0
-              })
+              frame ? h(Frame, { frame, model: frames, connections, controls, renderNote: (options) => renderNote(card, options) }) : renderNote(card)
             );
-          })
-        );
-      }
-      const wireElements = useMemo(() => routes.map(pathFor), [routes, picked, activeLink]);
-      const preview = source && cursor ? portPoint(graph.nodes.get(source.representative), scene) : null;
-      const undoA = undo && graph.nodes.get(endpointKey(undo.a)), undoB = undo && graph.nodes.get(endpointKey(undo.b));
-      const chooseLinks = choices && graph.links.filter((link) => choices.ids.includes(link.edge.id));
-      return h(
-        "section",
-        { className: "cb-network", "aria-label": tr("treeNetwork") },
-        h("style", null, network_default),
-        h(
-          "div",
-          { className: "cb-network-tools" },
-          h("p", null, tr(supportsEdgeTypes ? directed ? "netHint" : "netUndirectedHint" : "netUpdateHost")),
-          h("label", { className: "cb-net-mode" }, tr("netMode"), h(
-            "select",
-            {
-              value: directed ? "directed" : "undirected",
-              disabled: !supportsEdgeTypes,
-              onChange: (e) => {
-                cancel();
-                setDirected(e.target.value === "directed");
-              }
-            },
-            h("option", { value: "directed" }, tr("netDirected")),
-            h("option", { value: "undirected" }, tr("netUndirected"))
-          )),
-          h(
+          }), !branchFrame && connections?.wires.length > 0 && h(WireLayer, {
+            model: frames,
+            wires: connections.wires,
+            places: wirePlaces,
+            dragPaint,
+            choose: showList,
+            selected: selectedKey
+          })),
+          branchFrame && h(
             "div",
-            { className: "cb-network-zoom" },
-            action("−", () => zoom(1 / 1.25), { "aria-label": tr("canvasZoomOut") }),
-            action("100%", () => displayCamera({ x: 0, y: 0, scale: 1 }), { ref: zoomLabel, title: tr("canvasResetZoom"), "aria-label": tr("canvasResetZoom") }),
-            action("+", () => zoom(1.25), { "aria-label": tr("canvasZoomIn") })
-          ),
-          action(tr("netLinks") + " · " + graph.pairs.size, () => setShowList(!showList), { ref: linksButton, "aria-expanded": showList })
-        ),
-        showList && h(
-          "div",
-          { className: "cb-network-links" },
-          !graph.links.length && h("p", null, tr("netEmpty")),
-          Array.from(graph.pairs.values(), ({ key, a, b, links }) => {
-            const single = links.length === 1, oneWay = single && links[0].directed;
-            const name = single ? direction(a, b, oneWay) : describe(a, b, "netBothPair");
-            return h(
+            { className: "cb-canvas-branch", "data-native-wheel": "" },
+            h(
+              "nav",
+              { className: "cb-canvas-trail", "aria-label": tr("treePath") },
+              h("button", { type: "button", className: "cb-link", "data-canvas-home": "", onClick: returnToCanvas }, tr("canvasReturn")),
+              crumbs.map((row) => row === null ? h("span", { key: "ellipsis", "aria-hidden": true }, "…") : h(
+                React.Fragment,
+                { key: row.key },
+                h("span", { "aria-hidden": true }, "›"),
+                row === branchFrame.row || !branchModel.graph.nodes.has(row.key) ? h("span", { "aria-current": row === branchFrame.row ? "location" : void 0 }, row.title) : h("button", { type: "button", className: "cb-link", onClick: () => focusBranch(row) }, row.title)
+              ))
+            ),
+            h(
               "div",
-              { key, className: "cb-network-link", "data-pair": key, role: "group", "aria-label": name },
-              action(nodePath2(a), () => focus(a), { className: "cb-link", "aria-label": tr(oneWay ? "netSourcePort" : "netEndpoint") + " · " + nodePath2(a) }),
-              h("span", { "aria-hidden": true }, single ? oneWay ? "→" : "—" : "↔"),
-              action(nodePath2(b), () => focus(b), { className: "cb-link", "aria-label": tr(oneWay ? "netTarget" : "netEndpoint") + " · " + nodePath2(b) }),
-              action(tr("netRemove"), (e) => single ? remove(links[0], e) : chooseConnection(links, e), {
-                disabled: links.every(linkBusy),
-                "aria-label": tr("netRemove") + " · " + name
+              { className: "cb-branch-frame", ref: branchBox, style: { height: branchFrame.height } },
+              h(Frame, { frame: branchFrame, model: branchModel, connections: branchConnections, controls }),
+              branchConnections.wires.length > 0 && h(WireLayer, {
+                model: branchModel,
+                wires: branchConnections.wires,
+                places: branchPlaces,
+                dragPaint,
+                choose: showList,
+                selected: selectedKey
               })
-            );
-          })
+            )
+          ),
+          frames && h(
+            "svg",
+            { className: "cb-canvas-preview", "aria-hidden": true },
+            h("defs", null, h(ArrowMarker, { id: previewMarker })),
+            h("path", { ref: previewLine, "data-canvas-preview": "", markerEnd: editing.directed ? "url(#" + previewMarker + ")" : void 0 })
+          ),
+          frames && editing.list && h(RelationList, { graph: frames.graph, editing, locate, dismiss: dismissList }),
+          frames && editing.choices && h(PortChoices, { graph: frames.graph, editing }),
+          placing && h(
+            "div",
+            { className: "cb-canvas-prompt", role: "status", "data-native-wheel": "" },
+            tr("canvasPlace"),
+            " ",
+            h("button", { type: "button", className: "cb-link", onClick: () => setPlacing(null) }, tr("cancel"))
+          )
+        ),
+        frames && finding && h(CanvasFinder, { nodes: frames.graph.nodes, onFinish: (row) => {
+          setFinding(false);
+          if (row) locate(row);
+          else surface.current.closest(".cb-root")?.querySelector("[data-canvas-tools-toggle]")?.focus({ preventScroll: true });
+        } }),
+        frames && (editing.pending || editing.notice || editing.canUndo) && h(
+          "div",
+          { className: "cb-canvas-prompt cb-relation-status", role: "status" },
+          h("span", { ref: sourceLabel, "data-link-source": editing.pending?.key }, editing.pending ? tr(editing.directed ? "netLinking" : "netUndirectedLinking").replace("{title}", () => nodePath2(editing.pending)) : editing.notice),
+          editing.pending && h("button", { type: "button", className: "cb-link", onClick: editing.cancel }, tr("cancel")),
+          editing.canUndo && h("button", { type: "button", className: "cb-link", "data-canvas-undo": "", onClick: editing.undo }, tr("undo"))
         ),
         h(
           "div",
           {
-            ref: map,
-            className: "cb-network-map",
-            style: { height },
-            onFocusCapture: (e) => {
-              if (e.target.matches(":focus-visible")) reveal(e.target);
-            }
+            className: "cb-canvas-tools",
+            id: toolsId,
+            popover: "auto",
+            role: "group",
+            "aria-label": tr("canvasTools"),
+            ref: toolbar,
+            "data-native-wheel": ""
           },
-          h(
-            "div",
-            { ref: world, className: "cb-network-world" },
-            h(
-              "svg",
-              { className: "cb-network-wires", "aria-hidden": true },
-              h("defs", null, h(
-                "marker",
-                {
-                  id: markerId,
-                  viewBox: "0 0 10 10",
-                  refX: 10,
-                  refY: 5,
-                  markerWidth: 10,
-                  markerHeight: 10,
-                  markerUnits: "userSpaceOnUse",
-                  orient: "auto-start-reverse"
-                },
-                h("path", { d: "M0 0 L10 5 L0 10 L2 5 Z", className: "cb-wire-arrow" })
-              )),
-              wireElements,
-              preview && h("path", {
-                className: "cb-wire cb-wire-preview",
-                markerEnd: directed ? markerEnd : void 0,
-                d: "M " + preview.x + " " + preview.y + " L " + cursor.x + " " + cursor.y
-              })
-            ),
-            graph.boxes.map(renderCard)
-          )
-        ),
-        h(
-          "div",
-          { className: "cb-network-actions" },
-          h("p", { role: "status" }, notice || (source ? tr(directed ? "netLinking" : "netUndirectedLinking").replace("{title}", () => nodePath2(source)) : activeLink ? direction(activeLink.a, activeLink.b, activeLink.directed) : selected ? nodePath2(selected) : "")),
-          source ? action(tr("cancel"), cancel) : activeLink ? action(tr("netRemove"), (e) => remove(activeLink, e), { disabled: linkBusy(activeLink) }) : selected && h(
+          frames && h(
             React.Fragment,
             null,
-            action(tr("netOpen"), () => onOpen(selected.endpoint, false)),
-            selected.writable && action(tr("treeAddChild"), () => onOpen(selected.endpoint, true), { disabled: unavailable(selected) })
+            h("button", { type: "button", className: "cb-btn", "aria-haspopup": "dialog", onClick: () => {
+              toolbar.current.hidePopover();
+              editing.close();
+              setFinding(true);
+            } }, tr("canvasFind")),
+            h("button", {
+              type: "button",
+              className: "cb-btn",
+              "data-canvas-all-links": "",
+              "aria-pressed": !editing.all,
+              disabled: !selected && editing.all,
+              onClick: () => editing.setAll(!editing.all)
+            }, tr("canvasSelectionLinks")),
+            h("button", {
+              type: "button",
+              className: "cb-btn",
+              "data-canvas-links": "",
+              "aria-expanded": editing.list === "all",
+              onClick: (e) => {
+                toolbar.current.hidePopover();
+                editing.list === "all" ? dismissList() : showList(null, e.currentTarget);
+              }
+            }, tr("netLinks")),
+            h("label", { className: "cb-mode-choice" }, tr("netMode"), h(
+              "select",
+              {
+                value: editing.directed ? "directed" : "undirected",
+                "data-canvas-mode": "",
+                "aria-label": tr("netMode"),
+                title: tr(editing.supports ? "netMode" : "netUpdateHost"),
+                disabled: !editing.supports,
+                onChange: (e) => {
+                  editing.cancel();
+                  editing.setDirected(e.target.value === "directed");
+                }
+              },
+              h("option", { value: "directed" }, tr("netDirected")),
+              h("option", { value: "undirected" }, tr("netUndirected"))
+            )),
+            selected?.hasChildren && selected.key !== branchFrame?.row.key && h("button", {
+              type: "button",
+              className: "cb-btn",
+              "data-canvas-focus": selected.key,
+              onClick: () => {
+                toolbar.current.hidePopover();
+                focusBranch(selected);
+              }
+            }, tr("canvasFocusBranch").replace("{title}", () => selected.title)),
+            selected && h("button", {
+              type: "button",
+              className: "cb-btn",
+              "data-canvas-add-child": "",
+              disabled: !selected.writable || !controller.mayWriteCard(selected.endpoint.cardId, "createNode"),
+              onClick: () => {
+                toolbar.current.hidePopover();
+                openOutline(selected.endpoint, true);
+              }
+            }, tr("treeAddChild"))
           ),
-          undoA?.writable && undoB?.writable && canUndo && action(
-            tr("undo"),
-            (e) => write("addEdge", undoA, undoB, undo.rev, e, undo.directed === true),
-            { ref: undoButton, disabled: unavailable(undoA) || unavailable(undoB), title: direction(undoA, undoB, undo.directed === true) }
+          !branchFrame && h(
+            "div",
+            { className: "cb-canvas-zoom" },
+            h("button", { type: "button", className: "cb-btn", onClick: () => {
+              toolbar.current.hidePopover();
+              fit();
+            } }, tr("canvasFit")),
+            h("button", { type: "button", className: "cb-btn", "aria-label": tr("canvasZoomOut"), onClick: () => zoom(1 / 1.25) }, "−"),
+            h("span", { ref: zoomLabel }, Math.round(camera.current.scale * 100) + "%"),
+            h("button", { type: "button", className: "cb-btn", "aria-label": tr("canvasZoomIn"), onClick: () => zoom(1.25) }, "+")
           )
-        ),
-        selected && h(CardOperationStatus, { card: cards.find((card) => card.id === selected.endpoint.cardId) }),
-        chooseLinks?.length > 0 && h(
-          "section",
-          {
-            ref: menu,
-            role: "dialog",
-            "aria-label": tr("netChooseLink"),
-            className: "cb-network-menu",
-            style: { left: choices.x, top: choices.y, maxHeight: choices.maxHeight }
-          },
-          h("strong", null, tr("netChooseLink")),
-          chooseLinks.map((link) => action(
-            edgeName(link),
-            (e) => remove(link, e),
-            { key: link.edge.id, disabled: linkBusy(link), "aria-label": direction(link.a, link.b, link.directed) }
-          )),
-          action(tr("cancel"), () => {
-            setChoices(null);
-            choices.origin?.focus();
-          }, { className: "cb-btn cb-network-keep" })
         )
       );
     };
@@ -4923,13 +5716,262 @@
     };
   }
 
+  // src/shared/release-version.js
+  var RELEASE_PACKAGE = "dsh-cardbench";
+  function installedRelease(bundles) {
+    const row = bundles.find((item) => item.name === RELEASE_PACKAGE);
+    if (row?.installed && row.availability === "profile" && typeof row.version === "string" && isReleaseVersion(row.version.split(/[+-]/, 1)[0])) return row;
+  }
+  function isLocalDirectory(bundle) {
+    return /^(file|link):/i.test(bundle.source) && !/\.(tgz|tar\.gz)$/i.test(bundle.source);
+  }
+  function isReleaseVersion(value) {
+    return typeof value === "string" && value.length <= 128 && /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/.test(value);
+  }
+  function compareReleaseToInstalled(version, installed) {
+    const [current] = installed.split("+");
+    const [core] = current.split("-");
+    const target = version.split(".");
+    const from = core.split(".");
+    for (let i = 0; i < 3; i++) {
+      if (target[i] !== from[i]) return target[i].length - from[i].length || (target[i] > from[i] ? 1 : -1);
+    }
+    return current.includes("-") ? 1 : 0;
+  }
+
+  // src/client/views/version-manager.js
+  function createVersionManager({ React, tr, readVersions, installVersion }) {
+    const h = React.createElement;
+    const Icon = createBoardIcon(React);
+    const withVersion = (key, version) => tr(key).replace("{version}", () => version);
+    return function VersionManager() {
+      const dialog = React.useRef(null);
+      const trigger = React.useRef(null);
+      const closeButton = React.useRef(null);
+      const packagePath = React.useRef(null);
+      const reading = React.useRef(null);
+      const installing = React.useRef(false);
+      const titleId = React.useId();
+      const [catalog, setCatalog] = React.useState(null);
+      const [installed, setInstalled] = React.useState("");
+      const [version, setVersion] = React.useState("");
+      const [confirmed, setConfirmed] = React.useState(false);
+      const [phase, setPhase] = React.useState("idle");
+      const [error, setError] = React.useState("");
+      const [receipt, setReceipt] = React.useState(null);
+      React.useEffect(() => () => reading.current?.abort(), []);
+      React.useEffect(() => {
+        if (dialog.current?.open && receipt?.application === "manual") packagePath.current?.focus();
+      }, [receipt]);
+      async function load(refresh = false) {
+        if (installing.current) return;
+        reading.current?.abort();
+        const request = new AbortController();
+        reading.current = request;
+        setPhase("loading");
+        setConfirmed(false);
+        setError("");
+        if (refresh) setReceipt(null);
+        try {
+          const data = await readVersions({ signal: request.signal });
+          if (request.signal.aborted) return;
+          setCatalog(data);
+          setInstalled(data.installedVersion);
+          setReceipt((previous) => {
+            if (previous?.application === "manual") {
+              return data.localDirectory && previous.fromVersion === data.installedVersion && previous.fromSource === data.installedSource && data.releases.some((row) => row.version === previous.version && row.installable) ? previous : null;
+            }
+            return previous?.version === data.installedVersion ? previous : null;
+          });
+          setVersion((previous) => data.releases.some((row) => row.version === previous) ? previous : data.latestVersion || data.releases[0]?.version || "");
+          setPhase("ready");
+        } catch (failure) {
+          if (request.signal.aborted) return;
+          if (failure.installedVersion) setInstalled(failure.installedVersion);
+          setReceipt(null);
+          setCatalog(null);
+          setVersion("");
+          setError(failure.message || tr("errGeneric"));
+          setPhase("readError");
+        } finally {
+          if (reading.current === request) reading.current = null;
+        }
+      }
+      function open() {
+        dialog.current.showModal();
+        closeButton.current.focus();
+        if (!installing.current) void load();
+      }
+      function closed() {
+        reading.current?.abort();
+        setConfirmed(false);
+        trigger.current?.focus({ preventScroll: true });
+      }
+      const release = catalog?.releases.find((row) => row.version === version);
+      const direction = release ? compareReleaseToInstalled(version, installed) : 0;
+      const changing = phase === "installing";
+      const downgrade = direction < 0;
+      const linked = catalog?.localDirectory;
+      const manual = receipt?.application === "manual";
+      const sameVersion = direction === 0 && !linked;
+      const actionLabel = linked ? "prepareRelease" : downgrade ? "switchVersion" : "upgradeVersion";
+      const canInstall = phase === "ready" && release && release.installable !== false && !sameVersion && !manual && (linked || !downgrade || confirmed);
+      async function install() {
+        if (!canInstall || reading.current || installing.current) return;
+        installing.current = true;
+        setPhase("installing");
+        setError("");
+        setReceipt(null);
+        try {
+          const result = await installVersion(version, {
+            expectedInstalledVersion: installed,
+            expectedSource: catalog.installedSource,
+            confirmDowngrade: downgrade && confirmed
+          });
+          if (result.application === "manual") {
+            setReceipt({ ...result, fromVersion: installed, fromSource: catalog.installedSource });
+          } else {
+            setReceipt(result);
+            setInstalled(result.version);
+            setCatalog((previous) => ({ ...previous, installedSource: result.installedSource, localDirectory: false }));
+          }
+          setPhase("ready");
+        } catch (failure) {
+          setError(failure.message || tr("errGeneric"));
+          setPhase("installError");
+        } finally {
+          setConfirmed(false);
+          installing.current = false;
+        }
+      }
+      return h(
+        React.Fragment,
+        null,
+        h(
+          "button",
+          {
+            ref: trigger,
+            type: "button",
+            className: "cb-tool-btn cb-version-trigger",
+            "aria-haspopup": "dialog",
+            "aria-label": tr("versionManager"),
+            title: tr("versionManager"),
+            onClick: open
+          },
+          h(Icon, { name: "versions" }),
+          h("span", null, tr("versions"))
+        ),
+        h(
+          "dialog",
+          {
+            ref: dialog,
+            className: "cb-archive-dialog cb-version-dialog",
+            "aria-labelledby": titleId,
+            onClose: closed,
+            onKeyDown: (event) => event.stopPropagation()
+          },
+          h(
+            "header",
+            null,
+            h("h2", { id: titleId }, tr("versionManager")),
+            h("button", {
+              type: "button",
+              ref: closeButton,
+              className: "cb-icon-btn",
+              "aria-label": tr("close"),
+              title: tr("close"),
+              onClick: () => dialog.current.close()
+            }, "✕")
+          ),
+          installed && h(
+            "dl",
+            { className: "cb-version-facts" },
+            h("div", null, h("dt", null, tr("installedVersion")), h("dd", null, installed)),
+            catalog && h("div", null, h("dt", null, tr("latestRelease")), h("dd", null, catalog.latestVersion || tr("noReleases")))
+          ),
+          linked && h("p", null, tr("localDirectoryVersion")),
+          catalog?.releases.length > 0 && h(
+            "label",
+            { className: "cb-version-select" },
+            tr("chooseVersion"),
+            h(
+              "select",
+              {
+                value: version,
+                disabled: changing || phase === "loading",
+                onChange: (event) => {
+                  setVersion(event.target.value);
+                  setConfirmed(false);
+                  setReceipt(null);
+                }
+              },
+              catalog.releases.map((row) => h("option", { key: row.version, value: row.version }, row.version))
+            )
+          ),
+          release?.installable === false && h("p", { role: "status" }, tr("missingVersionAsset")),
+          downgrade && release.installable !== false && h(
+            "div",
+            { className: "cb-version-downgrade" },
+            h("p", { id: titleId + "-compatibility" }, tr(version === "0.0.1" ? "downgradeV1Hint" : "downgradeHint")),
+            ["0.0.1", "0.0.2", "0.0.3"].includes(version) && h("p", null, tr("oldVersionUpdates")),
+            !linked && h("label", null, h("input", {
+              type: "checkbox",
+              checked: confirmed,
+              "aria-describedby": titleId + "-compatibility",
+              disabled: changing || phase !== "ready",
+              onChange: (event) => setConfirmed(event.target.checked)
+            }), withVersion("confirmDowngrade", version))
+          ),
+          h("div", { role: "status" }, phase === "loading" ? tr("loadingVersions") : changing ? withVersion(linked ? "preparingRelease" : "installingVersion", version) : receipt ? withVersion(manual ? "releasePrepared" : "versionInstalled", receipt.version) : ""),
+          error && h("p", { role: "alert", className: "cb-note-error" }, tr(phase !== "installError" ? "readVersionsFailed" : linked ? "prepareReleaseFailed" : "installVersionFailed"), " ", error),
+          manual && h(
+            React.Fragment,
+            null,
+            h("p", { id: titleId + "-manual" }, tr("manualInstallSteps")),
+            h(
+              "label",
+              { className: "cb-version-select" },
+              tr("hostPackagePath"),
+              h("input", {
+                ref: packagePath,
+                type: "text",
+                readOnly: true,
+                value: receipt.spec,
+                dir: "ltr",
+                "aria-describedby": titleId + "-manual",
+                onFocus: (event) => event.currentTarget.select(),
+                onClick: (event) => event.currentTarget.select()
+              })
+            )
+          ),
+          receipt && !manual && h("p", { className: "cb-version-activation" }, tr(receipt.application === "applied" ? "versionActivation" : "versionRestart")),
+          h(
+            "div",
+            { className: "cb-confirm-actions" },
+            h("button", {
+              type: "button",
+              className: "cb-btn",
+              disabled: changing || phase === "loading",
+              onClick: () => void load(true)
+            }, tr("refreshVersions")),
+            version && !manual && h(
+              "button",
+              { type: "button", className: "cb-btn cb-btn-primary", disabled: !canInstall, onClick: install },
+              sameVersion ? tr("alreadyInstalled") : withVersion(actionLabel, version)
+            )
+          )
+        )
+      );
+    };
+  }
+
   // src/client/views/page.js
-  function createBoardViews({ React, controller, tr, format, notes, Drawer, useArrangement, stylesheet, SplitResizer }) {
+  function createBoardViews({ React, controller, tr, format, notes, Drawer, useArrangement, stylesheet, SplitResizer, versionActions }) {
     const h = React.createElement;
     const Icon = createBoardIcon(React);
     const FreeCanvas = createFreeCanvas({ React, tr, controller });
-    const Network = createNetworkView({ React, controller, tr, format });
     const NodeDeletion = createNodeDeletionView({ React, controller, tr });
+    const VersionManager = createVersionManager({ React, tr, ...versionActions });
     const {
       changeView,
       getSnapshot,
@@ -4939,7 +5981,7 @@
       focusComposer,
       findCard,
       openCard,
-      openNetwork,
+      openCanvas,
       closeDrawer,
       elements
     } = controller;
@@ -4948,14 +5990,14 @@
     const boardFields = [
       "cards",
       "threads",
-      "section",
       "view",
       "phase",
       "error",
       "boardStatus",
       "query",
       "openCardId",
-      "networkCardId",
+      "canvasTarget",
+      "revealedCardId",
       "outlineTarget",
       "operations",
       "archiveOperations",
@@ -4971,34 +6013,6 @@
         boardSnapshot = Object.fromEntries(boardFields.map((key) => [key, state[key]]));
       }
       return boardSnapshot;
-    }
-    function SectionTabs({ section, onChange }) {
-      const sections = ["board", "tree"];
-      function onKeyDown(event) {
-        let next;
-        if (event.key === "Home") next = "board";
-        else if (event.key === "End") next = "tree";
-        else if (event.key === "ArrowLeft" || event.key === "ArrowRight") next = section === "board" ? "tree" : "board";
-        else return;
-        event.preventDefault();
-        event.currentTarget.querySelector("#cb-tab-" + next)?.focus();
-        onChange(next);
-      }
-      return h(
-        "div",
-        { className: "cb-tabs", role: "tablist", "aria-label": tr("tabViews"), onKeyDown },
-        sections.map((id) => h("button", {
-          key: id,
-          id: "cb-tab-" + id,
-          type: "button",
-          role: "tab",
-          className: "cb-tab",
-          "aria-selected": id === section,
-          "aria-controls": "cb-tab-panel",
-          tabIndex: id === section ? 0 : -1,
-          onClick: () => onChange(id)
-        }, h(Icon, { name: id }), tr(id === "board" ? "boardTab" : "ideaTreeTab")))
-      );
     }
     function EmptyState({ icon, message, action, onAction }) {
       return h(
@@ -5033,6 +6047,7 @@
       const s = useStore(selectBoard);
       const panelRef = React.useRef(null);
       const searchRef = React.useRef(null);
+      const canvasToolsId = React.useId();
       const [, setMinute] = React.useState(() => Math.floor(Date.now() / 6e4));
       React.useEffect(() => {
         const stop = globalThis.document ? watchBoard((options) => {
@@ -5052,7 +6067,6 @@
       }, []);
       function handlePanelKey(event) {
         if (event.defaultPrevented || event.nativeEvent.isComposing || event.metaKey || event.ctrlKey || event.altKey) return;
-        if (s.section !== "board") return;
         const target = event.target;
         if (!event.currentTarget.contains(target)) return;
         const dialog = target.closest('dialog, [role="dialog"], [role="alertdialog"]');
@@ -5071,11 +6085,10 @@
         event.preventDefault();
         event.stopPropagation();
       }
-      const graph = s.section === "tree";
-      const inArchive = !graph && s.boardStatus === "archived";
+      const inArchive = s.boardStatus === "archived";
       const archiveLabel = tr(inArchive ? "backToBoard" : "archiveBox");
-      const split = !graph && s.view === "split";
-      const canvas = !graph && s.view === "canvas";
+      const split = s.view === "split";
+      const canvas = s.view === "canvas";
       const listed = React.useMemo(
         () => s.cards.filter((card) => card.status === s.boardStatus),
         [s.cards, s.boardStatus]
@@ -5094,8 +6107,11 @@
         return searchText.get(card).includes(query);
       }
       const matches = React.useMemo(() => query ? filtered.filter(matchesQuery) : filtered, [filtered, query, searchText]);
-      const arrangement = useArrangement(listed, matches, graph ? "tree" : s.view);
+      const arrangement = useArrangement(listed, matches, s.view);
       const visible = arrangement.orderedCards;
+      const revealed = canvas && s.revealedCardId && !visible.some((card) => card.id === s.revealedCardId) ? listed.find((card) => card.id === s.revealedCardId) : null;
+      const canvasCards = React.useMemo(() => revealed ? [...visible, revealed] : visible, [visible, revealed]);
+      const revealCard = React.useCallback((cardId) => set({ revealedCardId: cardId }), []);
       const selected = visible.find((card) => card.id === s.openCardId) || visible[0];
       const selectedId = selected?.id ?? null;
       React.useEffect(() => {
@@ -5103,9 +6119,8 @@
         if (selectedId === null) closeDrawer();
         else openCard(selectedId);
       }, [split, selectedId, s.openCardId]);
-      function openNode(node, addChild) {
-        const card = findCard(node.cardId);
-        if (card) openCard(card.id, { ...node, addChild }, !matchesQuery(card));
+      function openNode(node, addChild = false, canvasView = null) {
+        openCard(node.cardId, { ...node, addChild }, canvasView);
       }
       function renderDrawer(card, inline) {
         if (!card) return null;
@@ -5114,14 +6129,14 @@
           key: card.id,
           card,
           inline,
-          onOpenNetwork: openNetwork,
+          onOpenCanvas: openCanvas,
           initialTarget: target?.cardId === card.id ? target : null,
           onTargetRead: () => {
             if (getSnapshot().outlineTarget === target) set({ outlineTarget: null });
           }
         });
       }
-      function renderNote(card) {
+      function renderNote(card, options) {
         const groupId = cardGroupId(card, s.groups);
         return h(NoteCard, {
           groupId,
@@ -5137,7 +6152,8 @@
           // Keep the focused grip mounted while its keyboard move is being saved.
           canMove: controller.mayWriteCard(card.id, "moveCard") || controller.cardOperation(card.id)?.verb === "moveCard",
           timeLabel: relTime(card.updatedAt),
-          localeKey
+          localeKey,
+          ...options
         });
       }
       let body;
@@ -5145,8 +6161,41 @@
         body = null;
       } else if ((s.phase === "loading" || s.phase === "idle") && s.cards.length === 0) {
         body = h("div", { className: "cb-empty" }, tr("loading"));
-      } else if (graph) {
-        body = s.cards.some((card) => card.status === "active" || card.pendingAction) ? h(Network, { initialCardId: s.networkCardId, focusRoot: Boolean(s.networkCardId), onOpen: openNode }) : h(EmptyState, { icon: "tree", message: tr("treeEmpty") });
+      } else if (canvas && listed.length > 0) {
+        body = h(
+          React.Fragment,
+          null,
+          revealed && h(
+            "div",
+            { className: "cb-canvas-filter" },
+            h("span", { role: "status" }, tr("canvasRevealedCard").replace("{title}", () => revealed.title)),
+            h(
+              "button",
+              { type: "button", className: "cb-link", onClick: () => set({ revealedCardId: null, canvasTarget: null }) },
+              tr("canvasBackToFilter")
+            )
+          ),
+          !canvasCards.length && h(
+            "div",
+            { className: "cb-canvas-filter" },
+            h("span", { role: "status" }, tr(query ? "noMatch" : "groupEmpty")),
+            h("button", { type: "button", className: "cb-link", onClick: () => {
+              controller.filterGroup(ALL_GROUPS);
+              set({ query: "" });
+            } }, tr("canvasClearFilter"))
+          ),
+          h(FreeCanvas, {
+            key: s.boardStatus,
+            toolsId: canvasToolsId,
+            cards: s.cards,
+            visible: canvasCards,
+            renderNote,
+            scope: s.boardStatus,
+            target: s.canvasTarget,
+            onRevealCard: revealCard,
+            onOpenNode: openNode
+          })
+        );
       } else if (visible.length === 0 && query) {
         body = h(EmptyState, {
           icon: "search",
@@ -5166,8 +6215,6 @@
         });
       } else if (visible.length === 0) {
         body = inArchive ? h(EmptyState, { icon: "archive", message: tr("archiveEmpty") }) : h(EmptyState, { icon: "note", message: tr("empty"), action: tr("writeFirstNote"), onAction: focusComposer });
-      } else if (canvas) {
-        body = h(FreeCanvas, { key: s.boardStatus, cards: s.cards, visible, renderNote, scope: s.boardStatus });
       } else if (split) {
         body = h(
           "div",
@@ -5177,11 +6224,11 @@
           h(
             "nav",
             { className: "cb-rail", "aria-label": tr("cards"), ...arrangement.listProps },
-            visible.map(renderNote)
+            visible.map((card) => renderNote(card))
           )
         );
       } else {
-        body = h("div", { className: "cb-grid", ...arrangement.listProps }, visible.map(renderNote));
+        body = h("div", { className: "cb-grid", ...arrangement.listProps }, visible.map((card) => renderNote(card)));
       }
       return h(
         "div",
@@ -5190,14 +6237,21 @@
         h(
           "div",
           { className: "cb-topbar" },
-          h(SectionTabs, { section: s.section, onChange: (section) => {
-            if (section === s.section) return;
-            if (section === "tree") openNetwork();
-            else controller.showBoard();
-          } }),
+          h(
+            "div",
+            { className: "cb-views", role: "group", "aria-label": tr("layout") },
+            ["grid", "split", "canvas"].map((view) => h("button", {
+              key: view,
+              type: "button",
+              className: "cb-view-btn",
+              "aria-pressed": s.view === view,
+              onClick: () => changeView(view)
+            }, h(Icon, { name: view, size: 15 }), tr(view + "View")))
+          ),
           h(
             "div",
             { className: "cb-tools" },
+            h(VersionManager),
             h(
               "button",
               {
@@ -5234,15 +6288,28 @@
           h(
             "div",
             { className: "cb-heading" },
-            h("h1", { className: "cb-title" }, tr(inArchive ? "archiveBox" : graph ? "treeNetwork" : "title")),
-            !graph && listed.length > 0 && h(
+            h("h1", { className: "cb-title" }, tr(inArchive ? "archiveBox" : "title")),
+            listed.length > 0 && h(
               "span",
               { className: "cb-count" },
               query || s.groupFilter !== ALL_GROUPS ? tr("matchedCount").replace("{n}", String(matches.length)).replace("{total}", String(listed.length)) : listed.length
+            ),
+            canvas && listed.length > 0 && h(
+              "button",
+              {
+                type: "button",
+                className: "cb-tool-btn cb-canvas-tools-toggle",
+                "data-canvas-tools-toggle": "",
+                popovertarget: canvasToolsId,
+                title: tr("canvasTools"),
+                "aria-label": tr("canvasTools")
+              },
+              h(Icon, { name: "settings", size: 16 }),
+              tr("canvasTools")
             )
           ),
-          !graph && h(GroupPicker, { mode: "filter", value: s.groupFilter, onChange: controller.filterGroup }),
-          !graph && h("label", { className: "cb-search-box" }, h(Icon, { name: "search" }), h("input", {
+          h(GroupPicker, { mode: "filter", value: s.groupFilter, onChange: controller.filterGroup }),
+          h("label", { className: "cb-search-box" }, h(Icon, { name: "search" }), h("input", {
             ref: searchRef,
             className: "cb-search",
             type: "search",
@@ -5251,30 +6318,14 @@
             "aria-label": tr("search"),
             "aria-keyshortcuts": "/",
             onChange: (event) => set({ query: event.target.value })
-          }), h("kbd", { className: "cb-shortcut", "aria-hidden": true }, "/")),
-          !graph && h(
-            "div",
-            { className: "cb-views", role: "group", "aria-label": tr("layout") },
-            ["grid", "split", "canvas"].map((view) => h(
-              "button",
-              {
-                key: view,
-                type: "button",
-                className: "cb-view-btn",
-                "aria-pressed": s.view === view,
-                onClick: () => changeView(view)
-              },
-              h(Icon, { name: view, size: 15 }),
-              tr(view + "View")
-            ))
-          )
+          }), h("kbd", { className: "cb-shortcut", "aria-hidden": true }, "/"))
         ),
         h(
           "div",
           {
-            id: "cb-tab-panel",
-            role: "tabpanel",
-            "aria-labelledby": "cb-tab-" + s.section,
+            id: "cb-board-content",
+            role: "region",
+            "aria-label": tr(inArchive ? "archiveBox" : s.view + "View"),
             className: split ? "cb-scroll cb-scroll-split" : canvas ? "cb-scroll cb-scroll-canvas" : "cb-scroll",
             ref: (element) => {
               elements.board = element;
@@ -5297,11 +6348,11 @@
         ),
         h(
           "div",
-          { className: inArchive || graph ? "cb-toast-host" : split ? "cb-dock cb-dock-split" : "cb-dock" },
+          { className: inArchive ? "cb-toast-host" : split ? "cb-dock cb-dock-split" : "cb-dock" },
           h(Toast),
-          !inArchive && !graph && h(Composer)
+          !inArchive && h(Composer)
         ),
-        !graph && !split && s.openCardId !== null ? renderDrawer(findCard(s.openCardId), false) : null
+        !split && s.openCardId !== null ? renderDrawer(findCard(s.openCardId), false) : null
       );
     }
     function SidebarIcon({ size = 16, active }) {
@@ -5397,7 +6448,7 @@
         current.current = null;
         setView(null);
       }
-      async function read2() {
+      async function read() {
         current.current?.abort();
         const request = new AbortController();
         current.current = request;
@@ -5424,7 +6475,7 @@
             className: "cb-link",
             "aria-expanded": expanded,
             "aria-controls": expanded ? contentId : void 0,
-            onClick: expanded ? close : read2
+            onClick: expanded ? close : read
           }, tr(expanded ? "turnHide" : "turnShow"))
         ),
         !hasSession && h("p", { className: "cb-turn-empty" }, tr("turnUnbound")),
@@ -5436,7 +6487,7 @@
           view.phase === "ready" && h(HistoryResult, { data: view.data }),
           h(
             "button",
-            { type: "button", className: "cb-btn", onClick: read2 },
+            { type: "button", className: "cb-btn", onClick: read },
             tr(view.phase === "error" ? "retry" : "turnRefresh")
           )
         )
@@ -5494,11 +6545,11 @@
         )
       );
     }
-    function Tree({ card, threads, initialTarget, onTargetRead, active = true }) {
+    function Tree({ card, threads, initialTarget, onTargetRead, onSelectNode, active = true }) {
       const archivedSessionIds = controller.useStore((s) => s.archivedSessionIds);
       controller.useStore(() => controller.cardOperation(card.id));
       controller.useStore((s) => s.deletions?.some((plan) => plan.cardId === card.id));
-      const { root, nodes } = useMemo(() => buildNodeTree(card, threads), [card, threads]);
+      const { root, nodes } = controller.getBoardTree(card, threads);
       const targetNode = initialTarget && nodes.get(initialTarget.nodeId);
       const [selectedId, setSelected] = useState(() => {
         if (initialTarget) return targetNode?.id ?? card.id;
@@ -5535,6 +6586,9 @@
         };
       }, []);
       const selected = nodes.get(selectedId) || root;
+      React.useLayoutEffect(() => {
+        onSelectNode?.(selected.id);
+      }, [selected.id, onSelectNode]);
       const currentNodeId = useRef(selected.id);
       currentNodeId.current = selected.id;
       const trail = nodePath(selected);
@@ -5976,9 +7030,159 @@
     };
   }
 
+  // src/client/version-actions.js
+  var releaseErrors = {
+    release_catalog_unavailable: "versionCatalogOffline",
+    release_package_unavailable: "versionPackageMissing",
+    release_integrity_failed: "versionIntegrity",
+    release_cache_unavailable: "versionCache",
+    release_manager_unavailable: "versionManagerUnavailable",
+    release_install_busy: "versionBusy",
+    release_install_changed: "versionChanged",
+    release_install_review: "versionReview",
+    release_receipt_unknown: "versionReceiptUnknown"
+  };
+  function createVersionActions(tr, getManager) {
+    const { api } = createTransport(tr);
+    function manager() {
+      const service = getManager();
+      if (!service) throw new Error(tr("versionManagerUnavailable"));
+      return service;
+    }
+    async function readInstalled(service) {
+      const result = await service.listBundles();
+      if (!result.ok) throw new Error(result.error?.message || tr("versionManagerUnavailable"));
+      const row = installedRelease(result.value);
+      if (!row) throw new Error(tr("versionManagerUnavailable"));
+      return row;
+    }
+    async function releaseRequest(path, options) {
+      try {
+        return await api(path, { cache: "no-store", ...options });
+      } catch (error) {
+        if (error.code === "release_package_unavailable" && error.status === 502) error.message = tr("versionDownloadOffline");
+        else if (Object.hasOwn(releaseErrors, error.code)) error.message = tr(releaseErrors[error.code]);
+        throw error;
+      }
+    }
+    async function readVersions({ signal } = {}) {
+      const installed = await readInstalled(manager());
+      signal?.throwIfAborted();
+      try {
+        const catalog = await releaseRequest(ROUTES.releaseVersions, { signal });
+        if (!Array.isArray(catalog?.releases) || !catalog.releases.every((row) => isReleaseVersion(row?.version) && typeof row.installable === "boolean")) {
+          throw new Error(tr("errIncompleteResponse"));
+        }
+        return {
+          ...catalog,
+          installedVersion: installed.version,
+          installedSource: installed.source,
+          localDirectory: isLocalDirectory(installed)
+        };
+      } catch (error) {
+        if (!signal?.aborted) error.installedVersion = installed.version;
+        throw error;
+      }
+    }
+    function post(path, body, signal) {
+      return releaseRequest(path, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+        signal
+      });
+    }
+    async function installVersion(version, options = {}) {
+      if (!isReleaseVersion(version)) throw new Error(tr("versionPackageMissing"));
+      const { expectedInstalledVersion, confirmDowngrade = false, signal } = options;
+      const service = manager();
+      const installed = await readInstalled(service);
+      signal?.throwIfAborted();
+      if (installed.version !== expectedInstalledVersion || Object.hasOwn(options, "expectedSource") && installed.source !== options.expectedSource) {
+        throw new Error(tr("versionChanged"));
+      }
+      if (isLocalDirectory(installed)) {
+        const prepared = await post(ROUTES.releasePackage, { version }, signal);
+        if (prepared?.version !== version || typeof prepared.spec !== "string" || !prepared.spec) {
+          throw new Error(tr("errIncompleteResponse"));
+        }
+        const current = await readInstalled(service);
+        if (current.version !== installed.version || current.source !== installed.source) throw new Error(tr("versionChanged"));
+        signal?.throwIfAborted();
+        return { version, application: "manual", spec: prepared.spec };
+      }
+      const direction = compareReleaseToInstalled(version, installed.version);
+      if (!direction || direction < 0 && !confirmDowngrade) throw new Error(tr("versionReview"));
+      const requestId = newRequestId();
+      let result;
+      try {
+        result = await post(ROUTES.releaseInstall, {
+          version,
+          expectedInstalledVersion,
+          expectedSource: installed.source,
+          confirmDowngrade,
+          requestId
+        }, signal);
+      } catch (error) {
+        if (error.code && error.code !== "release_receipt_unknown" || error.status && error.status < 500) throw error;
+        try {
+          const reply = await service.waitForInstall(requestId);
+          if (reply?.ok) result = reply.value;
+        } catch {
+        }
+        if (!result) throw new Error(tr("versionReceiptUnknown"));
+      }
+      if (!result?.application) throw new Error(tr("versionReceiptUnknown"));
+      if (result.application !== "applied" && result.application !== "restart-required") {
+        const detail = result?.reason || result?.error?.code || result?.packageResult?.kind || result?.application;
+        throw new Error([tr("versionNativeFailure"), detail].filter(Boolean).join(" "));
+      }
+      if (result.bundle !== RELEASE_PACKAGE || result.version !== version) throw new Error(tr("versionReceiptUnknown"));
+      let observed;
+      try {
+        observed = await readInstalled(service);
+      } catch {
+      }
+      if (observed && observed.version !== version && !(result.application === "restart-required" && observed.version === installed.version)) {
+        throw new Error(tr("versionChanged"));
+      }
+      return { version, application: result.application, installedSource: observed?.version === version ? observed.source : void 0 };
+    }
+    return { readVersions, installVersion };
+  }
+
   // src/client/labels.js
   var labels = {
     zh: {
+      versions: "版本",
+      versionManager: "版本管理",
+      installedVersion: "已安装版本",
+      latestRelease: "最新正式版",
+      chooseVersion: "选择版本",
+      refreshVersions: "刷新版本",
+      loadingVersions: "正在获取正式版本…",
+      noReleases: "暂无正式版",
+      alreadyInstalled: "已安装",
+      upgradeVersion: "升级到 {version}",
+      switchVersion: "切换到 {version}",
+      prepareRelease: "准备正式包 {version}",
+      downgradeHint: "旧版本可能无法读取现有白板数据。切换前请先备份。",
+      downgradeV1Hint: "0.0.1 使用第 1 版存储格式，无法直接读取当前的第 5 版数据。请先备份白板和会话数据。",
+      oldVersionUpdates: "切换后，如需再升级，请从 DSH 插件页安装新版。",
+      localDirectoryVersion: "当前配置使用本地开发链接。准备所选正式包后，可在 DSH 插件页用它替换开发链接。源码目录会保留。",
+      preparingRelease: "正在准备并校验 {version} 的安装包…",
+      releasePrepared: "{version} 的安装包已校验，等待手动安装。",
+      hostPackagePath: "DSH 主机上的安装包路径",
+      manualInstallSteps: "先复制下方路径，再到 DSH 插件页解除当前开发链接。然后在同一页用复制的路径安装正式包。",
+      prepareReleaseFailed: "未能准备安装包。请刷新版本列表后重试。",
+      missingVersionAsset: "此版本缺少可校验的安装包，请选择其他版本。",
+      confirmDowngrade: "我确认降级到 {version}",
+      installingVersion: "正在安装 {version}…",
+      versionInstalled: "已安装 {version}。",
+      versionActivation: "请刷新页面，载入已安装版本的白板。",
+      versionRestart: "请重启当前 DSH 实例，再打开白板以启用此版本。",
+      readVersionsFailed: "无法获取版本列表。",
+      installVersionFailed: "请刷新版本列表核对安装结果，再决定是否重试。",
       permanentDelete: "永久删除",
       confirmPermanentDelete: "确认永久删除",
       deletingNode: "正在删除…",
@@ -6022,11 +7226,13 @@
       netOpen: "打开节点",
       netHint: "先点起点，再点终点，也可从起点拖到终点。右键连线可解除。",
       netEmpty: "还没有关联",
-      netChooseDifferent: "请选择两个不同的活动端点。",
-      netExists: "这个方向的关联已存在。",
+      netExists: "这条关联已存在。",
+      netChangedElsewhere: "关联已在其他窗口更改。请核对当前连线，再选择端点。",
       netAdded: "已关联",
       netRemoved: "已解除关联",
       netRemove: "解除关联",
+      netChoosePort: "选择要连接的节点",
+      netMissedPort: "未连接。请松手到节点右侧圆点，或依次点两个圆点。",
       netStartPort: "选择为起点",
       netEndPort: "连接到此终点",
       netSourcePort: "起点",
@@ -6086,7 +7292,7 @@
       boardTab: "白板",
       ideaTreeTab: "节点",
       tabViews: "工作台视图",
-      openNetwork: "查看关系图",
+      openCanvas: "在画布中定位",
       treeEmpty: "暂无可显示的活动卡片",
       treeView: "节点树",
       treeNodes: "节点",
@@ -6154,9 +7360,21 @@
       turnOtherReason: "其他结束原因（{reason}）",
       turnInheritedOnly: "此会话继承了上级历史，尚无本节点自己的轮次。",
       layout: "白板布局",
+      childCount: "{n} 个子节点",
+      backToCanvas: "返回画布",
       resizePanes: "调整主窗宽度",
       gridView: "网格",
-      canvasView: "自由画布",
+      canvasView: "画布",
+      canvasTools: "画布工具",
+      canvasSelectionLinks: "只看所选节点的关联",
+      canvasSelectNode: "选择「{title}」",
+      canvasFind: "查找卡片或节点",
+      canvasFindByName: "按名称查找",
+      canvasMoreNodes: "显示更多节点",
+      canvasCrossLinks: "跨卡关联",
+      canvasFocusBranch: "聚焦「{title}」",
+      canvasHiddenLinks: "{n} 条隐藏关联",
+      canvasReturn: "返回画布",
       canvasMove: "移动「{title}」。拖动手柄、按方向键，或先点手柄再点落点。",
       canvasPlace: "点选卡片的落点，或按 Esc 取消。",
       canvasFit: "适应画布",
@@ -6231,6 +7449,20 @@
       errStorage: "白板存储不可用：数据文件可能损坏，已停止写入",
       errStale: "这张便签刚被别处改过，已换成最新版本，请再操作一次",
       errGeneric: "操作失败",
+      canvasRevealedCard: "临时显示筛选外的卡片「{title}」",
+      canvasBackToFilter: "返回筛选结果",
+      canvasClearFilter: "清除筛选",
+      versionCatalogOffline: "无法读取项目的正式发布记录。请检查 DSH 主机到 GitHub 的连接后重试。",
+      versionPackageMissing: "所选版本没有可验证的正式安装包。请刷新版本列表。",
+      versionDownloadOffline: "下载失败。请检查 DSH 主机到镜像和 GitHub 发布附件的连接后重试。",
+      versionIntegrity: "安装包的 SHA-256 与正式附件不符，已停止安装。",
+      versionCache: "DSH 无法保存安装包。请检查主机缓存目录的权限和磁盘空间。",
+      versionManagerUnavailable: "当前连接无法管理此 profile 的 Cardbench 安装。请在 DSH 插件页核对安装和权限。",
+      versionChanged: "安装来源或版本已经改变。请刷新后重新选择。",
+      versionReview: "请重新核对所选版本；切换到旧版需要确认。",
+      versionReceiptUnknown: "未能确认安装结果。请在 DSH 插件页核对已安装版本后再试。",
+      versionNativeFailure: "DSH 未能完成安装。可在插件页查看详情。",
+      versionBusy: "另一个版本安装正在进行。请等它完成后刷新。",
       errBoardFormat: "收到的白板数据不完整，请重试。",
       justNow: "刚刚",
       minutesAgo: "{n} 分钟前",
@@ -6266,6 +7498,35 @@
       forkHint: "继承这条讨论到当前为止的上下文"
     },
     en: {
+      versions: "Versions",
+      versionManager: "Version manager",
+      installedVersion: "Installed version",
+      latestRelease: "Latest stable release",
+      chooseVersion: "Select version",
+      refreshVersions: "Refresh versions",
+      loadingVersions: "Checking stable releases…",
+      noReleases: "No stable releases",
+      alreadyInstalled: "Installed",
+      upgradeVersion: "Upgrade to {version}",
+      switchVersion: "Switch to {version}",
+      prepareRelease: "Prepare release {version}",
+      downgradeHint: "Older versions may be unable to read existing board data. Back it up before switching.",
+      downgradeV1Hint: "Version 0.0.1 uses storage format 1 and cannot directly read the current format 5 data. Back up your board and sessions first.",
+      oldVersionUpdates: "After switching, install future updates from the DSH Plugins page.",
+      localDirectoryVersion: "This profile uses a local development link. Prepare a release package here, then replace the link on the DSH Plugins page. Your source directory is kept.",
+      preparingRelease: "Preparing and verifying the package for {version}…",
+      releasePrepared: "Package {version} is verified and ready for manual installation.",
+      hostPackagePath: "Package path on the DSH host",
+      manualInstallSteps: "Copy the path below first. Then open DSH Plugins, remove the current development link, and install the release from the copied path on that page.",
+      prepareReleaseFailed: "Could not prepare the package. Refresh the release list and try again.",
+      missingVersionAsset: "This release has no verifiable install package. Choose another version.",
+      confirmDowngrade: "I confirm the downgrade to {version}",
+      installingVersion: "Installing {version}…",
+      versionInstalled: "Installed {version}.",
+      versionActivation: "Refresh the page to load the installed version of the board.",
+      versionRestart: "Restart this DSH instance, then open the board to use this version.",
+      readVersionsFailed: "Could not load the release list.",
+      installVersionFailed: "Refresh the release list to check the installation before retrying.",
       permanentDelete: "Delete permanently",
       confirmPermanentDelete: "Confirm permanent deletion",
       deletingNode: "Deleting…",
@@ -6309,11 +7570,13 @@
       netOpen: "Open node",
       netHint: "Choose the source, then the target, or drag between them. Right-click a line to disconnect it.",
       netEmpty: "No connections yet",
-      netChooseDifferent: "Choose two different active endpoints.",
-      netExists: "A connection already exists in this direction.",
+      netExists: "This connection already exists.",
+      netChangedElsewhere: "This connection changed in another window. Check the current links before choosing the endpoints again.",
       netAdded: "Connected",
       netRemoved: "Connection removed",
       netRemove: "Disconnect",
+      netChoosePort: "Choose a connection endpoint",
+      netMissedPort: "No connection made. Release on a node’s right-hand dot, or tap two dots in order.",
       netStartPort: "Choose as source",
       netEndPort: "Connect to this target",
       netSourcePort: "Source",
@@ -6373,7 +7636,7 @@
       boardTab: "Board",
       ideaTreeTab: "Nodes",
       tabViews: "Workbench views",
-      openNetwork: "View network",
+      openCanvas: "Locate on canvas",
       treeEmpty: "No active cards to display",
       treeView: "Node tree",
       treeNodes: "Nodes",
@@ -6441,9 +7704,21 @@
       turnOtherReason: "Other end reason ({reason})",
       turnInheritedOnly: "This session has inherited history and no turns of its own yet.",
       layout: "Board layout",
+      childCount: "Child nodes · {n}",
+      backToCanvas: "Back to canvas",
       resizePanes: "Resize main pane",
       gridView: "Grid",
-      canvasView: "Free canvas",
+      canvasView: "Canvas",
+      canvasTools: "Canvas tools",
+      canvasSelectionLinks: "Only connections to selection",
+      canvasSelectNode: "Select “{title}”",
+      canvasFind: "Find a card or node",
+      canvasFindByName: "Search by name",
+      canvasMoreNodes: "Show more nodes",
+      canvasCrossLinks: "Cross-card connections",
+      canvasFocusBranch: "Focus on “{title}”",
+      canvasHiddenLinks: "{n} hidden connections",
+      canvasReturn: "Back to canvas",
       canvasMove: "Move “{title}”. Drag, use the arrow keys, or click the handle and then a destination.",
       canvasPlace: "Choose a position for the card, or press Escape to cancel.",
       canvasFit: "Fit cards",
@@ -6518,6 +7793,20 @@
       errStorage: "Board storage is unavailable; writes are stopped until the data file is repaired",
       errStale: "This note changed elsewhere; the latest version is shown, try again",
       errGeneric: "Action failed",
+      canvasRevealedCard: "Showing “{title}” outside the current filter",
+      canvasBackToFilter: "Back to filtered cards",
+      canvasClearFilter: "Clear filters",
+      versionCatalogOffline: "The release history is unavailable. Check the DSH host’s connection to GitHub and retry.",
+      versionPackageMissing: "This version has no verified release package. Refresh the version list.",
+      versionDownloadOffline: "Download failed. Check the DSH host’s connection to the mirror and GitHub release assets, then retry.",
+      versionIntegrity: "The package SHA-256 differs from the official release asset. Installation stopped.",
+      versionCache: "DSH could not save the package. Check cache permissions and free disk space on the host.",
+      versionManagerUnavailable: "This connection cannot manage Cardbench in this profile. Check the installation and permissions in DSH Plugins.",
+      versionChanged: "The installed version or its source changed. Refresh and select the version again.",
+      versionReview: "Review the selected version and confirm any downgrade.",
+      versionReceiptUnknown: "The installation outcome is unknown. Check the installed version in DSH Plugins before retrying.",
+      versionNativeFailure: "DSH could not complete installation. Check the Plugins page for details.",
+      versionBusy: "Another installation is in progress. Refresh when it finishes.",
       errBoardFormat: "The board data was incomplete. Please retry.",
       justNow: "just now",
       minutesAgo: "{n} min ago",
@@ -6590,7 +7879,7 @@
   border-bottom: 1px solid var(--dsw-alias-border-l1);
   background: var(--cb-surface);
 }
-.cb-tabs, .cb-tools, .cb-views { display: flex; align-items: center; gap: 4px; }
+.cb-tools, .cb-views { display: flex; align-items: center; gap: 4px; }
 .cb-tools { margin-inline-start: auto; }
 .cb-tab, .cb-tool-btn, .cb-view-btn {
   display: inline-flex;
@@ -6618,6 +7907,20 @@
 .cb-tool-btn { min-width: 36px; padding-inline: 10px; }
 .cb-refresh { padding: 0; }
 .cb-tool-btn:disabled { opacity: .55; cursor: progress; }
+.cb-canvas-filter {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  padding-block: 4px;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+}
+.cb-canvas-filter .cb-link { min-height: 32px; }
+@media (pointer: coarse) {
+  .cb-canvas-filter .cb-link { min-height: 44px; }
+}
+
 .cb-head {
   display: flex;
   flex: none;
@@ -6746,6 +8049,12 @@
 .cb-note-title { min-width: 0; margin: 0; font-size: 17px; font-weight: 600; line-height: 1.4; overflow-wrap: anywhere; }
 .cb-note-open { padding: 0; border: 0; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
 .cb-note-open:focus-visible { outline: 2px solid var(--dsw-alias-border-selected); }
+.cb-child-count {
+  justify-self: start; align-self: flex-start; min-height: 24px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  padding: 2px 4px; border: 0; border-radius: 4px; background: transparent; color: var(--cb-action); text-align: start;
+  font: inherit; font-size: 12px; cursor: pointer;
+}
+.cb-child-count:hover { background: var(--dsw-alias-interactive-bg-hover); }
 .cb-drag-handle {
   display: inline-grid;
   flex: none;
@@ -7073,6 +8382,21 @@
 .cb-archive-dialog::backdrop { background: var(--dsw-alias-bg-mask-1, rgb(0 0 0 / .38)); }
 .cb-archive-dialog h3 { margin: 0; font-size: 18px; }
 .cb-archive-dialog p { margin: 10px 0 20px; }
+.cb-version-dialog { width: min(420px, calc(100vw - 24px)); }
+.cb-version-dialog header { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.cb-version-dialog h2 { margin: 0; font-size: 18px; }
+.cb-version-facts { display: grid; gap: 6px; margin: 16px 0; }
+.cb-version-facts div { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 12px; }
+.cb-version-facts dt { color: var(--dsw-alias-label-secondary); }
+.cb-version-facts dd { margin: 0; font-variant-numeric: tabular-nums; }
+.cb-version-select { display: grid; gap: 6px; margin-block: 12px; font-weight: 500; }
+.cb-version-select select, .cb-version-select input { box-sizing: border-box; width: 100%; min-width: 0; min-height: 36px; padding: 4px 8px; border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 6px; color: var(--dsw-alias-label-primary); background: var(--cb-surface); font: inherit; }
+.cb-version-downgrade { margin-block: 12px; padding: 8px 12px; border-inline-start: 3px solid var(--dsw-alias-border-selected); background: var(--dsw-alias-bg-layer-2); }
+.cb-version-downgrade p { margin: 0; }
+.cb-version-downgrade label { display: flex; align-items: center; gap: 7px; min-height: 36px; cursor: pointer; }
+.cb-version-dialog [role="status"]:not(:empty), .cb-version-dialog .cb-version-activation { margin-block: 12px; }
+.cb-version-dialog .cb-confirm-actions { margin-top: 16px; }
 .cb-confirm-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; }
 .cb-delete-trigger, .cb-btn.cb-delete-confirm { color: var(--dsw-alias-state-error-primary, var(--dsw-alias-label-primary)); }
 .cb-btn.cb-delete-confirm { border-color: currentColor; }
@@ -7276,11 +8600,16 @@
   .cb-rail { position: sticky; top: 0; align-self: start; max-height: 100cqh; }
 }
 @container cardbench (max-width: 400px) {
+  .cb-topbar { gap: 3px 6px; padding-inline: 8px; }
+  .cb-view-btn { padding-inline: 7px; }
+  .cb-view-btn .cb-glyph { display: none; }
   .cb-tab, .cb-tool-btn { padding-inline: 10px; }
-  .cb-archive-link span { display: none; }
-  .cb-refresh, .cb-archive-link { padding-inline: 0; }
+  .cb-archive-link span, .cb-version-trigger span { display: none; }
+  .cb-refresh, .cb-archive-link, .cb-version-trigger { padding-inline: 0; }
 }
 @media (pointer: coarse) {
+  .cb-version-select select, .cb-version-select input, .cb-version-downgrade label { min-height: 44px; }
+  .cb-child-count { min-width: 44px; min-height: 44px; }
   .cb-title-trigger, .cb-title-editor input { min-height: 44px; }
   .cb-tab, .cb-tool-btn, .cb-view-btn, .cb-chip, .cb-btn, .cb-drag-handle, .cb-icon-btn { min-height: 44px; min-width: 44px; }
   .cb-search-box { min-height: 44px; }
@@ -7291,7 +8620,7 @@
   var split_resizer_default = '.cb-split-resizer { display: none; }\n@container cardbench (width > 660px) {\n  .cb-split {\n    grid-template-columns: minmax(0, var(--cb-primary-width, 65%)) 12px minmax(0, 1fr);\n    grid-template-areas: "detail resizer rail";\n    column-gap: 0;\n  }\n  .cb-split-resizer {\n    grid-area: resizer;\n    display: grid;\n    place-items: center;\n    cursor: col-resize;\n    touch-action: none;\n    user-select: none;\n    outline-offset: -2px;\n  }\n  .cb-split-resizer::after {\n    content: "";\n    width: 3px;\n    height: 32px;\n    border-radius: 3px;\n    background: var(--dsw-alias-border-l1);\n  }\n  .cb-split-resizer:is(:hover, :focus-visible, [data-dragging])::after {\n    background: var(--cb-accent);\n  }\n  .cb-split-resizer:focus-visible { outline: 2px solid var(--dsw-alias-border-selected); }\n}\n';
 
   // src/client/free-canvas.css
-  var free_canvas_default = ".cb-scroll-canvas { display:flex; flex-direction:column; padding:0 var(--cb-gutter) 8px; }\n.cb-free-canvas {\n  flex:1 0 170px; min-width:0; position:relative; isolation:isolate; overflow:clip;\n  border:1px solid var(--dsw-alias-border-l1); border-radius:var(--cb-radius);\n  background:var(--dsw-alias-bg-base);\n}\n.cb-canvas-ground {\n  position:absolute; inset:0; cursor:grab; touch-action:none;\n  background-image:radial-gradient(circle,var(--dsw-alias-border-l2) 1px,transparent 1.1px);\n  background-size:18px 18px;\n}\n.cb-canvas-ground:active { cursor:grabbing; }\n.cb-canvas-world { position:absolute; inset:0; transform-origin:0 0; pointer-events:none; }\n.cb-canvas-slot { position:absolute; pointer-events:auto; }\n.cb-canvas-slot[data-held] { z-index:2; pointer-events:none; }\n.cb-canvas-slot:focus-within { z-index:1; }\n.cb-canvas-slot .cb-note { height:100%; overflow:hidden; }\n.cb-canvas-slot .cb-note-open { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; overflow:hidden; }\n.cb-canvas-slot .cb-note-body, .cb-canvas-slot .cb-blocks { min-height:0; overflow:hidden; }\n.cb-canvas-slot .cb-note-foot { margin-top:auto; flex-shrink:0; }\n.cb-canvas-tools, .cb-canvas-prompt {\n  position:absolute; padding:4px; display:flex; align-items:center; gap:4px;\n  color:var(--dsw-alias-label-primary); background:var(--dsw-alias-bg-layer-1);\n  border:1px solid var(--dsw-alias-border-l1); border-radius:10px;\n}\n.cb-canvas-tools { bottom:8px; inset-inline-end:8px; }\n.cb-canvas-tools .cb-btn { min-width:32px; padding:4px 8px; border:0; }\n.cb-canvas-tools span { min-width:36px; text-align:center; font-size:12px; font-variant-numeric:tabular-nums; }\n.cb-canvas-prompt { inset-block-start:8px; inset-inline-start:8px; max-width:calc(100% - 24px); }\n.cb-free-canvas[data-placing] .cb-canvas-ground { cursor:crosshair; }\n@media (pointer:coarse) { .cb-canvas-tools .cb-btn { min-width:44px; min-height:44px; } }\n";
+  var free_canvas_default = '.cb-scroll-canvas { display:flex; flex-direction:column; padding:0 var(--cb-gutter) 8px; }\n.cb-canvas-shell { flex:1 0 215px; min-width:0; display:flex; flex-direction:column; }\n.cb-free-canvas {\n  flex:1 0 170px; min-width:0; position:relative; isolation:isolate; overflow:clip;\n  border:1px solid var(--dsw-alias-border-l1); border-radius:var(--cb-radius);\n  background:var(--dsw-alias-bg-base);\n}\n.cb-canvas-ground {\n  position:absolute; inset:0; cursor:grab; touch-action:none;\n  background-image:radial-gradient(circle,var(--dsw-alias-border-l2) 1px,transparent 1.1px);\n  background-size:18px 18px;\n}\n.cb-canvas-ground:active { cursor:grabbing; }\n.cb-canvas-world { position:absolute; inset:0; transform-origin:0 0; pointer-events:none; }\n.cb-canvas-slot { position:absolute; pointer-events:auto; z-index:1; }\n.cb-canvas-slot:has(.cb-frame-fold[aria-expanded=true]) { z-index:2; }\n.cb-canvas-slot:has([data-selected]), .cb-canvas-slot:focus-within { z-index:3; }\n.cb-canvas-slot[data-held] { z-index:4; pointer-events:none; }\n.cb-canvas-slot .cb-note { height:100%; overflow:hidden; }\n.cb-canvas-slot .cb-note-open { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; overflow:hidden; }\n.cb-canvas-slot .cb-note-body, .cb-canvas-slot .cb-blocks { min-height:0; overflow:hidden; }\n.cb-canvas-slot .cb-note-foot { margin-top:auto; flex-shrink:0; }\n.cb-canvas-prompt {\n  position:absolute; inset-block-start:8px; inset-inline-start:8px; max-width:calc(100% - 24px);\n  padding:4px; display:flex; align-items:center; gap:4px;\n  color:var(--cb-ink); background:var(--dsw-alias-bg-layer-1);\n  border:1px solid var(--dsw-alias-border-l1); border-radius:8px;\n}\n.cb-free-canvas[data-placing] .cb-canvas-ground { cursor:crosshair; }\n.cb-canvas-tools-toggle { gap:5px; align-self:center; }\n.cb-canvas-tools {\n  box-sizing:border-box; position:fixed; inset:auto; margin:4px 0;\n  position-area:bottom span-right; position-try-fallbacks:flip-inline, flip-block;\n  width:min(240px, 96cqw); max-height:min(360px, 68dvh); overflow:auto;\n  padding:8px; border:1px solid var(--dsw-alias-border-l2); border-radius:var(--cb-radius);\n  background:var(--dsw-alias-bg-layer-1); color:var(--cb-ink);\n  box-shadow:0 6px 24px var(--dsw-alias-border-l2); font:inherit;\n}\n.cb-canvas-tools:popover-open { display:grid; gap:4px; }\n.cb-canvas-tools .cb-btn { padding:6px 8px; text-align:start; border:0; justify-content:flex-start; }\n.cb-canvas-tools .cb-btn[aria-pressed=true] { background:var(--cb-tonal); color:var(--cb-on-tonal); }\n.cb-canvas-finder {\n  box-sizing:border-box; width:min(30rem, calc(100% - 24px)); max-height:min(70dvh, 36rem);\n  overflow:auto; padding:14px; border:1px solid var(--dsw-alias-border-l2); border-radius:var(--cb-radius);\n  color:var(--cb-ink); background:var(--dsw-alias-bg-layer-1); font:inherit;\n}\n.cb-canvas-finder header { display:flex; align-items:center; justify-content:space-between; gap:8px; }\n.cb-canvas-finder label { display:grid; gap:4px; margin:8px 0; }\n.cb-canvas-finder input {\n  box-sizing:border-box; width:100%; min-height:36px; padding:5px 8px; border:1px solid var(--dsw-alias-border-l2);\n  border-radius:5px; color:var(--cb-ink); background:var(--dsw-alias-bg-base); font:inherit;\n}\n.cb-canvas-find-results { display:grid; }\n.cb-canvas-find-results button {\n  min-width:0; min-height:36px; padding:5px 7px; border:0; border-top:1px solid var(--dsw-alias-border-l1);\n  background:transparent; color:var(--cb-ink); cursor:pointer; font:inherit; text-align:start; overflow-wrap:anywhere;\n}\n.cb-canvas-find-results button:is(:hover, :focus-visible) { background:var(--cb-tonal); color:var(--cb-on-tonal); }\n@media (pointer:coarse) {\n  .cb-canvas-finder :is(input, button) { min-height:44px; }\n}\n.cb-mode-choice, .cb-canvas-zoom { display:flex; align-items:center; justify-content:space-between; gap:4px; }\n.cb-mode-choice { padding:5px 8px; font-size:13px; }\n.cb-mode-choice select {\n  color:var(--cb-ink); background:var(--dsw-alias-bg-layer-1); font:inherit; padding:4px;\n  border:1px solid var(--dsw-alias-border-l2); border-radius:5px;\n}\n.cb-canvas-zoom:not(:first-child) { padding-top:4px; border-top:1px solid var(--dsw-alias-border-l1); }\n.cb-canvas-zoom span { font-size:12px; font-variant-numeric:tabular-nums; }\n\n.cb-frame { position:absolute; box-sizing:border-box; min-width:0; color:var(--cb-ink); }\n.cb-frame-card, .cb-branch-frame {\n  border-radius:var(--cb-radius); background:var(--dsw-alias-bg-layer-1);\n  box-shadow:0 0 0 1px var(--dsw-alias-border-l2), 0 2px 6px var(--dsw-alias-border-l1);\n}\n.cb-frame-note .cb-note {\n  height:100%; min-height:0; border:0; background:transparent; padding:12px;\n}\n.cb-frame-note .cb-note-foot { min-height:25px; padding-top:4px; flex-wrap:nowrap; gap:4px; }\n.cb-frame-note .cb-kind { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; margin-inline-end:auto; }\n.cb-frame-note .cb-note-foot:has(.cb-frame-fold, .cb-frame-proxy) :is(time, .cb-thread-count) { display:none; }\n.cb-frame-note .cb-note-title { flex:1; }\n.cb-frame-note .cb-note-head { gap:2px; }\n.cb-frame-head {\n  box-sizing:border-box; height:44px; display:flex; align-items:center; gap:2px;\n  padding:0 12px 0 4px; min-width:0; border-top:1px solid var(--dsw-alias-border-l1);\n}\n.cb-frame button:is(.cb-frame-open, .cb-frame-fold, .cb-frame-proxy, .cb-frame-title) {\n  display:inline-flex; gap:3px; align-items:center; justify-content:center;\n  min-height:28px; padding:3px 5px; border:0; border-radius:5px;\n  cursor:pointer; background:transparent; color:var(--dsw-alias-label-secondary); font:inherit;\n}\n.cb-frame button:is(.cb-frame-open, .cb-frame-fold, .cb-frame-proxy, .cb-frame-title):is(:hover, :focus-visible) {\n  color:var(--cb-ink); background:var(--dsw-alias-interactive-bg-hover);\n}\n.cb-frame button.cb-frame-title {\n  display:block; flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;\n  text-align:start; color:var(--cb-ink); font-weight:500;\n}\n.cb-frame .cb-frame-fold, .cb-frame .cb-frame-proxy { flex:none; font-size:12px; white-space:nowrap; }\n.cb-frame .cb-frame-proxy { color:var(--cb-action); }\n.cb-frame-head .cb-frame-fold { width:26px; }\n.cb-frame[data-selected] > .cb-frame-head { border-radius:5px; background:var(--cb-tonal); }\n.cb-frame-card[data-selected] { outline:2px solid var(--cb-accent); }\n.cb-frame-wires { position:absolute; top:0; left:0; width:1px; height:1px; overflow:visible; z-index:5; pointer-events:none; }\n.cb-frame-wires.cb-frame-hits { z-index:0; }\n.cb-branch-frame > .cb-frame { z-index:1; }\n.cb-frame-wires [data-canvas-wire] { fill:none; stroke:var(--cb-accent); stroke-width:1.8; }\n.cb-frame-wires [data-emphasis] { stroke-width:2.8; }\n.cb-frame-wires [data-proxy] { stroke-dasharray:5 4; }\n.cb-frame-wire-hit { fill:none; stroke:transparent; stroke-width:12; pointer-events:stroke; cursor:pointer; }\n.cb-canvas-branch {\n  position:absolute; inset:0; padding:12px; box-sizing:border-box; overflow:auto;\n  background:var(--dsw-alias-bg-base); color:var(--cb-ink);\n}\n.cb-canvas-trail {\n  display:flex; gap:5px 8px; align-items:center; flex-wrap:wrap; margin-bottom:12px;\n  color:var(--dsw-alias-label-secondary); overflow-wrap:anywhere;\n}\n.cb-canvas-trail .cb-link { margin:0; }\n.cb-branch-frame { position:relative; max-width:640px; margin-inline:auto; }\n.cb-canvas-proxies {\n  position:absolute; top:8px; inset-inline-end:8px; z-index:4; box-sizing:border-box;\n  width:min(360px,calc(100% - 16px)); max-height:calc(100% - 64px); overflow:auto;\n  padding:10px; border:1px solid var(--dsw-alias-border-l2); border-radius:10px;\n  color:var(--cb-ink); background:var(--dsw-alias-bg-layer-1);\n}\n.cb-canvas-proxies header, .cb-canvas-pair { display:flex; align-items:center; gap:6px; }\n.cb-canvas-proxies header { justify-content:space-between; }\n.cb-canvas-pair { margin-top:5px; border-top:1px solid var(--dsw-alias-border-l1); padding-top:5px; flex-wrap:wrap; }\n.cb-canvas-pair button {\n  min-width:0; padding:3px; background:transparent; cursor:pointer; text-align:start;\n  color:var(--cb-action); border:none; font:inherit; overflow-wrap:anywhere;\n}\n.cb-frame-port {\n  position:absolute; inset-inline-end:-11px; width:22px; height:44px; padding:0; border:0;\n  background:transparent; color:var(--cb-accent); cursor:crosshair; touch-action:none; z-index:1;\n}\n.cb-frame-port::after {\n  content:""; display:block; margin:auto; width:10px; height:10px; box-sizing:border-box;\n  background:var(--dsw-alias-bg-layer-1); border:2px solid currentColor; border-radius:50%;\n}\n.cb-frame-port:hover::after, .cb-frame-port[aria-pressed=true]::after { background:currentColor; }\n.cb-frame-port[data-link-target]::after {\n  background:currentColor; outline:2px solid currentColor; outline-offset:3px;\n}\n.cb-frame-port[aria-disabled=true] { color:var(--dsw-alias-label-secondary); cursor:default; }\n.cb-canvas-preview { position:absolute; inset:0; width:100%; height:100%; z-index:4; pointer-events:none; }\n.cb-canvas-preview path { fill:none; stroke:var(--cb-accent); stroke-width:2; stroke-dasharray:5 3; }\n.cb-canvas-proxies { z-index:6; }\n.cb-port-choices {\n  max-width:min(400px,90vw); max-height:75vh; overflow:auto; padding:12px;\n  color:var(--cb-ink); background:var(--dsw-alias-bg-layer-1); border:1px solid var(--dsw-alias-border-l2); border-radius:8px;\n}\n.cb-port-choices[open] { display:grid; gap:6px; }\n.cb-port-choices .cb-btn { min-height:44px; text-align:start; overflow-wrap:anywhere; }\n.cb-relation-status { position:static; flex:none; max-width:100%; border:0; padding:2px 4px; font-size:12px; }\n.cb-relation-status span { white-space:nowrap; min-width:0; overflow:hidden; text-overflow:ellipsis; }\n.cb-relation-status button { flex:none; }\n.cb-canvas-branch { padding:12px 34px 12px 12px; }\n.cb-canvas-pair [data-canvas-remove] { margin-inline-start:auto; }\n@media (pointer:coarse) {\n  .cb-frame button:is(.cb-frame-open, .cb-frame-fold, .cb-frame-proxy, .cb-frame-title),\n  .cb-canvas-trail button, .cb-canvas-proxies button, .cb-canvas-tools select { min-height:44px; min-width:44px; }\n  .cb-frame-port { inset-inline-end:-22px; width:44px; }\n  .cb-frame-head { padding-inline-end:22px; }\n}\n';
 
   // src/client/idea-tree.css
   var idea_tree_default = ".cb-outline {\n  container: cardbench-outline / inline-size;\n  min-width: 0;\n}\n.cb-idea-tree {\n  display: grid;\n  grid-template-columns: minmax(188px, .85fr) minmax(0, 1.65fr);\n  align-items: start;\n  gap: clamp(12px, 1.6cqi, 24px);\n  min-width: 0;\n}\n.cb-tree-map, .cb-tree-detail {\n  min-width: 0;\n  box-sizing: border-box;\n  border: 1px solid var(--dsw-alias-border-l1);\n  border-radius: 16px;\n  background: var(--dsw-alias-bg-layer-1);\n}\n.cb-tree-map { overflow: hidden; background: var(--dsw-alias-bg-base); }\n.cb-tree-heading {\n  margin: 0;\n  padding: 16px 18px 6px;\n  font-size: 14px;\n  font-weight: 600;\n}\n.cb-tree-rows { padding: 6px; max-height: 65vh; overflow: auto; }\n.cb-tree-row {\n  position: relative;\n  display: flex;\n  align-items: center;\n  min-height: 40px;\n  padding-inline-start: calc(4px + var(--cb-tree-indent) * clamp(6px, .85cqi, 13px));\n  border-radius: 12px;\n}\n.cb-tree-row:hover { background: var(--dsw-alias-bg-layer-2); }\n.cb-tree-row[data-selected] {\n  background: var(--cb-tonal);\n  color: var(--cb-on-tonal);\n}\n.cb-tree-row button, .cb-tree-path button {\n  color: inherit; font: inherit; background: transparent; border: 0; cursor: pointer;\n}\n.cb-tree-row button:focus-visible, .cb-tree-path button:focus-visible,\n.cb-tree-form :is(textarea, input):focus-visible {\n  outline: 2px solid var(--dsw-alias-border-selected); outline-offset: -1px;\n}\n.cb-tree-toggle, .cb-tree-leaf {\n  display: grid;\n  place-items: center;\n  width: 28px;\n  flex: 0 0 28px;\n  height: 32px;\n  box-sizing: border-box;\n}\n.cb-tree-toggle { padding: 0; border-radius: 50%; }\n.cb-tree-toggle:hover { background: var(--dsw-alias-bg-layer-2); }\n.cb-tree-chevron {\n  width: 7px; height: 7px;\n  border: solid currentColor;\n  border-width: 0 1.5px 1.5px 0;\n  transform: rotate(-45deg);\n}\n.cb-tree-chevron[data-expanded] { transform: rotate(45deg) translate(-1px, -1px); }\n.cb-tree-leaf::before {\n  content: '';\n  width: 6px; height: 9px;\n  border-inline-start: 1px solid var(--dsw-alias-border-l2);\n  border-bottom: 1px solid var(--dsw-alias-border-l2);\n  transform: translateY(-2px);\n}\n.cb-tree-select {\n  flex: 1; min-width: 0;\n  display: flex; align-items: center; gap: 7px;\n  text-align: start; padding: 7px 10px 7px 2px; min-height: 36px;\n  border-radius: 8px;\n}\n.cb-tree-row-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n.cb-tree-row[data-selected] .cb-tree-row-title { font-weight: 600; }\n.cb-tree-tag {\n  flex: none; padding: 1px 7px; color: var(--dsw-alias-label-secondary); font-size: 12px;\n  border-radius: 999px; border: 1px solid var(--dsw-alias-border-l1);\n}\n.cb-tree-session-icon {\n  position: relative; flex: none; width: 10px; height: 7px; border-radius: 3px;\n  border: 1px solid var(--dsw-alias-label-secondary); margin-inline-start: auto;\n}\n.cb-tree-session-icon::after {\n  content: ''; position: absolute; left: 2px; bottom: -3px; height: 3px;\n  border-inline-start: 1px solid var(--dsw-alias-label-secondary); transform: skew(-25deg);\n}\n.cb-tree-detail { padding: clamp(16px, 2.2cqi, 32px); }\n.cb-tree-path { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 16px; }\n.cb-tree-path, .cb-tree-meta { color: var(--dsw-alias-label-secondary); font-size: 12px; }\n.cb-tree-path button { padding: 4px; border-radius: 6px; text-align: start; }\n.cb-tree-path button:hover { background: var(--dsw-alias-bg-layer-2); }\n.cb-tree-path > * { max-width: 100%; overflow-wrap: anywhere; }\n.cb-tree-meta { display: flex; gap: 8px; align-items: center; }\n.cb-tree-node-title { margin: 4px 0 16px; line-height: 1.3; font-size: clamp(20px, 2.2cqi, 26px); font-weight: 550; overflow-wrap: anywhere; }\n.cb-tree-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }\n.cb-tree-actions .cb-link { margin: 0; }\n.cb-tree-form {\n  display: grid; gap: 12px; margin-top: 16px; padding: 14px;\n  border-radius: 12px; background: var(--dsw-alias-bg-base);\n}\n.cb-tree-form label { display: grid; min-width: 0; gap: 4px; color: var(--dsw-alias-label-secondary); font-size: 12px; }\n.cb-tree-context { margin: 0; color: var(--dsw-alias-label-secondary); font-size: 12px; overflow-wrap: anywhere; }\n.cb-tree-form :is(input, textarea) {\n  box-sizing: border-box; min-width: 0; width: 100%; padding: 10px 12px;\n  border: 1px solid var(--dsw-alias-border-l2); border-radius: 10px;\n  background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); font: inherit; font-size: 14px;\n}\n.cb-tree-form textarea { resize: vertical; min-height: 68px; }\n.cb-tree-detail .cb-drawer-error { margin: 10px 0 0; overflow-wrap: anywhere; }\n.cb-turn-history { margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--dsw-alias-border-l1); }\n.cb-turn-history header { display: flex; align-items: baseline; flex-wrap: wrap; gap: 10px; }\n.cb-turn-history h3 { margin: 0; font-size: 14px; font-weight: 600; }\n.cb-turn-history .cb-link { margin: 0; }\n.cb-turn-content { margin-top: 9px; }\n.cb-turn-meta { display: flex; flex-wrap: wrap; gap: 4px 9px; color: var(--dsw-alias-label-secondary); font-size: 12px; }\n.cb-turn-meta strong { color: var(--dsw-alias-label-primary); }\n.cb-turn-records h4 { margin: 12px 0 4px; font-size: 12px; color: var(--dsw-alias-label-secondary); }\n.cb-turn-text {\n  white-space: pre-wrap;\n  overflow-wrap: anywhere;\n  margin: 3px 0 7px;\n  padding-inline-start: 8px;\n  border-inline-start: 2px solid var(--dsw-alias-border-l2);\n}\n.cb-turn-empty { margin: 4px 0; font-size: 12px; color: var(--dsw-alias-label-secondary); }\n.cb-turn-error { margin: 5px 0; color: var(--dsw-alias-state-error-primary); overflow-wrap: anywhere; }\n.cb-turn-content > .cb-btn { margin-top: 5px; }\n@container cardbench-outline (max-width: 650px) {\n  .cb-idea-tree { grid-template-columns: minmax(0, 1fr); align-content: start; gap: 8px; }\n  .cb-tree-rows { max-height: 34vh; }\n  .cb-tree-detail { padding: 16px; }\n  .cb-tree-path { margin-bottom: 9px; }\n}\n@media (pointer: coarse) {\n  .cb-tree-toggle, .cb-tree-leaf { width: 44px; flex-basis: 44px; height: 44px; }\n  .cb-tree-select, .cb-tree-path button { min-height: 44px; }\n}\n";
@@ -7306,7 +8635,7 @@
       return {
         inject: ["slots", "locale"],
         apply(ctx) {
-          const clientServices = { uiWorkspace: null, workspaces: null };
+          const clientServices = { uiWorkspace: null, workspaces: null, pluginManager: null };
           let translate = (key) => key;
           function tr(key) {
             try {
@@ -7352,7 +8681,8 @@
             Drawer,
             useArrangement,
             stylesheet,
-            SplitResizer
+            SplitResizer,
+            versionActions: createVersionActions(tr, () => clientServices.pluginManager)
           });
           globalThis.__CARD_BENCH__ = { phase: "apply", at: (/* @__PURE__ */ new Date()).toISOString(), seats: {} };
           ctx.effect(() => () => controller.disposeOperations(), "cardbench: pending operations");
@@ -7383,6 +8713,14 @@
               noteSeat("cardbenchRenderers", false, error);
             }
           }
+          ctx.inject(["remote", "remote.pluginManager"], (scope) => {
+            scope.effect(() => {
+              clientServices.pluginManager = scope.remote.pluginManager;
+              return () => {
+                clientServices.pluginManager = null;
+              };
+            }, "cardbench: version management");
+          });
           try {
             ctx.inject(["workspaces"], (scope) => {
               scope.effect(() => {
